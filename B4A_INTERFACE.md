@@ -85,8 +85,9 @@ They do not use analyzer-split stub lengths, neighboring entries or display name
 Code objects disagree. Category does not establish a calling convention.
 
 `entries` contains `{rva,kind}` records. Kinds are `normal`, `monomorphic`, `unchecked`,
-and `monomorphic_unchecked`. The same address may have several roles. `primaryEntry`
-is a known normal entry or null. All retained entries lie inside the payload.
+and `monomorphic_unchecked`. The optional `additionalEntries` uses the same shape
+for `switchable_miss` and `exception` disassembly seeds. An address can have several
+roles. `primaryEntry` is a known normal entry or null. All retained entries lie inside the payload.
 The payload start alone is not proof of a callable entry. ARM entries/ranges are
 4-byte aligned. Identical payload ranges are consolidated without losing entry roles.
 
@@ -99,7 +100,8 @@ automatically. Unavailable/discarded bodies are not given invented sizes.
 A payload can contain padding, data, extra entries and shared slow paths. It is
 an ownership boundary, not a ready-made Ghidra function body or a requirement to
 disassemble every byte. This export does not prove every .text byte or runtime stub
-was recovered. It does not provide exception unwind/stack-map semantics.
+was recovered. It does not provide exception unwind/stack-map semantics. A Code unit with `scope: "vm"`
+belongs to the separate VM image and does not use the exported application global PP.
 
 `registers` contains `dartSp`, `nativeSp`, `fp`, `lr`, `thread`, `pool`, and
 `argumentsDescriptor`. ARM64 uses x0..x30/sp; ARM uses r0..r15; x64 uses physical
@@ -112,6 +114,15 @@ stub-specific contracts themselves. Per-function parameter observations are opti
 evidence, not a prerequisite for the consumer's native Dart ABI implementation.
 
 ## Analysis and completeness
+
+New exports include two optional, analysis-independent sections:
+
+- `pool` lists application global ObjectPool slots by untagged byte `offset`.
+  `kind` is `tagged`, `immediate`, or `runtime`. Tagged slots can include a
+  zero-based `string` index or a Code `entry` RVA. `stable` qualifies
+  snapshotable tagged slots that the VM does not mark patchable.
+- `strings` preserves `content` (including embedded NULs), `encoding` (`latin1`
+  or `utf16le`), and an optional character `rva` in the original file image.
 
 Every `analysis` body retains the existing declaration, source, signature, flags,
 payload/monomorphic locations, CID/library, and `analyzed` flag. Analyzed bodies
@@ -162,11 +173,10 @@ L2 reuses that global pool model when its identity is available. Model overlays 
 non-loaded and uninitialized; their coordinates are not runtime addresses. Native
 XREFs may target these named models, but not arbitrary serialized object identities.
 Descriptions appear in a Listing-only field, not in a synthetic text/zero memory image.
-L3 runs first and supplies preferred names and boundaries. L2 still decodes objects,
-strings and pool references, retaining L3 names and avoiding duplicate boundaries.
-For a proved L2 PP access, matching L3 descriptions attach to the existing scoped slot;
-string references retain their original file-backed destinations. Without a supported
-snapshot, descriptions do not fabricate runtime pointers or character addresses.
+L3 supplies preferred names and boundaries. A current export links proved global PP
+accesses to structured values and exact file-backed character locations. Optional
+L2 analysis decodes the serialized object graph and scoped identities, retaining L3
+names and avoiding duplicate boundaries.
 
 IL rows currently contain only `[start, end, kind, text]`, not structured operands
 or complete machine effects. Future semantic consumers need explicit inputs/outputs,

@@ -832,7 +832,7 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
     boolean complete = snapshot.objects().opaqueObjects.isEmpty();
     complete &= enhance(program, OWNER + "." + snapshot.scope() + ".stringData", 1,
         "string data", () -> {
-          prepareSnapshotData(program, snapshot, monitor);
+          prepareSnapshotData(program, snapshot.data(), snapshot.bytes().length, monitor);
           int defined = 0;
           int conflicts = 0;
           Address firstConflict = null;
@@ -1110,13 +1110,13 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
   }
 
   /** ELF object symbols describe storage; their undefined arrays are not object types. */
-  private static void prepareSnapshotData(Program program, Snapshot snapshot, TaskMonitor monitor)
+  public static void prepareSnapshotData(Program program, Address start, long extent, TaskMonitor monitor)
       throws CancelledException {
     var listing = program.getListing();
-    var data = listing.getDefinedDataAt(snapshot.data());
+    var data = listing.getDefinedDataAt(start);
     if (data == null || !ghidra.program.model.data.Undefined.isUndefinedArray(data.getDataType())) return;
-    if (data.getLength() > snapshot.bytes().length) return;
-    for (var symbol : program.getSymbolTable().getSymbols(snapshot.data())) {
+    if (data.getLength() > extent) return;
+    for (var symbol : program.getSymbolTable().getSymbols(start)) {
       if (symbol.getSource() != SourceType.IMPORTED) continue;
       String name = symbol.getName().replaceFirst("^_+", "");
       if (!Set.of("kDartVmSnapshotData", "kDartIsolateSnapshotData", "kDartSnapshotData").contains(name)) continue;
@@ -1135,7 +1135,7 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
     }
   }
 
-  private static boolean defineString(Program program, Address payload, int length, boolean latin1)
+  public static boolean defineString(Program program, Address payload, int length, boolean latin1)
       throws IOException {
     var listing = program.getListing();
     var existing = listing.getDefinedDataContaining(payload);

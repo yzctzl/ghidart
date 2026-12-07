@@ -181,9 +181,33 @@ public final class DartSlotViews {
         }
       }
     }
+    String exportedText = exportedString(program, model, false);
+    if (exportedText != null) {
+      int end = exportedText.offsetByCodePoints(0, Math.min(80,
+          exportedText.codePointCount(0, exportedText.length())));
+      return "PP+0x" + Long.toHexString(model.getOffset()) + " initial: String "
+          + new com.google.gson.Gson().toJson(exportedText.substring(0, end))
+          + (end < exportedText.length() ? "…" : "");
+    }
     String text = program.getListing().getComment(CommentType.EOL, model);
     return "PP+0x" + Long.toHexString(model.getOffset()) + " (" + name + ")"
         + (text == null ? ": value unavailable" : ": " + text.replace("Offset model; not runtime memory. ", ""));
+  }
+
+  public static String exportedString(Program program, Address model, boolean stableOnly) {
+    var facts = program.getUsrPropertyManager().getStringPropertyMap(ghidart.importer.B4aImporter.POOL_FACTS);
+    String raw = facts == null ? null : facts.getString(model);
+    if (raw == null) return null;
+    var slot = com.google.gson.JsonParser.parseString(raw).getAsJsonObject();
+    if (!slot.has("string") || stableOnly && !slot.get("stable").getAsBoolean()) return null;
+    return slot.get("string").getAsString();
+  }
+
+  public static void dataReference(Program program, Address from, Address to) {
+    var references = program.getReferenceManager();
+    if (references.getReference(from, to, -1) == null) {
+      references.addMemoryReference(from, to, RefType.DATA, SourceType.ANALYSIS, -1);
+    }
   }
 
   public static List<String> at(Program program, Address address) {

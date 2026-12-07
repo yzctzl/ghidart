@@ -425,7 +425,8 @@ public final class DartAotAnalyzer extends AbstractAnalyzer {
       if (symbol != null && symbol.getSource() != SourceType.DEFAULT && !generated) continue;
       // One address can serve several entry roles. Keep the roles in the index,
       // not repeated in the label shown at every reference to this address.
-      String role = entry.roles().contains("switchable_miss") ? "miss_"
+      String role = entry.roles().contains("exception") ? "catch_"
+          : entry.roles().contains("switchable_miss") ? "miss_"
           : entry.roles().contains("monomorphic") ? "monomorphic_"
           : entry.roles().contains("unchecked") ? "unchecked_" : "";
       String name = "dart_" + role + "entry_" + Long.toUnsignedString(entry.rva(), 16);
@@ -451,7 +452,8 @@ public final class DartAotAnalyzer extends AbstractAnalyzer {
       if (!name.startsWith("dart_") || !name.contains("_entry_")) continue;
       String suffix = name.substring(name.lastIndexOf("_entry_") + 7);
       if (!suffix.matches("[0-9a-f]+")) continue;
-      String role = name.contains("_miss_") ? "miss_"
+      String role = name.contains("_catch_") ? "catch_"
+          : name.contains("_miss_") ? "miss_"
           : name.contains("monomorphic") ? "monomorphic_" : name.contains("unchecked") ? "unchecked_" : "";
       try {
         var owner = program.getFunctionManager().getFunctionContaining(symbol.getAddress());

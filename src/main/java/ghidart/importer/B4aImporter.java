@@ -14,6 +14,9 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
+import ghidart.analysis.DartPoolReferences;
+import ghidart.listing.DartSlotViews;
+import ghidart.snapshot.DartSnapshotAnalyzer;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.data.CategoryPath;
@@ -33,6 +36,8 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -43,7 +48,12 @@ import java.util.Set;
 public final class B4aImporter {
   public static final String FACTS = "ghidart.b4a";
   public static final String ANNOTATIONS = "ghidart.b4a.listing";
-  private static final int PRESENTATION = 7;
+  public static final String POOL_FACTS = "ghidart.b4a.pool";
+  private static final int PRESENTATION = 8;
+
+  private record ExportString(String content, boolean latin1, Long rva) {}
+  private record PoolValue(String kind, boolean stable, Integer string, Long entry) {}
+  private record PoolSlot(Address model, Address destination) {}
   private static final String GENERATION = "b4aGeneration";
   private final Program program;
   private final TaskMonitor monitor;
@@ -52,6 +62,12 @@ public final class B4aImporter {
   private final Map<String, JsonArray> slots = new HashMap<>();
   private final java.util.TreeMap<Long, DartCodeIndex.CodeUnit> ranges = new java.util.TreeMap<>();
   private final Map<String, JsonArray> structures = new LinkedHashMap<>();
+  private final List<Long> snapshotData = new ArrayList<>();
+  private final List<ExportString> strings = new ArrayList<>();
+  private final Map<Long, PoolValue> pool = new LinkedHashMap<>();
+  private boolean structuredPool;
+  private int linkedPoolAccesses;
+  private int definedStrings;
   private StringPropertyMap facts;
   private Address next;
   private StringPropertyMap annotations;
@@ -113,6 +129,7 @@ public final class B4aImporter {
         monitor.setMessage("Publishing b4a " + structure.getKey());
         importer.publishStructure(structure.getKey(), structure.getValue());
       }
+      importer.publishPool(index);
       importer.scan(path, true);
       if (!identity.equals(hash(path, monitor))) throw new IllegalArgumentException("b4a file changed during import");
       importer.publishFallbackNames();
@@ -129,7 +146,9 @@ public final class B4aImporter {
     }
     log.appendMsg("Dart b4a Import", "Imported " + importer.classes.size() + " classes, "
         + importer.declarations + " declarations, " + importer.names + " names, "
-        + importer.comments + " Listing annotations and " + importer.references + " existing L2 slot matches; "
+        + importer.definedStrings + " string definitions and " + importer.linkedPoolAccesses
+        + " proved PP accesses; " + importer.comments + " Listing annotations and "
+        + importer.references + " existing L2 slot matches; "
         + importer.unresolvedOperands + " operands retained without a proved slot. Physical ABI unchanged.");
   }
 
@@ -172,6 +191,40 @@ public final class B4aImporter {
             }
             reader.endArray();
           }
+          case "pool", "strings" -> {
+            if (publish) {
+              reader.skipValue();
+              continue;
+            }
+            if (section.equals("pool")) structuredPool = true;
+            reader.beginArray();
+            while (reader.hasNext()) {
+              monitor.checkCancelled();
+              var row = JsonParser.parseReader(reader).getAsJsonObject();
+              if (section.equals("strings")) {
+                String encoding = row.get("encoding").getAsString();
+                if (!encoding.equals("latin1") && !encoding.equals("utf16le")) {
+                  throw new IllegalArgumentException("invalid b4a string encoding");
+                }
+                strings.add(new ExportString(row.get("content").getAsString(),
+                    encoding.equals("latin1"), row.has("rva") ? rva(row.get("rva")) : null));
+              } else {
+                long offset = row.get("offset").getAsLong();
+                String kind = row.get("kind").getAsString();
+                var slot = new PoolValue(kind, row.has("stable") && row.get("stable").getAsBoolean(),
+                    row.has("string") ? row.get("string").getAsInt() : null,
+                    row.has("entry") ? rva(row.get("entry")) : null);
+                if (offset < 16 || offset > (1L << 28) || (offset & 7) != 0
+                    || !Set.of("tagged", "immediate", "runtime").contains(kind)
+                    || (slot.string() != null || slot.entry() != null || slot.stable()) && !kind.equals("tagged")
+                    || slot.string() != null && slot.entry() != null
+                    || pool.putIfAbsent(offset, slot) != null) {
+                  throw new IllegalArgumentException("invalid b4a pool slot");
+                }
+              }
+            }
+            reader.endArray();
+          }
           case "structures" -> {
             reader.beginObject();
             while (reader.hasNext()) {
@@ -206,7 +259,15 @@ public final class B4aImporter {
               slotSize = value.getAsJsonObject().get("slotSize").getAsInt();
               if (slotSize != 4 && slotSize != 8) throw new IllegalArgumentException("invalid slotSize");
             }
-            if (!publish) records++;
+            if (!publish) {
+              records++;
+              if (section.equals("image")) {
+                for (String key : List.of("vmData", "isolateData")) {
+                  var location = value.getAsJsonObject().get(key);
+                  if (location != null && !location.isJsonNull()) snapshotData.add(rva(location));
+                }
+              }
+            }
             if (publish) {
               record(value); // Export metadata is retained privately, not fake Listing data.
               monitor.increment();
@@ -216,10 +277,126 @@ public final class B4aImporter {
       }
       reader.endObject();
       if (reader.peek() != JsonToken.END_DOCUMENT) throw new IllegalArgumentException("trailing b4a data");
+      if (!publish) {
+        for (var slot : pool.values()) {
+          if (slot.string() != null && (slot.string() < 0 || slot.string() >= strings.size())) {
+            throw new IllegalArgumentException("invalid b4a pool string ID");
+          }
+        }
+      }
       if (!seen.containsAll(Set.of("classes", "topClasses", "analysis", "structures", "operands", "functions"))) {
         throw new IllegalArgumentException("missing b4a semantic sections");
       }
     }
+  }
+
+  private void publishPool(DartCodeIndex index) throws Exception {
+    if (!structuredPool) return;
+    var destinations = new Address[strings.size()];
+    var base = program.getImageBase();
+    var listing = program.getListing();
+    var memory = program.getMemory();
+    // The ELF loader can define the whole snapshot as an undefined array.
+    // Reuse L2's source-aware cleanup and keep any user-defined data intact.
+    if (strings.stream().anyMatch(value -> value.rva() != null)) {
+      for (long rva : snapshotData) {
+        Address start = base.add(rva);
+        var block = memory.getBlock(start);
+        if (block != null) DartSnapshotAnalyzer.prepareSnapshotData(program, start,
+            block.getEnd().subtract(start) + 1, monitor);
+      }
+    }
+    monitor.initialize(strings.size(), "Defining b4a string payloads");
+    for (int id = 0; id < strings.size(); id++) {
+      monitor.checkCancelled();
+      monitor.increment();
+      var value = strings.get(id);
+      if (value.rva() == null || value.content().isEmpty()) continue;
+      Address address = base.add(value.rva());
+      var block = memory.getBlock(address);
+      if (block == null || !block.isLoaded() || !block.isInitialized() || block.isArtificial()) continue;
+      int length = value.content().length() * (value.latin1() ? 1 : 2);
+      if (block.getEnd().subtract(address) < length - 1L) continue;
+      byte[] bytes = new byte[length];
+      if (memory.getBytes(address, bytes) != length || !matches(value, bytes)) continue;
+      if (DartSnapshotAnalyzer.defineString(program, address, length, value.latin1())) {
+        destinations[id] = address;
+        definedStrings++;
+      }
+    }
+    if (pool.isEmpty()) return;
+    long extent = pool.keySet().stream().mapToLong(Long::longValue).max().orElseThrow() + 8;
+    Address start = DartSlotViews.exportedStructure(program, "DartObjectPool", extent, monitor);
+    Namespace owner = DartSlotViews.exportedOwner(program, "DartObjectPool");
+    var poolFacts = program.getUsrPropertyManager().getStringPropertyMap(POOL_FACTS);
+    if (poolFacts == null) poolFacts = program.getUsrPropertyManager().createStringPropertyMap(POOL_FACTS);
+    var targets = new HashMap<Long, PoolSlot>();
+    var entries = new HashSet<Long>();
+    for (var unit : index.codeUnits()) {
+      for (var entry : unit.entries()) entries.add(entry.rva());
+    }
+    monitor.initialize(pool.size(), "Publishing structured b4a pool values");
+    for (var item : pool.entrySet()) {
+      monitor.checkCancelled();
+      monitor.increment();
+      long offset = item.getKey();
+      var value = item.getValue();
+      Address model = start.add(offset);
+      var fact = new JsonObject();
+      fact.addProperty("kind", value.kind());
+      Address destination = null;
+      if (value.string() != null) {
+        var string = strings.get(value.string());
+        fact.addProperty("string", string.content());
+        fact.addProperty("stable", value.stable());
+        destination = destinations[value.string()];
+      } else if (value.entry() != null && entries.contains(value.entry())) {
+        destination = base.add(value.entry());
+      }
+      if (listing.getDefinedDataAt(model) == null) {
+        DartSlotViews.slot(program, model, owner, "slot_" + Long.toHexString(offset),
+            value.kind(), SourceType.IMPORTED);
+      }
+      poolFacts.add(model, fact.toString());
+      if (destination != null) DartSlotViews.dataReference(program, model, destination);
+      targets.put(offset, new PoolSlot(model, destination));
+    }
+    var ranges = index.codeUnits().stream()
+        .filter(unit -> !unit.vm())
+        .map(unit -> new DartPoolReferences.Range(base.add(unit.start()), base.add(unit.end() - 1))).toList();
+    if (targets.values().stream()
+        .anyMatch(slot -> DartSlotViews.forRecord(program, slot.model()) != null)) return;
+    var written = new HashSet<Address>();
+    linkedPoolAccesses = DartPoolReferences.scan(program, ranges, (site, offset, type) -> {
+      var slot = targets.get(offset);
+      if (slot == null) return false;
+      // The offset model is shared with L2. Do not substitute another pool
+      // for a body for which L2 already established pool provenance.
+      if (type == RefType.WRITE) written.add(slot.model());
+      var refs = program.getReferenceManager();
+      if (refs.getReference(site, slot.model(), -1) == null) {
+        refs.addMemoryReference(site, slot.model(), type, SourceType.ANALYSIS, -1);
+      }
+      if (type == RefType.READ && slot.destination() != null) {
+        DartSlotViews.dataReference(program, site, slot.destination());
+      }
+      return true;
+    }, monitor);
+    for (var address : written) {
+      var fact = JsonParser.parseString(poolFacts.getString(address)).getAsJsonObject();
+      fact.addProperty("stable", false);
+      poolFacts.add(address, fact.toString());
+    }
+  }
+
+  private static boolean matches(ExportString value, byte[] bytes) {
+    String chars = value.content();
+    for (int i = 0, j = 0; i < chars.length(); i++) {
+      int c = chars.charAt(i);
+      if (value.latin1() && c > 255 || (bytes[j++] & 255) != (c & 255)) return false;
+      if (!value.latin1() && (bytes[j++] & 255) != c >>> 8) return false;
+    }
+    return true;
   }
 
   private void validateRecord(String section, JsonElement value) {
@@ -708,6 +885,8 @@ public final class B4aImporter {
   private static int publishModelAccess(Program program, Address address, JsonArray row) {
     String structure = row.get(2).getAsString();
     if (!structure.equals("DartThread") && !structure.equals("DartObjectPool")) return 0;
+    if (structure.equals("DartObjectPool")
+        && program.getUsrPropertyManager().getStringPropertyMap(POOL_FACTS) != null) return 0;
     int operand = row.get(1).getAsInt();
     var instruction = program.getListing().getInstructionAt(address);
     if (instruction == null || operand >= instruction.getNumOperands()) return 0;

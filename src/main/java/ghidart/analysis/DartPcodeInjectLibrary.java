@@ -75,7 +75,7 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
       var constants = program.getAddressFactory().getConstantSpace();
       return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.CPOOLREF,
           new Varnode[] {new Varnode(constants.getAddress(0), 8),
-              new Varnode(constants.getAddress(slot.getOffset()), 8)}, output)};
+              new Varnode(constants.getAddress(slot), 8)}, output)};
     }
   }
 

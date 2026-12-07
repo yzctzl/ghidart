@@ -13,9 +13,10 @@ import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
-/** Resolve native PP accesses to validated L2 slots without decompiling the application.
+/** Resolve native PP accesses to validated slots without decompiling the application.
  *
  * FullAOT's ObjectStore identifies the global pool; that identity is never inferred
  * from an offset alone. Bounded FullAOT instruction payloads with no explicit PP
@@ -26,6 +27,13 @@ import java.util.Map;
  * patchable slots, rather than a claim about its value after runtime mutation.
  */
 public final class DartPoolReferences {
+  public record Range(Address start, Address end) {}
+
+  @FunctionalInterface
+  public interface Access {
+    boolean link(Address site, long offset, RefType type);
+  }
+
   private record Key(Address address, int size) {}
   private record Value(boolean pp, long offset) {}
 
@@ -46,18 +54,42 @@ public final class DartPoolReferences {
       }
       position++;
     }
+    var ranges = snapshot.table().uniqueRanges.stream().map(payload -> {
+      Address start = snapshot.instructions().add(payload.pcOffset);
+      return new Range(start, start.add(payload.size - 1));
+    }).toList();
+    return scan(program, ranges, (site, offset, type) -> {
+      Address target = slots.get(offset);
+      if (target == null) return false;
+      ghidart.snapshot.DartObjectGraph.link(program, site, target, type);
+      ghidart.listing.DartSlotViews.access(program, site, target, type);
+      ghidart.importer.B4aImporter.annotatePoolSlot(program, site, target, offset);
+      var entry = entries.get(offset);
+      if (type == RefType.READ && entry.kind == DartClusterParser.PoolEntryKind.TAGGED) {
+        var destination = destinations.get(entry.refId);
+        if (destination != null) {
+          program.getReferenceManager().addMemoryReference(site, destination,
+              RefType.DATA, SourceType.ANALYSIS, -1);
+        }
+      }
+      return true;
+    }, monitor);
+  }
+
+  /** Scan bounded payloads known to use the global PP, regardless of the metadata source. */
+  public static int scan(Program program, List<Range> ranges, Access access, TaskMonitor monitor)
+      throws CancelledException {
     var pp = program.getRegister("x27");
     var ppKey = new Key(pp.getAddress(), pp.getMinimumByteSize());
-    AddressSet incomingFlow = incomingFlow(program, snapshot, monitor);
+    AddressSet incomingFlow = incomingFlow(program, ranges, monitor);
     int references = 0;
-    monitor.initialize(snapshot.table().uniqueRanges.size(), "Linking Dart pool accesses");
+    monitor.initialize(ranges.size(), "Linking Dart pool accesses");
     monitor.setIndeterminate(false);
-    for (var payload : snapshot.table().uniqueRanges) {
+    for (var range : ranges) {
       monitor.checkCancelled();
       monitor.increment();
-      long offset = payload.pcOffset;
-      Address start = snapshot.instructions().add(offset);
-      Address end = start.add(payload.size - 1);
+      Address start = range.start();
+      Address end = range.end();
       boolean changesPp = false;
       for (var it = program.getListing().getInstructions(start, true); it.hasNext();) {
         monitor.checkCancelled();
@@ -83,23 +115,9 @@ public final class DartPoolReferences {
           if (opcode == PcodeOp.LOAD || opcode == PcodeOp.STORE) {
             var address = read(values, op.getInput(1));
             int width = opcode == PcodeOp.LOAD ? op.getOutput().getSize() : op.getInput(2).getSize();
-            if (address != null && address.pp() && width == 8 && slots.containsKey(address.offset())) {
-              var target = slots.get(address.offset());
-              RefType type = opcode == PcodeOp.LOAD ? RefType.READ : RefType.WRITE;
-              ghidart.snapshot.DartObjectGraph.link(program, instruction.getAddress(), target, type);
-              ghidart.listing.DartSlotViews.access(program, instruction.getAddress(), target, type);
-              ghidart.importer.B4aImporter.annotatePoolSlot(program,
-                  instruction.getAddress(), target, address.offset());
-              references++;
-              var entry = entries.get(address.offset());
-              if (opcode == PcodeOp.LOAD && entry.kind == DartClusterParser.PoolEntryKind.TAGGED) {
-                var destination = destinations.get(entry.refId);
-                if (destination != null) {
-                  program.getReferenceManager().addMemoryReference(instruction.getAddress(), destination,
-                      RefType.DATA, SourceType.ANALYSIS, -1);
-                }
-              }
-            }
+            RefType type = opcode == PcodeOp.LOAD ? RefType.READ : RefType.WRITE;
+            if (address != null && address.pp() && width == 8
+                && access.link(instruction.getAddress(), address.offset(), type)) references++;
           }
           Value result = evaluate(values, op);
           var output = op.getOutput();
@@ -202,13 +220,12 @@ public final class DartPoolReferences {
   }
 
   /** Query the sparse reference index once, rather than once per instruction. */
-  private static AddressSet incomingFlow(Program program, DartSnapshotAnalyzer.Snapshot snapshot,
+  private static AddressSet incomingFlow(Program program, List<Range> ranges,
       TaskMonitor monitor) throws CancelledException {
     var image = new AddressSet();
-    for (var payload : snapshot.table().uniqueRanges) {
+    for (var range : ranges) {
       monitor.checkCancelled();
-      Address start = snapshot.instructions().add(payload.pcOffset);
-      image.add(start, start.add(payload.size - 1));
+      image.add(range.start(), range.end());
     }
     var targets = new AddressSet();
     monitor.setMessage("Indexing Dart pool control-flow joins");

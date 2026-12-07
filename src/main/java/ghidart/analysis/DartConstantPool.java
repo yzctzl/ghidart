@@ -13,6 +13,7 @@ import ghidra.program.model.symbol.RefType;
 
 /** A Dart String reference is a managed value, never a pointer to its file characters. */
 public final class DartConstantPool extends ConstantPool {
+  private static final long EXPORTED_SLOT = Long.MIN_VALUE;
   private final Program program;
 
   DartConstantPool(Program program) { this.program = program; }
@@ -24,17 +25,19 @@ public final class DartConstantPool extends ConstantPool {
     public boolean liftable() { return value != null; }
   }
 
-  static Address reference(Program program, Address site) {
+  static Long reference(Program program, Address site) {
     var evidence = evidence(program, site);
-    return evidence.liftable() ? evidence.slot() : null;
+    if (!evidence.liftable()) return null;
+    var slot = evidence.slot();
+    return slot.getAddressSpace().isOverlaySpace()
+        ? EXPORTED_SLOT | slot.getOffset() : slot.getOffset();
   }
 
   public static Evidence evidence(Program program, Address site) {
     var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
-    if (facts == null) return new Evidence(null, null, "No validated L2 pool records are present.");
     Address modelRecord = ghidart.listing.DartSlotViews.forRecord(program, site);
-    if (modelRecord != null && facts.hasProperty(modelRecord)) site = modelRecord;
-    String raw = facts.getString(site);
+    if (facts != null && modelRecord != null && facts.hasProperty(modelRecord)) site = modelRecord;
+    String raw = facts == null ? null : facts.getString(site);
     if (raw != null && raw.contains("\"poolRef\"")) return string(program, site);
     Address slot = null;
     for (var edge : DartObjectGraph.from(program, site)) {
@@ -43,9 +46,19 @@ public final class DartConstantPool extends ConstantPool {
           "Several read targets are recorded; one stable pool identity has not been established.");
       slot = edge.getToAddress();
     }
-    return slot == null ? new Evidence(null, null,
-        "No validated pool read is recorded here. Writes and THR calls are not constant loads.")
-        : string(program, slot);
+    if (slot != null) return string(program, slot);
+    var model = program.getMemory().getBlock("DartSlots_PP");
+    if (model != null) {
+      if (model.contains(site)) return exportedString(program, site);
+      for (var ref : program.getReferenceManager().getReferencesFrom(site)) {
+        if (ref.getReferenceType() != RefType.READ || !model.contains(ref.getToAddress())
+            || ghidart.listing.DartSlotViews.forRecord(program, ref.getToAddress()) != null) continue;
+        if (slot != null) return new Evidence(null, null, "Several exported pool slots are read here.");
+        slot = ref.getToAddress();
+      }
+      if (slot != null) return exportedString(program, slot);
+    }
+    return new Evidence(null, null, "No validated pool read is recorded here.");
   }
 
   private static Evidence string(Program program, Address slot) {
@@ -92,6 +105,17 @@ public final class DartConstantPool extends ConstantPool {
         : "Stable tagged String with file-backed characters; eligible for native literal substitution.");
   }
 
+  private static Evidence exportedString(Program program, Address slot) {
+    // Only recognize a stable String from the typed export. Its value can be
+    // known even when no unique position for the characters exists in the file.
+    String value = ghidart.listing.DartSlotViews.exportedString(program, slot, true);
+    if (value == null || value.indexOf(0) >= 0
+        || !java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(value)) {
+      return new Evidence(slot, null, "No stable native String literal can be substituted for this slot.");
+    }
+    return new Evidence(slot, value, "Stable tagged String from the matching b4a export.");
+  }
+
   @Override
   public Record getRecord(long[] references) {
     // RuleTransformCpool appends the record tag after its first lookup. Native
@@ -101,8 +125,15 @@ public final class DartConstantPool extends ConstantPool {
       throw new IllegalStateException("Invalid Dart constant reference: "
           + java.util.Arrays.toString(references));
     }
-    Address slot = program.getAddressFactory().getAddressSpace("OTHER").getAddress(references[0]);
-    String value = string(program, slot).value();
+    long key = references[0];
+    String value;
+    if ((key & EXPORTED_SLOT) != 0) {
+      var start = program.getMemory().getBlock("DartSlots_PP").getStart();
+      value = exportedString(program, start.add(key & ~EXPORTED_SLOT)).value();
+    } else {
+      Address slot = program.getAddressFactory().getAddressSpace("OTHER").getAddress(key);
+      value = string(program, slot).value();
+    }
     if (value == null) throw new IllegalStateException("Dart pool evidence changed; refresh decompilation");
     var record = new Record();
     record.tag = STRING_LITERAL;

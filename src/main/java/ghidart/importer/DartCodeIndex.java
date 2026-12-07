@@ -30,7 +30,8 @@ import java.util.Set;
 /** Validated, analysis-independent Dart Code payload and entry-point index. */
 public final class DartCodeIndex {
   private static final Set<String> ENTRY_ROLES =
-      Set.of("normal", "monomorphic", "unchecked", "monomorphic_unchecked");
+      Set.of("normal", "monomorphic", "unchecked", "monomorphic_unchecked",
+          "switchable_miss", "exception");
 
   private final List<CodeUnit> codeUnits;
   private final String imageSha256;
@@ -221,7 +222,9 @@ public final class DartCodeIndex {
     Long end = null;
     Long primary = null;
     boolean sawPrimary = false;
+    boolean vm = false;
     List<EntryObservation> observations = null;
+    List<EntryObservation> additional = List.of();
 
     reader.beginObject();
     while (reader.hasNext()) {
@@ -234,6 +237,8 @@ public final class DartCodeIndex {
               reader.peek() == JsonToken.NULL ? readNull(reader) : parseAddress(reader.nextString());
         }
         case "entries" -> observations = readEntries(reader);
+        case "additionalEntries" -> additional = readEntries(reader);
+        case "scope" -> vm = "vm".equals(reader.nextString());
         default -> reader.skipValue();
       }
     }
@@ -247,6 +252,7 @@ public final class DartCodeIndex {
     }
 
     Map<Long, Set<String>> grouped = new LinkedHashMap<>();
+    observations.addAll(additional);
     for (EntryObservation observation : observations) {
       if (observation.rva < start || observation.rva >= end || (observation.rva & 3) != 0) {
         throw new IllegalArgumentException("entry lies outside its b4a Code payload");
@@ -263,7 +269,7 @@ public final class DartCodeIndex {
     List<Entry> entries = new ArrayList<>();
     grouped.forEach((rva, roles) -> entries.add(new Entry(rva, Set.copyOf(roles))));
     entries.sort(Comparator.comparingLong(Entry::rva));
-    return new CodeUnit(start, end, primary, List.copyOf(entries));
+    return new CodeUnit(start, end, primary, List.copyOf(entries), vm);
   }
 
   private static List<EntryObservation> readEntries(JsonReader reader) throws IOException {
@@ -331,7 +337,11 @@ public final class DartCodeIndex {
     }
   }
 
-  public record CodeUnit(long start, long end, Long primaryEntry, List<Entry> entries) {
+  public record CodeUnit(long start, long end, Long primaryEntry, List<Entry> entries, boolean vm) {
+    public CodeUnit(long start, long end, Long primaryEntry, List<Entry> entries) {
+      this(start, end, primaryEntry, entries, false);
+    }
+
     public String rangeString() {
       return "[0x" + Long.toUnsignedString(start, 16)
           + ",0x" + Long.toUnsignedString(end, 16) + ")";

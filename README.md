@@ -79,13 +79,12 @@ program's language. Keep the existing language-ID fallback in `decoderOf`.
      functions and entry labels, strings, object relationships and scoped pools.
    - Matching `b4a.json`: run **Dart b4a Import** (L3). A sidecar
      beside the binary is found automatically when you run it; otherwise set
-     **b4a.json path** in its analyzer options. L3 runs first and supplies boundaries;
-     Then run L2 to decode objects, strings and pool references without
-     repeating L3 boundaries or replacing its names. Rejected imports leave L2
-     to provide boundaries as well. **Dart ABI** remains independent.
+     **b4a.json path** in its analyzer options. Current exports supply boundaries,
+     names, strings and global PP values directly. Run **Dart Value Uses** for the
+     functions of interest. **Dart AOT Objects** remains available for older or
+     rejected exports and for the full serialized object graph.
      **Dart AOT Code Boundaries** is disabled by default for every snapshot format;
-     run it manually from One Shot for boundaries alone. It does not publish THR/PP
-     views; run **Dart AOT Objects** for those, with or without b4a.
+     run it manually from One Shot for boundaries alone.
    - Unreadable/custom snapshot: select the managed executable region and run
      **Dart Machine Code Functions** (L1). Add known entries through
      **Confirmed entry addresses** if needed.
@@ -321,14 +320,13 @@ this field when a Dart program opens; enable the plugin under **File → Configu
 if needed. Full records remain available through **Dart → Show Dart Records**.
 JSON headers, code-unit records and empty padding do not create visible data slots.
 
-L2 and L3 share the library/class tree. L3 supplies preferred names, declarations
-and boundaries; L2 supplies decoded objects, real string bytes and pool identity.
-L2 also contributes alternate entries and disjoint helpers missing from the export,
-without replacing existing function bodies. Class scopes/records are joined by CID.
-Exported Thread/pool descriptions stay in the Listing. Where an L2-proved PP access
-matches an exported offset, its description is attached to that same scoped slot.
-No `B4aValues` copy or description-address reference is created. Code-to-character
-references continue to use the original file-backed strings.
+L3 and L2 use the same instruction analysis for global PP accesses. A current
+export can connect a PP load to its initial String and file-backed characters
+directly. Stable Strings can appear in native decompilation even when their
+characters have no unique file location. Patchable slots keep their memory loads.
+L2 can additionally decode scoped object identities, instance fields and runtime
+metadata from the snapshot. Its results use the same library/class tree and preserve
+the imported names and existing function owners.
 
 Serialized Class/Function/Code identities and pool relationships are retained in a
 separate bidirectional index. Internal `OTHER` keys identify database records; no

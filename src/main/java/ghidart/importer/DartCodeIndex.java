@@ -223,6 +223,9 @@ public final class DartCodeIndex {
     Long primary = null;
     boolean sawPrimary = false;
     boolean vm = false;
+    Integer allocationCid = null;
+    boolean typeTest = false;
+    Receiver receiver = null;
     List<EntryObservation> observations = null;
     List<EntryObservation> additional = List.of();
 
@@ -239,6 +242,9 @@ public final class DartCodeIndex {
         case "entries" -> observations = readEntries(reader);
         case "additionalEntries" -> additional = readEntries(reader);
         case "scope" -> vm = "vm".equals(reader.nextString());
+        case "allocationCid" -> allocationCid = reader.nextInt();
+        case "typeTest" -> typeTest = reader.nextBoolean();
+        case "receiver" -> receiver = readReceiver(reader);
         default -> reader.skipValue();
       }
     }
@@ -269,7 +275,34 @@ public final class DartCodeIndex {
     List<Entry> entries = new ArrayList<>();
     grouped.forEach((rva, roles) -> entries.add(new Entry(rva, Set.copyOf(roles))));
     entries.sort(Comparator.comparingLong(Entry::rva));
-    return new CodeUnit(start, end, primary, List.copyOf(entries), vm);
+    if (allocationCid != null && allocationCid < 0
+        || primary == null && (allocationCid != null || typeTest || receiver != null)
+        || allocationCid != null && (typeTest || receiver != null) || typeTest && receiver != null) {
+      throw new IllegalArgumentException("invalid b4a Code owner facts");
+    }
+    return new CodeUnit(start, end, primary, List.copyOf(entries), vm, allocationCid, typeTest, receiver);
+  }
+
+  private static Receiver readReceiver(JsonReader reader) throws IOException {
+    int cid = -1;
+    int required = 0;
+    int optional = -1;
+    boolean stackOnly = false;
+    reader.beginObject();
+    while (reader.hasNext()) {
+      switch (reader.nextName()) {
+        case "cid" -> cid = reader.nextInt();
+        case "required" -> required = reader.nextInt();
+        case "optional" -> optional = reader.nextInt();
+        case "stackOnly" -> stackOnly = reader.nextBoolean();
+        default -> reader.skipValue();
+      }
+    }
+    reader.endObject();
+    if (cid < 0 || required < 1 || (long) required + optional > 65535 || optional < 0) {
+      throw new IllegalArgumentException("invalid b4a receiver");
+    }
+    return new Receiver(cid, required, optional, stackOnly);
   }
 
   private static List<EntryObservation> readEntries(JsonReader reader) throws IOException {
@@ -337,9 +370,12 @@ public final class DartCodeIndex {
     }
   }
 
-  public record CodeUnit(long start, long end, Long primaryEntry, List<Entry> entries, boolean vm) {
+  public record Receiver(int cid, int required, int optional, boolean stackOnly) {}
+
+  public record CodeUnit(long start, long end, Long primaryEntry, List<Entry> entries, boolean vm,
+      Integer allocationCid, boolean typeTest, Receiver receiver) {
     public CodeUnit(long start, long end, Long primaryEntry, List<Entry> entries) {
-      this(start, end, primaryEntry, entries, false);
+      this(start, end, primaryEntry, entries, false, null, false, null);
     }
 
     public String rangeString() {

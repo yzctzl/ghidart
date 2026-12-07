@@ -80,8 +80,9 @@ program's language. Keep the existing language-ID fallback in `decoderOf`.
    - Matching `b4a.json`: run **Dart b4a Import** (L3). A sidecar
      beside the binary is found automatically when you run it; otherwise set
      **b4a.json path** in its analyzer options. Current exports supply boundaries,
-     names, strings and global PP values directly. Run **Dart Value Uses** for the
-     functions of interest. **Dart AOT Objects** remains available for older or
+     names, strings, global PP values, class layouts and Code owner evidence.
+     **Dart Value Uses** uses that evidence for receivers, allocation results and
+     field accesses through calls. **Dart AOT Objects** is optional for older or
      rejected exports and for the full serialized object graph.
      **Dart AOT Code Boundaries** is disabled by default for every snapshot format;
      run it manually from One Shot for boundaries alone.

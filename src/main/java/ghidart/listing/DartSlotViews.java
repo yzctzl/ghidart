@@ -189,6 +189,12 @@ public final class DartSlotViews {
           + new com.google.gson.Gson().toJson(exportedText.substring(0, end))
           + (end < exportedText.length() ? "…" : "");
     }
+    for (var link : DartObjectGraph.from(program, model)) {
+      var nameOfClass = DartObjectGraph.name(program, link.getToAddress());
+      if (nameOfClass != null && nameOfClass.startsWith("Class ")) {
+        return "PP+0x" + Long.toHexString(model.getOffset()) + " initial: " + nameOfClass;
+      }
+    }
     String text = program.getListing().getComment(CommentType.EOL, model);
     return "PP+0x" + Long.toHexString(model.getOffset()) + " (" + name + ")"
         + (text == null ? ": value unavailable" : ": " + text.replace("Offset model; not runtime memory. ", ""));
@@ -291,7 +297,9 @@ public final class DartSlotViews {
         slot(program, target, owner, "offset_" + Long.toHexString(entry.getKey()),
             "Observed THR byte offset; access widths " + widths + ". Field layout unknown.", SourceType.ANALYSIS);
         for (var access : entry.getValue()) {
-          program.getReferenceManager().addMemoryReference(access.site(), target, access.type(), SourceType.ANALYSIS, -1);
+          var refs = program.getReferenceManager();
+          if (refs.getReference(access.site(), target, -1) != null) continue;
+          refs.addMemoryReference(access.site(), target, access.type(), SourceType.ANALYSIS, -1);
           references++;
         }
       }

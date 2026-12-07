@@ -46,7 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** Selected-function SSA uses, concrete references and validated L2 declaration uses. */
+/** Selected-function SSA uses, concrete references and validated Dart declaration uses. */
 public final class DartValueAnalyzer extends AbstractAnalyzer {
   private static final String PROPERTY = "ghidart.machineValueUses.v1";
   private static final Gson JSON = new Gson();
@@ -269,7 +269,7 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
     }
     long seconds = (System.nanoTime() - started) / 1_000_000_000;
     String summary = functions + " functions, " + uses + " machine-value uses, "
-        + links + " references/relations, " + objectUses + " L2 object uses; " + skipped + " skipped, " + failed
+        + links + " references/relations, " + objectUses + " Dart object uses; " + skipped + " skipped, " + failed
         + " failed (" + timedOut + " timed out), " + nativeTypes + " native parameter/return types, "
         + valueNames + " PP/THR values named, " + seconds + " s.";
     monitor.setMessage(getName() + ": " + summary);

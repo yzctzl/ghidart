@@ -91,6 +91,12 @@ roles. `primaryEntry` is a known normal entry or null. All retained entries lie 
 The payload start alone is not proof of a callable entry. ARM entries/ranges are
 4-byte aligned. Identical payload ranges are consolidated without losing entry roles.
 
+Optional Code owner facts apply to the normal primary entry: `allocationCid` for
+Class-owned allocation, `typeTest: true` for a Type-owned check, or a `receiver`
+with `cid`, `required`, `optional` and `stackOnly`. `required` includes `this`.
+These facts are omitted when shared Code disagrees. Ghidart combines them with
+its native ABI analysis to establish actual argument and return storage.
+
 Code units must be in file-backed executable mappings. `coverage.codeUnits` reports
 exported ranges, omitted unmapped ranges, invalid entry observations, and overlapping
 ranges. Distinct overlapping ranges are retained as evidence, not silently truncated;
@@ -119,8 +125,10 @@ New exports include two optional, analysis-independent sections:
 
 - `pool` lists application global ObjectPool slots by untagged byte `offset`.
   `kind` is `tagged`, `immediate`, or `runtime`. Tagged slots can include a
-  zero-based `string` index or a Code `entry` RVA. `stable` qualifies
-  snapshotable tagged slots that the VM does not mark patchable.
+  zero-based `string` index, a Code `entry` RVA, or an `instanceCid` for a user
+  class. The CID describes the initial value. Ghidart uses it as type evidence
+  only for proved reads of stable slots. `stable` qualifies snapshotable tagged
+  slots that the VM does not mark patchable.
 - `strings` preserves `content` (including embedded NULs), `encoding` (`latin1`
   or `utf16le`), and an optional character `rva` in the original file image.
 
@@ -174,9 +182,10 @@ non-loaded and uninitialized; their coordinates are not runtime addresses. Nativ
 XREFs may target these named models, but not arbitrary serialized object identities.
 Descriptions appear in a Listing-only field, not in a synthetic text/zero memory image.
 L3 supplies preferred names and boundaries. A current export links proved global PP
-accesses to structured values and exact file-backed character locations. Optional
-L2 analysis decodes the serialized object graph and scoped identities, retaining L3
-names and avoiding duplicate boundaries.
+accesses to structured values and exact file-backed character locations. Its class
+layouts and Code owner facts also feed **Dart Value Uses** for native decompilation.
+Optional L2 analysis decodes the serialized object graph and scoped identities,
+retaining L3 names and avoiding duplicate boundaries.
 
 IL rows currently contain only `[start, end, kind, text]`, not structured operands
 or complete machine effects. Future semantic consumers need explicit inputs/outputs,

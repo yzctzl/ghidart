@@ -23,6 +23,23 @@ final class DartTypeContracts {
 
   private DartTypeContracts() {}
 
+  /** A matching type name alone does not prove a return propagated by this analyzer. */
+  static boolean ownsReturn(Function function) {
+    if (function.getSignatureSource().isHigherPriorityThan(SourceType.ANALYSIS)
+        || function.getReturn().getSource().isHigherPriorityThan(SourceType.ANALYSIS)) return false;
+    var program = function.getProgram();
+    var facts = program.getUsrPropertyManager().getStringPropertyMap(PROPERTY);
+    String raw = facts == null ? null : facts.getString(function.getEntryPoint());
+    if (raw == null) return false;
+    var result = function.getReturn();
+    long type = program.getDataTypeManager().getID(result.getDataType());
+    String storage = result.getVariableStorage().getSerializationString();
+    for (var saved : JSON.fromJson(raw, State.class).types()) {
+      if (saved.ordinal() < 0 && saved.applied() == type && saved.storage().equals(storage)) return true;
+    }
+    return false;
+  }
+
   static void restore(Function function) {
     var program = function.getProgram();
     var facts = program.getUsrPropertyManager().getStringPropertyMap(PROPERTY);

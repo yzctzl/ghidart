@@ -134,8 +134,8 @@ public final class DartAbiAnalyzer extends AbstractAnalyzer {
     }
     log.appendMsg(getName(), incomplete + " incomplete CFGs left without inferred signatures.");
     if (bottomUp.isEmpty() && !unreadableTypes.isEmpty()) return true;
-    // L1 derives helper contracts from code. L2 can independently supply SDK
-    // root roles; both use the same physical models and ownership checks.
+    // L1 derives helper contracts from code. L2 roots and b4a Code owners
+    // can supply independent evidence for those same physical models.
     var helperRoles = DartObjectUses.helperContracts(program, bottomUp, monitor);
     int helpers = DartThreadCalls.recoverContracts(program, bottomUp, monitor, log, helperRoles);
     log.appendMsg(getName(), helpers + " SDK helper call contracts recovered.");
@@ -171,7 +171,7 @@ public final class DartAbiAnalyzer extends AbstractAnalyzer {
         }
       }
     }
-    // L2 may independently prove a Class-owned allocation stub's x0 result.
+    // Validated Code ownership can independently prove an allocation stub's x0 result.
     // This supplies no argument count and is absent in the L1-only path.
     DartObjectUses.allocationReturns(program, bottomUp, monitor);
     var nativeRecovery = new DecompilerParameterIdCmd(

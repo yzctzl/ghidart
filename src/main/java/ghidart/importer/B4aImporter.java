@@ -19,6 +19,7 @@ import ghidart.listing.DartSlotViews;
 import ghidart.snapshot.DartSnapshotAnalyzer;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.data.CategoryPath;
 import ghidra.program.model.data.DataTypeConflictHandler;
 import ghidra.program.model.data.StructureDataType;
@@ -49,10 +50,11 @@ public final class B4aImporter {
   public static final String FACTS = "ghidart.b4a";
   public static final String ANNOTATIONS = "ghidart.b4a.listing";
   public static final String POOL_FACTS = "ghidart.b4a.pool";
-  private static final int PRESENTATION = 8;
+  public static final String CODE_FACTS = "ghidart.b4a.code";
+  private static final int PRESENTATION = 10;
 
   private record ExportString(String content, boolean latin1, Long rva) {}
-  private record PoolValue(String kind, boolean stable, Integer string, Long entry) {}
+  private record PoolValue(String kind, boolean stable, Integer string, Long entry, Integer instanceCid) {}
   private record PoolSlot(Address model, Address destination) {}
   private static final String GENERATION = "b4aGeneration";
   private final Program program;
@@ -125,10 +127,18 @@ public final class B4aImporter {
       importer.initialize();
       monitor.setMessage("Publishing b4a classes and layouts");
       importer.publishClasses();
+      importer.publishCodeFacts(index);
       for (var structure : importer.structures.entrySet()) {
         monitor.setMessage("Publishing b4a " + structure.getKey());
         importer.publishStructure(structure.getKey(), structure.getValue());
       }
+      var managed = new AddressSet();
+      var base = program.getImageBase();
+      for (var unit : index.codeUnits()) {
+        managed.add(base.add(unit.start()), base.add(unit.end() - 1));
+      }
+      int threadAccesses = DartSlotViews.publishThreadAccesses(program, managed, monitor);
+      log.appendMsg("Dart b4a Import", threadAccesses + " observed THR accesses in imported Code.");
       importer.publishPool(index);
       importer.scan(path, true);
       if (!identity.equals(hash(path, monitor))) throw new IllegalArgumentException("b4a file changed during import");
@@ -213,11 +223,14 @@ public final class B4aImporter {
                 String kind = row.get("kind").getAsString();
                 var slot = new PoolValue(kind, row.has("stable") && row.get("stable").getAsBoolean(),
                     row.has("string") ? row.get("string").getAsInt() : null,
-                    row.has("entry") ? rva(row.get("entry")) : null);
+                    row.has("entry") ? rva(row.get("entry")) : null,
+                    row.has("instanceCid") ? row.get("instanceCid").getAsInt() : null);
+                int values = (slot.string() == null ? 0 : 1) + (slot.entry() == null ? 0 : 1)
+                    + (slot.instanceCid() == null ? 0 : 1);
                 if (offset < 16 || offset > (1L << 28) || (offset & 7) != 0
                     || !Set.of("tagged", "immediate", "runtime").contains(kind)
-                    || (slot.string() != null || slot.entry() != null || slot.stable()) && !kind.equals("tagged")
-                    || slot.string() != null && slot.entry() != null
+                    || (values != 0 || slot.stable()) && !kind.equals("tagged")
+                    || values > 1 || slot.instanceCid() != null && slot.instanceCid() < 0
                     || pool.putIfAbsent(offset, slot) != null) {
                   throw new IllegalArgumentException("invalid b4a pool slot");
                 }
@@ -350,6 +363,13 @@ public final class B4aImporter {
         fact.addProperty("string", string.content());
         fact.addProperty("stable", value.stable());
         destination = destinations[value.string()];
+      } else if (value.instanceCid() != null) {
+        fact.addProperty("instanceCid", value.instanceCid());
+        fact.addProperty("stable", value.stable());
+        Address type = classKey(program, value.instanceCid());
+        if (facts.hasProperty(type) && ghidart.snapshot.DartObjectGraph.isIdentity(program, type)) {
+          ghidart.snapshot.DartObjectGraph.link(program, model, type, RefType.DATA);
+        }
       } else if (value.entry() != null && entries.contains(value.entry())) {
         destination = base.add(value.entry());
       }
@@ -357,7 +377,7 @@ public final class B4aImporter {
         DartSlotViews.slot(program, model, owner, "slot_" + Long.toHexString(offset),
             value.kind(), SourceType.IMPORTED);
       }
-      poolFacts.add(model, fact.toString());
+      poolFacts.add(model, poolJson(fact));
       if (destination != null) DartSlotViews.dataReference(program, model, destination);
       targets.put(offset, new PoolSlot(model, destination));
     }
@@ -385,8 +405,21 @@ public final class B4aImporter {
     for (var address : written) {
       var fact = JsonParser.parseString(poolFacts.getString(address)).getAsJsonObject();
       fact.addProperty("stable", false);
-      poolFacts.add(address, fact.toString());
+      poolFacts.add(address, poolJson(fact));
     }
+  }
+
+  private static String poolJson(JsonObject fact) {
+    // Ghidra stores string properties as UTF-8. Escape surrogate code units
+    // before storage to preserve Dart strings that are not well-formed Unicode.
+    String json = fact.toString();
+    var escaped = new StringBuilder(json.length());
+    for (int i = 0; i < json.length(); i++) {
+      char unit = json.charAt(i);
+      if (Character.isSurrogate(unit)) escaped.append("\\u").append(Integer.toHexString(unit));
+      else escaped.append(unit);
+    }
+    return escaped.toString();
   }
 
   private static boolean matches(ExportString value, byte[] bytes) {
@@ -417,7 +450,10 @@ public final class B4aImporter {
         if (row.size() != 2) throw new IllegalArgumentException("invalid analysis record");
         JsonObject body = row.get(1).getAsJsonObject();
         body.get("name").getAsString();
-        body.get("cid").getAsInt();
+        var cid = body.get("cid");
+        if (cid == null || !cid.isJsonNull() && cid.getAsInt() < 0) {
+          throw new IllegalArgumentException("invalid declaration CID");
+        }
         for (String key : new String[] {"il", "annotations"}) {
           if (!body.has(key)) continue;
           for (var item : body.getAsJsonArray(key)) {
@@ -556,6 +592,7 @@ public final class B4aImporter {
     }
     program.getUsrPropertyManager().removePropertyMap(FACTS);
     program.getUsrPropertyManager().removePropertyMap(ANNOTATIONS);
+    program.getUsrPropertyManager().removePropertyMap(CODE_FACTS);
   }
 
   private void initialize() throws Exception {
@@ -566,11 +603,12 @@ public final class B4aImporter {
     root = program.getGlobalNamespace();
   }
 
-  private void record(JsonElement value) throws Exception {
+  private Address record(JsonElement value) throws CancelledException {
     monitor.checkCancelled();
     Address address = next;
     next = next.add(8);
     facts.add(address, value.toString());
+    return address;
   }
 
   private static boolean hasContent(JsonArray row) {
@@ -606,9 +644,19 @@ public final class B4aImporter {
       Namespace owner = (name.isEmpty() || name.equals("::")) ? library
           : ghidart.listing.DartNamespaces.clazz(program, id, library, name, SourceType.IMPORTED);
       owners.put(id, owner);
-      facts.add(classKey(program, id), cls.toString());
+      var identity = classKey(program, id);
+      facts.add(identity, cls.toString());
     }
     for (var cls : classes.values()) publishLayout(cls);
+    for (var cls : classes.values()) {
+      if (!cls.has("sid")) continue;
+      Address child = classKey(program, cls.get("id").getAsInt());
+      Address parent = classKey(program, cls.get("sid").getAsInt());
+      if (!child.equals(parent) && ghidart.snapshot.DartObjectGraph.isIdentity(program, child)
+          && ghidart.snapshot.DartObjectGraph.isIdentity(program, parent)) {
+        ghidart.snapshot.DartObjectGraph.link(program, child, parent, RefType.DATA);
+      }
+    }
     // Manual L3 import may follow an already-published L2 object graph.
     var objects = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
     if (objects != null) {
@@ -624,8 +672,32 @@ public final class B4aImporter {
     }
   }
 
-  private static Address classKey(Program program, int cid) {
+  public static Address classKey(Program program, int cid) {
     return program.getAddressFactory().getAddressSpace("OTHER").getAddress(0x50_0000_0000L + cid);
+  }
+
+  private void publishCodeFacts(DartCodeIndex index) throws Exception {
+    var evidence = program.getUsrPropertyManager().createStringPropertyMap(CODE_FACTS);
+    var base = program.getImageBase();
+    for (var unit : index.codeUnits()) {
+      monitor.checkCancelled();
+      if (unit.allocationCid() == null && !unit.typeTest() && unit.receiver() == null) continue;
+      var entry = base.add(unit.primaryEntry());
+      var function = program.getFunctionManager().getFunctionAt(entry);
+      if (function == null || function.getBody().getMinAddress().compareTo(base.add(unit.start())) < 0
+          || function.getBody().getMaxAddress().compareTo(base.add(unit.end() - 1)) > 0) continue;
+      var record = new JsonObject();
+      if (unit.typeTest()) record.addProperty("typeTest", true);
+      if (unit.allocationCid() != null) record.addProperty("allocationCid", unit.allocationCid());
+      if (unit.receiver() != null) {
+        var receiver = unit.receiver();
+        record.addProperty("receiverCid", receiver.cid());
+        record.addProperty("required", receiver.required());
+        record.addProperty("optional", receiver.optional());
+        record.addProperty("stackOnly", receiver.stackOnly());
+      }
+      evidence.add(entry, record.toString());
+    }
   }
 
   /** Match Class identities by validated target CID, not by a pretty name or heap address. */
@@ -691,11 +763,11 @@ public final class B4aImporter {
     if (!cls.has("size") || !cls.has("fields")) return;
     int size = cls.get("size").getAsInt();
     if (size <= 0) return;
-    String name = "Class_" + cls.get("id").getAsInt() + "_" + clean(text(cls, "name", "unnamed"));
+    int cid = cls.get("id").getAsInt();
+    String name = "Class_" + cid + "_" + clean(text(cls, "name", "unnamed"));
     CategoryPath category = new CategoryPath("/Dart/B4a/Classes");
-    if (program.getDataTypeManager().getDataType(category, name) != null) return;
     var type = new StructureDataType(category, name, size);
-    type.setDescription("b4a byte layout; tagged/compressed fields are raw storage. " + cls);
+    type.setDescription("b4a byte layout; tagged/compressed fields are raw storage.");
     Map<Integer, JsonObject> fields = new java.util.TreeMap<>();
     Set<Integer> seen = new HashSet<>();
     for (JsonObject parent = cls; parent != null; parent = classes.get(parent.has("sid") ? parent.get("sid").getAsInt() : -1)) {
@@ -706,14 +778,43 @@ public final class B4aImporter {
         if (!field.get("static").getAsBoolean()) fields.putIfAbsent(field.get("offset").getAsInt(), field);
       }
     }
-    for (var item : fields.entrySet()) {
-      int offset = item.getKey();
-      if (offset < 0 || offset >= size) continue;
-      int width = Math.min(slotSize, size - offset);
-      type.replaceAtOffset(offset, Undefined.getUndefinedDataType(width), width,
-          clean(text(item.getValue(), "name", "field")) + "_" + Integer.toHexString(offset), item.getValue().toString());
+    if (program.getDataTypeManager().getDataType(category, name) == null) {
+      for (var item : fields.entrySet()) {
+        int offset = item.getKey();
+        if (offset < 8 || offset > size - slotSize) continue;
+        type.replaceAtOffset(offset, Undefined.getUndefinedDataType(slotSize), slotSize,
+            clean(text(item.getValue(), "name", "field")) + "_" + Integer.toHexString(offset), item.getValue().toString());
+      }
+      program.getDataTypeManager().resolve(type, DataTypeConflictHandler.KEEP_HANDLER);
     }
-    program.getDataTypeManager().resolve(type, DataTypeConflictHandler.KEEP_HANDLER);
+    // Keep one private identity per own declaration. Inherited fields use the
+    // same identity when the SSA engine reconciles different receiver layouts.
+    var identity = classKey(program, cid);
+    ghidart.snapshot.DartObjectGraph.name(program, identity, "Class " + owners.get(cid).getName(true));
+    var fieldKeys = new JsonObject();
+    for (var item : cls.getAsJsonArray("fields")) {
+      var field = item.getAsJsonObject();
+      int offset = field.get("offset").getAsInt();
+      if (field.get("static").getAsBoolean() || offset < 8 || offset > size - slotSize
+          || !text(field, "source", "").equals("snapshot")) continue;
+      var fieldRecord = field.deepCopy();
+      fieldRecord.addProperty("cid", cid);
+      var address = record(fieldRecord);
+      ghidart.snapshot.DartObjectGraph.name(program, address,
+          "Field " + owners.get(cid).getName(true) + "::" + field.get("name").getAsString());
+      fieldKeys.addProperty(Integer.toString(offset), address.toString());
+      ghidart.snapshot.DartObjectGraph.link(program, identity, address, RefType.DATA);
+    }
+    var layout = new JsonObject();
+    layout.addProperty("typePath", type.getPathName());
+    layout.addProperty("word", slotSize);
+    if (cls.has("fbitmap")) {
+      layout.addProperty("unboxed", Long.parseUnsignedLong(cls.get("fbitmap").getAsString().substring(2), 16));
+    }
+    layout.add("fieldKeys", fieldKeys);
+    var evidence = cls.deepCopy();
+    evidence.add("layout", layout);
+    facts.add(classKey(program, cid), evidence.toString());
   }
 
   private void publishRecord(String section, JsonElement value) throws Exception {
@@ -739,7 +840,8 @@ public final class B4aImporter {
   private void publishDeclaration(long offset, JsonArray row) throws Exception {
     JsonObject body = row.get(1).getAsJsonObject();
     declarations++;
-    Namespace owner = owners.getOrDefault(body.get("cid").getAsInt(), root);
+    var cid = body.get("cid");
+    Namespace owner = cid.isJsonNull() ? root : owners.getOrDefault(cid.getAsInt(), root);
     String name = body.get("name").getAsString();
     int separator = name.indexOf("::");
     if (separator >= 0) name = name.substring(separator + 2);

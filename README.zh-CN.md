@@ -72,7 +72,8 @@ if (d instanceof ghidra.app.plugin.processors.sleigh.SleighLanguageDescription s
      入口标签、字符串、对象关系和按池区分的数据。
    - 有匹配的 `b4a.json`：手动执行 **Dart b4a Import**（L3）。
      执行时自动查找二进制旁的配套 JSON，也可在分析选项中指定 **b4a.json path**。
-     新版导出直接提供边界、名称、字符串和全局 PP 值。选中关注的函数后运行 **Dart Value Uses**。
+     新版导出直接提供边界、名称、字符串、全局 PP 值、类布局和 Code 所有者信息。
+     **Dart Value Uses** 据此恢复接收者、分配结果，以及经过调用传播的字段访问。
      使用旧导出、导入被拒或需要完整序列化对象图时，可以运行 **Dart AOT Objects**。
      **Dart AOT Code Boundaries** 对所有快照格式均默认关闭，需要只导入边界时从 One Shot 手动运行。
    - 快照不可读或经过自定义修改：选中 managed 可执行区域，执行

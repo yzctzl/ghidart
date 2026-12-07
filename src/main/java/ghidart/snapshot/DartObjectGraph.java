@@ -97,7 +97,10 @@ public final class DartObjectGraph {
 
   public static boolean isIdentity(Program program, Address address) {
     var block = program.getMemory().getBlock(address);
-    return block != null && block.isArtificial() && block.getName().startsWith("DartObjects_");
+    if (block != null) return block.isArtificial() && block.getName().startsWith("DartObjects_");
+    if (!address.getAddressSpace().getName().equals("OTHER") || name(program, address) == null) return false;
+    var exported = program.getUsrPropertyManager().getStringPropertyMap(ghidart.importer.B4aImporter.FACTS);
+    return exported != null && exported.hasProperty(address);
   }
 
   public static void link(Program program, Address from, Address to, RefType type) {
@@ -197,6 +200,7 @@ public final class DartObjectGraph {
     }
     String name = name(program, address);
     var block = program.getMemory().getBlock(address);
+    if (block == null) return name; // Private imported declaration, without a Listing address.
     if (name == null) {
       var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
       String record = facts == null ? null : facts.getString(address);
@@ -216,6 +220,15 @@ public final class DartObjectGraph {
   public static String relation(Program program, Link edge) {
     if (edge.getReferenceType() == RefType.READ) return "PP read";
     if (edge.getReferenceType() == RefType.WRITE) return "PP write";
+    if (edge.getToAddress().getAddressSpace().getName().equals("OTHER")
+        && program.getMemory().getBlock(edge.getToAddress()) == null
+        && isIdentity(program, edge.getToAddress())) {
+      if (isIdentity(program, edge.getFromAddress())) {
+        return name(program, edge.getToAddress()).startsWith("Field ") ? "field" : "superclass";
+      }
+      var block = program.getMemory().getBlock(edge.getFromAddress());
+      return block != null && block.getName().equals("DartSlots_PP") ? "initial value class" : "declaration";
+    }
     if (!isIdentity(program, edge.getFromAddress()) && isIdentity(program, edge.getToAddress())) {
       var block = program.getMemory().getBlock(edge.getFromAddress());
       return block != null && block.getName().startsWith("DartSlots_") ? "slot record" : "declaration";

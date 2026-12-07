@@ -111,6 +111,7 @@ public final class DartViewsPlugin extends ProgramPlugin {
         {"L1 boundary records", "ghidart.L1.functions"},
         {"L2 object/slot records", "ghidart.L2.objects.v1"},
         {"b4a retained records", B4aImporter.FACTS},
+        {"b4a Code owner records", B4aImporter.CODE_FACTS},
         {"Value-use function records", "ghidart.machineValueUses.v1"}}) {
       var map = properties.getStringPropertyMap(entry[1]);
       lines.add(entry[0] + ": " + (map == null ? "not present" : map.getSize()));
@@ -130,9 +131,11 @@ public final class DartViewsPlugin extends ProgramPlugin {
         lines.add("Incomplete CFG: resolve the unknown flow before relying on inferred parameters.");
       }
     }
-    if (properties.getStringPropertyMap("ghidart.L2.objects.v1") == null) {
-      lines.add("Next: Analysis > One Shot > Dart AOT Objects for supported snapshots. "
-          + "Import matching b4a data first if available; L1 remains independent.");
+    if (B4aImporter.isImported(program)) {
+      lines.add("b4a is the boundary source. Dart AOT Objects is optional for the full snapshot graph.");
+    } else if (properties.getStringPropertyMap("ghidart.L2.objects.v1") == null) {
+      lines.add("Next: Analysis > One Shot > Dart b4a Import if a matching sidecar is available, "
+          + "or Dart AOT Objects for a supported snapshot.");
     }
     lines.add("For pseudocode: select functions and run Dart Value Uses (ABI recovery is on by default). "
         + "This does not run automatically on open.");

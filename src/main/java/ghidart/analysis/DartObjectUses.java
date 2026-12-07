@@ -3,6 +3,7 @@ package ghidart.analysis;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import ghidart.analysis.DartValueAnalyzer.ObjectUse;
+import ghidart.importer.B4aImporter;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.PointerTypedef;
@@ -79,6 +80,7 @@ final class DartObjectUses {
   private final Set<Address> immutableInstances = new HashSet<>();
   private final Map<Address, InstanceFact> instanceFacts = new HashMap<>();
   private final Map<Address, Address> strings = new HashMap<>();
+  private final Map<Address, Address> exportedPoolClasses = new HashMap<>();
   private record Receiver(Address owner, int parameters, boolean stackOnly, int optional) {}
   private final Map<Address, Receiver> receivers = new HashMap<>();
   private final Set<Address> conflictingReceivers = new HashSet<>();
@@ -91,6 +93,9 @@ final class DartObjectUses {
   static DartObjectUses read(Program program, TaskMonitor monitor) throws CancelledException {
     var index = new DartObjectUses(program);
     var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
+    // L2 may retain the VM while rejecting the isolate. Its facts remain useful
+    // in VM code, and the matching export still supplies application layouts.
+    if (program.getMemory().getBlock("DartObjects_isolate") == null) index.readExport(monitor);
     if (facts == null) return index;
     monitor.setMessage("Indexing validated Dart class, field, instance and receiver facts");
     monitor.setIndeterminate(true);
@@ -255,6 +260,79 @@ final class DartObjectUses {
     return index;
   }
 
+  /** Import only proven layouts and entry contracts; b4a's display strings and
+   * logical signatures never supply physical parameter or value storage. */
+  private void readExport(TaskMonitor monitor) throws CancelledException {
+    var properties = program.getUsrPropertyManager();
+    var facts = properties.getStringPropertyMap(B4aImporter.FACTS);
+    var code = properties.getStringPropertyMap(B4aImporter.CODE_FACTS);
+    if (facts == null || code == null) return;
+    monitor.setMessage("Indexing b4a class, field, pool and receiver facts");
+    monitor.setIndeterminate(true);
+    var addresses = program.getAddressFactory();
+    for (var it = facts.getPropertyIterator(B4aImporter.classKey(program, 0),
+        B4aImporter.classKey(program, Integer.MAX_VALUE)); it.hasNext();) {
+      monitor.checkCancelled();
+      Address identity = it.next();
+      var cls = JsonParser.parseString(facts.getString(identity)).getAsJsonObject();
+      if (!cls.has("layout")) continue;
+      var layout = cls.getAsJsonObject("layout");
+      Map<Long, Address> fields = new HashMap<>();
+      for (var field : layout.getAsJsonObject("fieldKeys").entrySet()) {
+        fields.put(Long.valueOf(field.getKey()), addresses.getAddress(field.getValue().getAsString()));
+      }
+      var path = layout.get("typePath").getAsString();
+      int cid = cls.get("id").getAsInt();
+      Address parent = cls.has("sid") ? B4aImporter.classKey(program, cls.get("sid").getAsInt()) : null;
+      long unboxed = layout.has("unboxed") ? layout.get("unboxed").getAsLong() : 0;
+      classes.put(identity, new ClassInfo(identity, cid, cls.get("size").getAsLong(),
+          layout.get("word").getAsInt(), unboxed, parent, path, fields));
+      nativeClasses.put(path, identity);
+    }
+    for (var it = code.getPropertyIterator(); it.hasNext();) {
+      monitor.checkCancelled();
+      Address entry = it.next();
+      var fact = JsonParser.parseString(code.getString(entry)).getAsJsonObject();
+      if (fact.has("allocationCid")) {
+        Address owner = B4aImporter.classKey(program, fact.get("allocationCid").getAsInt());
+        if (classes.containsKey(owner)) allocations.put(entry, owner);
+      } else if (fact.has("receiverCid")) {
+        Address owner = B4aImporter.classKey(program, fact.get("receiverCid").getAsInt());
+        if (classes.containsKey(owner)) receivers.put(entry, new Receiver(owner,
+            fact.get("required").getAsInt(), fact.get("stackOnly").getAsBoolean(),
+            fact.get("optional").getAsInt()));
+      }
+    }
+    var pool = properties.getStringPropertyMap(B4aImporter.POOL_FACTS);
+    if (pool == null) return;
+    for (var it = pool.getPropertyIterator(); it.hasNext();) {
+      monitor.checkCancelled();
+      var address = it.next();
+      String raw = pool.getString(address);
+      if (!raw.contains("\"instanceCid\"")) continue;
+      var fact = JsonParser.parseString(raw).getAsJsonObject();
+      Address type = B4aImporter.classKey(program, fact.get("instanceCid").getAsInt());
+      if (fact.get("stable").getAsBoolean() && classes.containsKey(type)) {
+        exportedPoolClasses.put(address, type);
+      }
+    }
+  }
+
+  private ObjectValue exportedPoolValue(Address site) {
+    if (exportedPoolClasses.isEmpty()) return null;
+    var block = program.getMemory().getBlock("DartSlots_PP");
+    if (block == null) return null;
+    Address type = null;
+    for (var ref : program.getReferenceManager().getReferencesFrom(site)) {
+      if (ref.getSource() != SourceType.ANALYSIS || ref.getReferenceType() != RefType.READ
+          || !block.contains(ref.getToAddress())) continue;
+      Address candidate = exportedPoolClasses.get(ref.getToAddress());
+      if (candidate == null || (type != null && !type.equals(candidate))) return null;
+      type = candidate;
+    }
+    return type == null ? null : new ObjectValue(type, 1, null);
+  }
+
   /** L2 root identities and retained Type owners supplement helper ABI when
    * a stub falls outside L1's bounded codegen recognizers. No names from the symbol
    * tree or Thread offsets participate, and L1 needs none of these facts.
@@ -263,7 +341,8 @@ final class DartObjectUses {
       List<Function> callers, TaskMonitor monitor) throws CancelledException {
     var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
     var result = new HashMap<Address, DartThreadCalls.Contract>();
-    if (facts == null) return result;
+    var exported = program.getUsrPropertyManager().getStringPropertyMap(B4aImporter.CODE_FACTS);
+    if (facts == null && exported == null) return result;
     var targets = new HashSet<Address>();
     for (var caller : callers) {
       for (var callee : caller.getCalledFunctions(monitor)) {
@@ -274,8 +353,14 @@ final class DartObjectUses {
       monitor.checkCancelled();
       DartThreadCalls.Contract agreed = null;
       boolean conflict = false;
+      if (exported != null) {
+        String evidence = exported.getString(target);
+        if (evidence != null && JsonParser.parseString(evidence).getAsJsonObject().has("typeTest")) {
+          agreed = typeTest();
+        }
+      }
       for (var code : ghidart.snapshot.DartObjectGraph.to(program, target)) {
-        String raw = facts.getString(code.getFromAddress());
+        String raw = facts == null ? null : facts.getString(code.getFromAddress());
         if (raw == null || !raw.contains("\"kind\":\"Code\"")) continue;
         // A retained Type owns its generated check stub. This is structural
         // evidence, not a name prefix; ordinary Function-owned code (including
@@ -286,8 +371,7 @@ final class DartObjectUses {
               object.get("refId").getAsInt());
           String ownerFact = facts.getString(owner);
           if (ownerFact != null && JsonParser.parseString(ownerFact).getAsJsonObject().has("type")) {
-            var contract = new DartThreadCalls.Contract("__dart_type_test",
-                List.of("x0", "x1", "x2", "x3", "x8"), false, false, 0);
+            var contract = typeTest();
             if (agreed != null && !agreed.equals(contract)) conflict = true;
             agreed = contract;
           }
@@ -321,6 +405,11 @@ final class DartObjectUses {
     return result;
   }
 
+  private static DartThreadCalls.Contract typeTest() {
+    return new DartThreadCalls.Contract("__dart_type_test",
+        List.of("x0", "x1", "x2", "x3", "x8"), false, false, 0);
+  }
+
   /** Restore only the SDK allocation result, not a logical Dart signature.
    * Native recovery can otherwise combine stale x0/x1 into a 16-byte return.
    * The same Class-owned Code fact used for provenance proves result x0.
@@ -329,7 +418,8 @@ final class DartObjectUses {
   static int allocationReturns(Program program, List<Function> functions, TaskMonitor monitor)
       throws CancelledException {
     var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
-    if (facts == null) return 0;
+    var exported = program.getUsrPropertyManager().getStringPropertyMap(B4aImporter.CODE_FACTS);
+    if (facts == null && exported == null) return 0;
     int changed = 0;
     for (var function : functions) {
       monitor.checkCancelled();
@@ -338,9 +428,10 @@ final class DartObjectUses {
               SourceType.ANALYSIS)
           || !function.getReturn().getSource().isLowerOrEqualPriorityThan(
               SourceType.ANALYSIS)) continue;
-      boolean allocation = false;
+      String evidence = exported == null ? null : exported.getString(function.getEntryPoint());
+      boolean allocation = evidence != null && JsonParser.parseString(evidence).getAsJsonObject().has("allocationCid");
       for (var ref : ghidart.snapshot.DartObjectGraph.to(program, function.getEntryPoint())) {
-        String json = facts.getString(ref.getFromAddress());
+        String json = facts == null ? null : facts.getString(ref.getFromAddress());
         if (json == null || !json.contains("\"kind\":\"Code\"")) continue;
         var code = JsonParser.parseString(json).getAsJsonObject().getAsJsonObject("object");
         if (code == null) continue;
@@ -730,6 +821,8 @@ final class DartObjectUses {
                 if (other.getOpcode() == PcodeOp.LOAD && other.getSeqnum().getTarget().equals(op.getSeqnum().getTarget())) loads++;
               }
               if (loads == 1 && node.getSize() == 8) {
+                result = exportedPoolValue(op.getSeqnum().getTarget());
+                if (result != null) break;
                 Address type = null;
                 Address targetInst = null;
                 boolean sameInstance = true;
@@ -794,7 +887,9 @@ final class DartObjectUses {
               Address target = op.getInput(0).getAddress();
               Address type = allocations.get(target);
               var callee = program.getFunctionManager().getFunctionAt(target);
-              if (type != null && callee != null) {
+              if (type != null && callee != null
+                  && callee.getSignatureSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)
+                  && callee.getReturn().getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)) {
                 var storage = callee.getReturn().getVariableStorage().getVarnodes();
                 if (storage.length == 1 && storage[0].getSize() == 8
                     && storage[0].getAddress().equals(program.getRegister("x0").getAddress())) {
@@ -808,7 +903,8 @@ final class DartObjectUses {
                 var plain = returned;
                 while (plain instanceof ghidra.program.model.data.TypeDef alias) plain = alias.getDataType();
                 var storage = callee.getReturn().getVariableStorage();
-                if (plain instanceof ghidra.program.model.data.Pointer pointer
+                if (DartTypeContracts.ownsReturn(callee)
+                    && plain instanceof ghidra.program.model.data.Pointer pointer
                     && pointer.getDataType() != null
                     && ghidra.program.model.data.ComponentOffsetSettingsDefinition.DEF.getValue(returned.getDefaultSettings()) == 1
                     && storage.isRegisterStorage() && storage.size() == 8

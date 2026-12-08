@@ -224,6 +224,10 @@
       <register name="x2" />
       <register name="x8" />
       <register name="x15" />
+      <!-- TypeTestABI does not clobber the dispatch-table or Thread pointer.
+           Keep heap-base/pool refresh effects conservative across slow paths. -->
+      <register name="x21" />
+      <register name="x26" />
       <register name="x29" />
       <register name="x30" />
       <register name="sp" />

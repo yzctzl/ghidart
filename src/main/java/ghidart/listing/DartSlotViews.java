@@ -39,6 +39,29 @@ public final class DartSlotViews {
     return model(program, structure.equals("DartThread") ? "THR" : "PP", length, monitor);
   }
 
+  /** Coordinate a proved two-level THR access without guessing Thread layout.
+   * Reads and writes to the same pointer field/offset share a native XREF target.
+   * No static-field-table identity or initial snapshot value is inferred here.
+   */
+  public static Address indirectSlot(Program program, long pointer, long offset, int width,
+      TaskMonitor monitor) throws IOException, CancelledException {
+    if (offset < 0 || offset > 0x1000000 || offset % 8 != 0 || width < 1 || width > 8) return null;
+    String table = "THR_" + Long.toHexString(pointer);
+    Address start = model(program, table, offset + Math.max(8, width), monitor);
+    Address slot = start.add(offset);
+    try {
+      Namespace library = DartNamespaces.namespace(program, program.getGlobalNamespace(), "Library", false, SourceType.ANALYSIS);
+      Namespace owner = DartNamespaces.namespace(program,
+          DartNamespaces.namespace(program, library, "THR", false, SourceType.ANALYSIS),
+          "pointer_" + Long.toHexString(pointer), false, SourceType.ANALYSIS);
+      slot(program, slot, owner, "slot_" + offset / 8,
+          "THR[+0x" + Long.toHexString(pointer) + "] +0x" + Long.toHexString(offset)
+              + "; live indirect value; not a snapshot constant", SourceType.ANALYSIS);
+      return slot;
+    } catch (IOException e) { throw e; }
+    catch (Exception e) { throw new IOException("Cannot describe indirect THR slot", e); }
+  }
+
   private static Address model(Program program, String name, long length, TaskMonitor monitor)
       throws IOException, CancelledException {
     monitor.checkCancelled();
@@ -153,6 +176,10 @@ public final class DartSlotViews {
     String name = symbol == null ? "offset_" + Long.toHexString(model.getOffset()) : symbol.getName();
     if (block.getName().equals("DartSlots_THR")) {
       return "THR+0x" + Long.toHexString(model.getOffset()) + " (" + name + "): runtime value";
+    }
+    if (block.getName().startsWith("DartSlots_THR_")) {
+      return "THR[+0x" + block.getName().substring("DartSlots_THR_".length())
+          + "] +0x" + Long.toHexString(model.getOffset()) + " (" + name + "): runtime value";
     }
     Address record = forRecord(program, model);
     if (record != null) {

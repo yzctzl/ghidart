@@ -181,13 +181,18 @@ public final class DartPoolReferences {
         Address field = null;
         for (var reference : program.getReferenceManager().getReferencesFrom(site.getKey())) {
           var block = program.getMemory().getBlock(reference.getToAddress());
-          if (!reference.getReferenceType().isRead() || block == null || !block.getName().equals("DartSlots_THR")) continue;
+          if (!reference.getReferenceType().isRead() || block == null
+              || !(block.getName().equals("DartSlots_THR") || block.getName().startsWith("DartSlots_THR_"))) continue;
           if (field != null && !field.equals(reference.getToAddress())) { ambiguous = true; break; }
           field = reference.getToAddress();
         }
         if (!ambiguous && field != null) {
           var symbol = program.getSymbolTable().getPrimarySymbol(field);
           String name = symbol == null ? "offset_" + Long.toHexString(field.getOffset()) : symbol.getName();
+          var block = program.getMemory().getBlock(field);
+          if (block.getName().startsWith("DartSlots_THR_")) {
+            name = block.getName().substring("DartSlots_THR_".length()) + "_" + name;
+          }
           if (DartValueAnalyzer.nameExpression(program, function, high,
               site.getValue().getFirst().getOutput(), "thr_" + name)) named++;
         }

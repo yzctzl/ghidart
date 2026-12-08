@@ -1,10 +1,10 @@
 package ghidart.listing;
 
 import com.google.gson.GsonBuilder;
-import com.google.gson.JsonParser;
 import ghidra.framework.plugintool.ComponentProviderAdapter;
 import ghidart.importer.B4aImporter;
 import ghidart.snapshot.DartObjectGraph;
+import ghidart.snapshot.DartProgramFacts;
 import ghidra.app.services.GoToService;
 import ghidra.framework.plugintool.PluginTool;
 import ghidra.program.model.address.Address;
@@ -50,8 +50,7 @@ final class DartObjectProvider extends ComponentProviderAdapter {
   private final JButton classLayout = new JButton("Class Layout");
   private ghidra.program.model.data.DataType selectedLayout;
   private static final int PAGE_SIZE = 200;
-  private record Relation(String label, Address target, DartObjectGraph.Link edge) {}
-  private final ArrayList<Relation> relations = new ArrayList<>();
+  private final ArrayList<DartProgramFacts.Relation> relations = new ArrayList<>();
   private int page;
   private final DefaultTableModel model = new DefaultTableModel(new String[] {"Relation", "Object / location"}, 0) {
     @Override public boolean isCellEditable(int row, int column) { return false; }
@@ -177,10 +176,7 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     showDetails();
     var function = program.getFunctionManager().getFunctionContaining(address);
     if (function != null && !function.getEntryPoint().equals(address)) add("containing function", function.getEntryPoint());
-    for (var edge : DartObjectGraph.from(program, address)) relations.add(new Relation(" →", edge.getToAddress(), edge));
-    for (var edge : DartObjectGraph.to(program, address)) relations.add(new Relation(" ←", edge.getFromAddress(), edge));
-    for (var ref : program.getReferenceManager().getReferencesFrom(address)) add("XREF → " + ref.getReferenceType(), ref.getToAddress());
-    for (var ref : program.getReferenceManager().getReferencesTo(address)) add("XREF ← " + ref.getReferenceType(), ref.getFromAddress());
+    relations.addAll(DartProgramFacts.relations(program, address));
     renderPage();
   }
 
@@ -205,11 +201,9 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     String slot = DartSlotViews.summary(program, selected);
     if (!slot.isEmpty()) text.append(slot).append('\n');
     var json = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
-    for (String source : new String[] {"ghidart.L2.objects.v1", B4aImporter.FACTS}) {
-      var facts = program.getUsrPropertyManager().getStringPropertyMap(source);
-      String record = facts == null ? null : facts.getString(selected);
-      if (record == null) continue;
-      var node = JsonParser.parseString(record).getAsJsonObject();
+    for (var record : DartProgramFacts.records(program, selected)) {
+      String source = record.source();
+      var node = record.value();
       var layout = node.has("layout") && node.get("layout").isJsonObject()
           ? node.getAsJsonObject("layout") : null;
       if (layout != null && layout.has("typePath")) {
@@ -272,7 +266,7 @@ final class DartObjectProvider extends ComponentProviderAdapter {
   }
 
   private void add(String relation, Address target) {
-    relations.add(new Relation(relation, target, null));
+    relations.add(new DartProgramFacts.Relation(relation, target));
   }
 
   /** Resolve only one page. Shared null/types can have over 100,000 neighbours;
@@ -293,9 +287,7 @@ final class DartObjectProvider extends ComponentProviderAdapter {
         description = target + " — " + function.getName(true) + " + 0x"
             + Long.toHexString(target.subtract(function.getEntryPoint()));
       }
-      String label = row.edge() == null ? row.label()
-          : DartObjectGraph.relation(program, row.edge()) + row.label();
-      model.addRow(new Object[] {label, description});
+      model.addRow(new Object[] {row.description(program), description});
     }
     previous.setEnabled(page > 0);
     next.setEnabled(end < relations.size());

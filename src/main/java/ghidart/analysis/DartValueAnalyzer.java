@@ -162,6 +162,7 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
       MessageLog log) throws CancelledException {
     if (recoverAbi && !new DartAbiAnalyzer().added(program, entries, monitor, log)) return false;
     var objects = DartObjectUses.read(program, monitor);
+    var tables = ghidart.snapshot.DartProgramFacts.Index.read(program, monitor);
     var decompiler = new DecompInterface();
     int functions = 0;
     int uses = 0;
@@ -232,12 +233,24 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
             continue;
           }
           monitor.setMessage(current + ": collecting SSA uses");
-          var facts = collect(program, function, result.getHighFunction(), monitor);
+          var facts = collect(program, function, result.getHighFunction(), monitor, tables);
           monitor.setMessage(current + ": saving references and names");
           var semantics = objects.collect(function, result.getHighFunction(), monitor);
           var semanticLinks = new ArrayList<>(facts.links());
           for (var use : semantics.uses()) {
             semanticLinks.add(new Link(use.site(), use.declaration(), "declaration"));
+          }
+          for (var use : facts.uses()) {
+            if (use.origin() == null || !use.origin().startsWith("THR_TABLE:")) continue;
+            if (!use.kind().equals("read") && !use.kind().equals("write")) continue;
+            long pointer = Long.parseUnsignedLong(use.origin().substring(10), 16);
+            try {
+              Address model = ghidart.listing.DartSlotViews.indirectSlot(
+                  program, pointer, use.value(), use.width(), monitor);
+              if (model != null) semanticLinks.add(new Link(use.site(), model.toString(), use.kind()));
+            } catch (java.io.IOException e) {
+              throw new IllegalStateException("Cannot publish indirect THR access", e);
+            }
           }
           links += save(program, function, new Facts(facts.uses(), semanticLinks));
           var property = program.getUsrPropertyManager().getStringPropertyMap(OBJECT_USES);
@@ -279,7 +292,12 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
 
   private static Facts collect(Program program, Function function, HighFunction high,
       TaskMonitor monitor) throws CancelledException {
-    var values = new Values(program, function, monitor);
+    return collect(program, function, high, monitor, null);
+  }
+
+  private static Facts collect(Program program, Function function, HighFunction high,
+      TaskMonitor monitor, ghidart.snapshot.DartProgramFacts.Index tables) throws CancelledException {
+    var values = new Values(program, function, monitor, tables);
     var uses = new LinkedHashSet<Use>();
     var links = new LinkedHashSet<Link>();
     var operations = high.getPcodeOps();
@@ -659,10 +677,18 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
     private final Map<Varnode, Set<Term>> cache = new HashMap<>();
     private final Set<Varnode> pending = new HashSet<>();
 
+    private final ghidart.snapshot.DartProgramFacts.Index tables;
+
     Values(Program program, Function function, TaskMonitor monitor) {
+      this(program, function, monitor, null);
+    }
+
+    Values(Program program, Function function, TaskMonitor monitor,
+        ghidart.snapshot.DartProgramFacts.Index tables) {
       this.program = program;
       this.function = function;
       this.monitor = monitor;
+      this.tables = tables;
     }
 
     Set<Term> read(Varnode node) throws CancelledException {
@@ -690,7 +716,32 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
             : "definition@" + op.getSeqnum();
         return Set.of(new Term("PP:" + source, 0));
       }
+      if (node.isInput() && node.getSize() == 8) {
+        if (node.getAddress().equals(program.getRegister("x21").getAddress())) {
+          return Set.of(new Term("GDT", 0));
+        }
+        if (node.getAddress().equals(program.getRegister("x26").getAddress())) {
+          return Set.of(new Term("THR", 0));
+        }
+      }
       if (op == null) return Set.of();
+      if (op.getOpcode() == PcodeOp.LOAD && node.getSize() == 8) {
+        var addresses = read(op.getInput(1));
+        var result = new LinkedHashSet<Term>();
+        for (var address : addresses) {
+          if ("GDT".equals(address.origin()) && tables != null && address.value() % 8 == 0) {
+            // ARM64 DispatchTable::kOriginElement is 4096 (dispatch_table.h).
+            // The serialized table is indexed from its start, not GDT itself.
+            Address target = tables.dispatchTarget(op.getSeqnum().getTarget(), 4096 + address.value() / 8);
+            if (target == null) return Set.of();
+            result.add(new Term(null, target.getOffset()));
+          } else if ("THR".equals(address.origin()) && address.value() >= 0
+              && address.value() <= 0xffff && address.value() % 8 == 0) {
+            result.add(new Term("THR_TABLE:" + Long.toHexString(address.value()), 0));
+          } else return Set.of();
+        }
+        return Set.copyOf(result);
+      }
       if (op.getOpcode() == PcodeOp.MULTIEQUAL) {
         Set<Term> result = null;
         for (var input : op.getInputs()) {
@@ -738,8 +789,12 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
       int code = op.getOpcode();
       if (code == PcodeOp.PTRADD) {
         var scale = read(op.getInput(2));
-        if (scale.size() != 1 || scale.iterator().next().origin() != null || b.origin() != null) return null;
-        b = new Term(null, b.value() * scale.iterator().next().value());
+        if (scale.size() != 1 || scale.iterator().next().origin() != null) return null;
+        long factor = scale.iterator().next().value();
+        // Native pointer normalization may put an address in the index input
+        // with scale 1 and a constant base. Scaling a symbolic pointer is invalid.
+        if (b.origin() != null && factor != 1) return null;
+        b = new Term(b.origin(), b.value() * factor);
         code = PcodeOp.INT_ADD;
       } else if (code == PcodeOp.PTRSUB) code = PcodeOp.INT_ADD;
       if (a.origin() != null || b.origin() != null) {

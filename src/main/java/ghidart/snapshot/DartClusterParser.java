@@ -733,18 +733,11 @@ public final class DartClusterParser {
               || mintValues.containsKey(ce.ownerRef)
               || (vmResult != null && vmResult.integer(ce.ownerRef) != null)) {
             ownerKind = "Mint";
-            Long mv = mintValues.get(ce.ownerRef);
-            if (mv == null && vmResult != null) {
-              mv = vmResult.integer(ce.ownerRef);
-            }
-            if (mv != null) {
-              String mintClass = cidNames.get(mv.intValue());
-              if (mintClass != null && !mintClass.isEmpty()) {
-                fnName = mintClass + "_mint_0x" + Long.toHexString(mv);
-              } else {
-                fnName = "fn_mint_0x" + Long.toHexString(mv);
-              }
-            }
+            // Precompiler::DropFunctions substitutes owner.GetClassId(), not
+            // the declaring application's Class ID. A common value is Function
+            // itself. Preserve the integer fact; it cannot name this method.
+            // The publisher assigns a stable address name in Unresolved.
+
           } else if (ownerCid != null) {
             ownerKind = ct.nameOf(ownerCid);
             fnName = "Stub_" + ownerKind + "_" + ce.ownerRef;

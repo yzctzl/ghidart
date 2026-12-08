@@ -127,8 +127,10 @@ final class DartSnapshotSymbols {
       } else if (declaration != null && declaration.cid == objects.profile.cids.field) {
         parent = owner(declaration.ownerRefId, new HashSet<>());
       } else {
-        parent = namespace(namespace(root, "Runtime", false), snapshot.scope(), false);
-        if (pretty == null) name = old;
+        String kind = objects.ownerKindByCodeSlot.get(code.clusterIndex);
+        parent = namespace(namespace(root, "Mint".equals(kind) || "Null".equals(kind)
+            ? "Unresolved" : "Runtime", false), snapshot.scope(), false);
+        name = pretty == null ? generated : name;
       }
       if (scopedFunctions.contains(function.getEntryPoint())) {
         if (pretty != null) label(function.getEntryPoint(), name, parent);
@@ -136,8 +138,10 @@ final class DartSnapshotSymbols {
       }
       String legacyPretty = pretty == null ? null
           : ghidra.program.model.symbol.SymbolUtilities.replaceInvalidChars(pretty, true);
+      boolean legacyDropped = "Mint".equals(objects.ownerKindByCodeSlot.get(code.clusterIndex))
+          && old.matches(".*_mint_0x[0-9a-f]+");
       if (!old.equals(generated) && !old.equals(clean(pretty)) && !old.equals(legacyPretty)
-          && !(old.equals(name) && function.getParentNamespace().equals(parent))) continue;
+          && !legacyDropped && !(old.equals(name) && function.getParentNamespace().equals(parent))) continue;
       function.setParentNamespace(parent);
       function.setName(name, SourceType.ANALYSIS);
       scopedFunctions.add(function.getEntryPoint());

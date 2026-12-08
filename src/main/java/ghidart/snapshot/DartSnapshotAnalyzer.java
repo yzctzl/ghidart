@@ -873,7 +873,7 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
     complete &= enhance(program, semantics, 2, "semantic facts", () -> {
       publishSemanticFacts(program, snapshot, anchor, monitor);
     }, log);
-    complete &= enhance(program, option, 10, "symbol hierarchy", () -> {
+    complete &= enhance(program, option, 11, "symbol hierarchy", () -> {
       DartSnapshotSymbols.publish(program, snapshot, anchor, monitor, log);
     }, log);
     String typeOption = OWNER + "." + snapshot.scope() + ".classTypes";

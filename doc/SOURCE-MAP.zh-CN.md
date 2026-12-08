@@ -38,6 +38,8 @@ Ghidra 里的函数名、调用参数和字符串可以出现在同一段伪代�
 
 ## 2. 没找到函数，或者入口落在另一个函数中
 
+打开后没有看到函数，先在 Console 和 **Dart → Show Analysis Status** 查实际走了哪条路径。[DartViewsPlugin](../src/main/java/ghidart/listing/DartViewsPlugin.java) 把首次分析交给 Ghidra 的后台队列，[DartStartupAnalyzer](../src/main/java/ghidart/analysis/DartStartupAnalyzer.java) 按 L3、L2、L1 的顺序协调。JSON 通过验证后，L2 对象图仍可从 One Shot 单独读取。已有分析结果的数据库会直接使用保存的结果。
+
 | 眼下的情况 | 沿哪条路查 |
 | --- | --- |
 | 只跑了 **Dart Machine Code Functions** | 从 [DartFunctionAnalyzer](../src/main/java/ghidart/analysis/DartFunctionAnalyzer.java) 的 `recover` 追入口来源、选定的托管区和分支。先确认入口为何成为候选，再查它为何与已有函数冲突，或在哪条分支失去可证明的后继。 |

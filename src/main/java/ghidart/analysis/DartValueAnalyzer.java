@@ -123,7 +123,7 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
   @Override
   public void registerOptions(Options options, Program program) {
     options.registerOption(ABI_FIRST, true, null,
-        "Recover physical ABI first, then apply proved object types in call-graph order. Import remains manual.");
+        "Recover physical ABI first, then apply proved object types in call-graph order.");
     options.registerOption(TIMEOUT, 20, null,
         "Maximum native decompiler time per function (1–300 seconds). "
             + "Timed-out functions are reported without inferred facts.");

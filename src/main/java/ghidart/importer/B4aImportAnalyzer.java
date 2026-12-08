@@ -12,7 +12,7 @@ import ghidra.program.model.listing.Program;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 
-/** Sidecars are discovered when explicitly run; importing a file must stay lightweight. */
+/** Imports a sidecar on request or as the first stage of Dart startup analysis. */
 public final class B4aImportAnalyzer extends AbstractAnalyzer {
   private final DartAotAnalyzer source = new DartAotAnalyzer();
 
@@ -26,7 +26,7 @@ public final class B4aImportAnalyzer extends AbstractAnalyzer {
 
   @Override
   public boolean getDefaultEnablement(Program program) {
-    // Sidecar presence must not silently start whole-image disassembly.
+    // The startup analyzer chooses between L3 and L2.
     return false;
   }
 
@@ -49,20 +49,27 @@ public final class B4aImportAnalyzer extends AbstractAnalyzer {
   public boolean added(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
     try (var output = new DartAnalysisLog(program, log)) {
+      return importSidecar(program, monitor, output.messages(), true);
+    }
+  }
+
+  public boolean importSidecar(Program program, TaskMonitor monitor, MessageLog log,
+      boolean reportMissing) throws CancelledException {
+    try {
       var path = source.findMetadata(program);
       if (path.isEmpty()) {
-        output.messages().appendMsg(getName(), "No b4a.json found. Set b4a.json path or place it beside the binary.");
+        if (reportMissing) {
+          log.appendMsg(getName(), "No b4a.json found. Set b4a.json path or place it beside the binary.");
+        }
         return false;
       }
-      try {
-        B4aImporter.importFile(program, path.get(), monitor, output.messages());
-        return true;
-      } catch (CancelledException e) {
-        throw e;
-      } catch (Exception e) {
-        output.messages().appendMsg(getName(), "Import rejected; changes rolled back: " + e.getMessage());
-        return false;
-      }
+      B4aImporter.importFile(program, path.get(), monitor, log);
+      return true;
+    } catch (CancelledException e) {
+      throw e;
+    } catch (Exception e) {
+      log.appendMsg(getName(), "Import rejected: " + e.getMessage());
+      return false;
     }
   }
 }

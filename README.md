@@ -30,19 +30,23 @@ Install the ZIP from `dist/`, or run `./gradlew --no-daemon installExtension` an
    Use `dart-r23` for Dart 2.13-era binaries known to use x23 as a dedicated heap
    base. For ELF with modified snapshot markers, select the Dart language manually
    in the standard ELF loader.
-2. Open **Analysis → One Shot**. Dart analyzers are disabled by default.
+2. Open the program in CodeBrowser. **Dart Startup Analysis** runs in the background.
+   It first tries a matching `b4a.json` beside the binary (L3). If the export is
+   missing or fails validation, it reads the snapshot (L2). If the snapshot layout
+   is unsupported, it can recover functions from a confirmed Dart instruction
+   range (L1). Check **Dart → Show Analysis Status** and the Console for the result.
+3. Open the Decompiler on a function. For deeper ABI and type recovery, select the
+   functions you want to inspect and run **Dart Value Uses**. Include callees
+   whose return types you need. This pass decompiles each selected function, so it
+   is best run on the part of the call graph you are investigating.
 
-   | What you have | What to run |
-   | --- | --- |
-   | A binary with a readable snapshot | **Dart AOT Objects** (L2) |
-   | An existing matching `b4a.json`, or an L2 gap that b4a can fill | **Dart b4a Import** (L3). Place the JSON beside the binary or set **b4a.json path**. For ranges and entry points alone, use **Dart AOT Code Boundaries**. |
-   | An unreadable snapshot and no matching JSON | Select the Dart executable region and run **Dart Machine Code Functions** (L1). Supply known addresses through **Confirmed entry addresses** if needed. |
-
-3. Select the functions of interest and run **Dart Value Uses**, then open the
-   Decompiler. Include callees if you need to follow their return types. For
-   storage and calling conventions alone, run **Dart ABI**. L2 and L3 read their
-   entire inputs regardless of selection. For a separately packaged loading unit,
-   place its parent and ancestors beside it or set **Parent AOT file**.
+Use **Analysis → One Shot** to run a specific stage. **Dart b4a Import** accepts
+an explicit **b4a.json path**. **Dart AOT Objects** exposes the full snapshot
+object graph, and accepts **Parent AOT file** for a separately packaged loading unit.
+If no managed region can be verified, select it yourself before running
+**Dart Machine Code Functions**. **Dart ABI** runs storage and calling-convention
+recovery alone. To choose the workflow manually, disable **Dart Startup Analysis**
+in the program's analysis options.
 
 ### Options and troubleshooting
 

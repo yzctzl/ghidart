@@ -94,52 +94,58 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
   public boolean added(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
     try (var output = new DartAnalysisLog(program, log)) {
-      try {
-        Recovery recovery = DartLoadingUnits.isUnit(program, parentFile)
-            ? new Recovery(DartLoadingUnits.read(program, parentFile, monitor), "")
-            : readForPublication(program, monitor);
-        List<Snapshot> snapshots = recovery.snapshots();
-        if (snapshots.isEmpty()) {
-          recoverL1(program, "UNAVAILABLE", "No mapped AOT snapshot symbols", monitor, output.messages());
-          return true;
-        }
-        // Cluster decoding, reference bounds and image ranges are checked before the
-        // transaction. No weak caches or partial Results escape this pass.
-        int transaction = program.startTransaction("Publish Dart AOT objects");
-        boolean commit = false;
-        try (var graph = DartObjectGraph.batch(program, monitor)) {
-          DartObjectGraph.migrate(program, monitor);
-          ghidart.listing.DartNamespaces.migrate(program, monitor);
-          for (Snapshot snapshot : snapshots) publish(program, snapshot, monitor, output.messages());
-          DartAotAnalyzer.shortenEntryLabels(program, monitor);
-          boolean slotDisplay = enhance(program, OWNER + ".slotDisplay", 1, "slot display", () -> {
-            ghidart.listing.DartSlotViews.upgradeAnchors(program, monitor);
-          }, output.messages());
-          ghidart.importer.B4aImporter.restoreModelReferences(program, monitor);
-          monitor.checkCancelled();
-          boolean partial = !recovery.failure().isEmpty() || !slotDisplay
-              || snapshots.stream().anyMatch(snapshot -> program.getOptions(OWNER)
-                  .getBoolean(OWNER + "." + snapshot.scope() + ".partial", false));
-          var options = program.getOptions(OWNER);
-          options.setString("L2.status", partial ? "PARTIAL" : "PUBLISHED");
-          if (recovery.failure().isEmpty()) {
-            options.removeOption("L2.recovery.error");
-          } else {
-            options.setString("L2.recovery.error", recovery.failure());
-            logRecovery(program, snapshots, recovery.failure(), monitor, output.messages());
-          }
-          graph.flush();
-          monitor.checkCancelled();
-          commit = true;
-        } finally {
-          program.endTransaction(transaction, commit);
-        }
+      return analyze(program, monitor, output.messages());
+    }
+  }
+
+  /** Run as the snapshot stage of startup, using the coordinator's log. */
+  public boolean analyze(Program program, TaskMonitor monitor, MessageLog log)
+      throws CancelledException {
+    try {
+      Recovery recovery = DartLoadingUnits.isUnit(program, parentFile)
+          ? new Recovery(DartLoadingUnits.read(program, parentFile, monitor), "")
+          : readForPublication(program, monitor);
+      List<Snapshot> snapshots = recovery.snapshots();
+      if (snapshots.isEmpty()) {
+        recoverL1(program, "UNAVAILABLE", "No mapped AOT snapshot symbols", monitor, log);
         return true;
-      } catch (IOException | IllegalArgumentException | MemoryAccessException e) {
-        monitor.checkCancelled();
-        recoverL1(program, "REJECTED", "L2 rejected: " + e.getMessage(), monitor, output.messages());
-        return false;
       }
+      // Cluster decoding, reference bounds and image ranges are checked before the
+      // transaction. No weak caches or partial Results escape this pass.
+      int transaction = program.startTransaction("Publish Dart AOT objects");
+      boolean commit = false;
+      try (var graph = DartObjectGraph.batch(program, monitor)) {
+        DartObjectGraph.migrate(program, monitor);
+        ghidart.listing.DartNamespaces.migrate(program, monitor);
+        for (Snapshot snapshot : snapshots) publish(program, snapshot, monitor, log);
+        DartAotAnalyzer.shortenEntryLabels(program, monitor);
+        boolean slotDisplay = enhance(program, OWNER + ".slotDisplay", 1, "slot display", () -> {
+          ghidart.listing.DartSlotViews.upgradeAnchors(program, monitor);
+        }, log);
+        ghidart.importer.B4aImporter.restoreModelReferences(program, monitor);
+        monitor.checkCancelled();
+        boolean partial = !recovery.failure().isEmpty() || !slotDisplay
+            || snapshots.stream().anyMatch(snapshot -> program.getOptions(OWNER)
+                .getBoolean(OWNER + "." + snapshot.scope() + ".partial", false));
+        var options = program.getOptions(OWNER);
+        options.setString("L2.status", partial ? "PARTIAL" : "PUBLISHED");
+        if (recovery.failure().isEmpty()) {
+          options.removeOption("L2.recovery.error");
+        } else {
+          options.setString("L2.recovery.error", recovery.failure());
+          logRecovery(program, snapshots, recovery.failure(), monitor, log);
+        }
+        graph.flush();
+        monitor.checkCancelled();
+        commit = true;
+      } finally {
+        program.endTransaction(transaction, commit);
+      }
+      return true;
+    } catch (IOException | IllegalArgumentException | MemoryAccessException e) {
+      monitor.checkCancelled();
+      recoverL1(program, "REJECTED", "L2 rejected: " + e.getMessage(), monitor, log);
+      return false;
     }
   }
 

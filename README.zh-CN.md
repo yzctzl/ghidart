@@ -21,15 +21,10 @@ export GHIDRA_INSTALL_DIR=/path/to/ghidra_12.2_PUBLIC
 ## 分析文件
 
 1. ELF 选择 **Dart AOT ELF**。Mach-O 使用 Ghidra 原生加载器，选择 ARM64 slice、语言 `AARCH64:LE:64:dart` 和编译器 `dart`。对已确认用 x23 作为独立堆基址的 Dart 2.13 时代样本，选 `dart-r23`。ELF 的快照标记经过修改时，可以在原生 ELF 加载器中手动选择 Dart 语言。
-2. 打开 **Analysis → One Shot**。Dart 分析器默认关闭。
+2. 在 CodeBrowser 中打开程序，**Dart Startup Analysis** 会在后台开始。它先验证二进制旁边的 `b4a.json`（L3）。找不到导出或验证失败时，改读快照（L2）。快照格式无法识别时，如果能确认 Dart 指令范围，就从这段机器码恢复函数（L1）。结果可在 **Dart → Show Analysis Status** 和 Console 查看。
+3. 选中函数即可打开 Decompiler。要深入恢复调用约定和类型，可以选中关心的函数再运行 **Dart Value Uses**。要追踪被调用函数的返回类型，把它也纳入选择范围。这一步会逐个反编译，适合针对当前关心的调用链运行。
 
-   | 手里有什么 | 运行 |
-   | --- | --- |
-   | 二进制中的快照可读 | **Dart AOT Objects**（L2） |
-   | 已有匹配的 `b4a.json`，或 b4a 能补上 L2 的缺口 | **Dart b4a Import**（L3）。把 JSON 放在二进制旁边，或设置 **b4a.json path**。只要范围和入口时，用 **Dart AOT Code Boundaries**。 |
-   | 快照不可读，也没有匹配的 JSON | 选中 Dart 托管代码区，运行 **Dart Machine Code Functions**（L1）。有已知入口时可填写 **Confirmed entry addresses**。 |
-
-3. 选中要看的函数，运行 **Dart Value Uses**，然后打开 Decompiler。要追踪被调用函数的返回类型，把它也纳入选择范围。只看存储和调用约定时，运行 **Dart ABI**。L2 和 L3 都会读取完整输入。分析单独打包的延迟加载单元时，把父文件和必要的祖先单元放在旁边，或用 **Parent AOT file** 指定父文件。
+也可以从 **Analysis → One Shot** 单独运行某一步。**Dart b4a Import** 可以通过 **b4a.json path** 指定导出。**Dart AOT Objects** 可以读完整的快照对象图，分析单独打包的延迟加载单元时可用 **Parent AOT file** 指定父文件。如果无法确认托管代码区域，手动选中对应范围再运行 **Dart Machine Code Functions**。只需恢复存储和调用约定时用 **Dart ABI**。想自己选择步骤，可以在程序的分析选项里关闭 **Dart Startup Analysis**。
 
 ### 常用选项和排错
 

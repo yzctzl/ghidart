@@ -33,6 +33,7 @@ public final class DartViewsPlugin extends ProgramPlugin {
     super(tool);
     objects = new DartObjectProvider(tool, getName());
     action("Show Analysis Status", false, this::showStatus);
+    action("Analyze Current Function", this::analyzeFunction);
     action("Browse Dart Records", () -> objects.show(currentProgram, currentLocation.getAddress()));
     action("Show Dart Records", this::showRecords);
     action("Show Value Uses", this::showUses);
@@ -108,6 +109,26 @@ public final class DartViewsPlugin extends ProgramPlugin {
     tool.addAction(action);
   }
 
+  /** Queue work through the tool; never decompile on Swing's event thread. */
+  private void analyzeFunction() {
+    var function = currentProgram.getFunctionManager().getFunctionContaining(currentLocation.getAddress());
+    if (function == null) { print("Place the cursor inside a Dart function."); return; }
+    Address entry = function.getEntryPoint();
+    tool.executeBackgroundCommand(new ghidra.framework.cmd.BackgroundCommand<Program>(
+        "Analyze Dart function", true, true, false) {
+      @Override public boolean applyTo(Program program, ghidra.util.task.TaskMonitor monitor) {
+        try {
+          var log = new ghidra.app.util.importer.MessageLog();
+          boolean ok = new DartValueAnalyzer().added(program,
+              new ghidra.program.model.address.AddressSet(entry), monitor, log);
+          print(log.toString());
+          for (String line : analysisStatus(program, entry)) print(line);
+          return ok;
+        } catch (ghidra.util.exception.CancelledException e) { return false; }
+      }
+    }, currentProgram);
+  }
+
   private void print(String text) {
     var console = tool.getService(ConsoleService.class);
     if (console != null) console.println(text);
@@ -145,6 +166,7 @@ public final class DartViewsPlugin extends ProgramPlugin {
       lines.add("Current function: " + function.getName(true) + " @ " + function.getEntryPoint());
       String scope = DartNamespaces.scopeDescription(function);
       if (!scope.isEmpty()) lines.add(scope);
+      lines.addAll(ghidart.snapshot.DartProgramFacts.functionIssues(program, function));
       lines.add("Physical prototype (" + function.getSignatureSource() + "): " + function.getPrototypeString(false, false));
       var uses = properties.getStringPropertyMap("ghidart.machineValueUses.v1");
       lines.add("Saved value analysis here: " + (uses != null && uses.hasProperty(function.getEntryPoint()) ? "present" : "not present"));

@@ -6,6 +6,9 @@ import ghidart.importer.B4aImporter;
 import ghidart.listing.DartSlotViews;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.listing.Function;
+import ghidra.program.model.symbol.SourceType;
+import ghidra.program.model.symbol.SymbolType;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 import java.util.ArrayList;
@@ -31,6 +34,35 @@ public final class DartProgramFacts {
     public String description(Program program) {
       return edge == null ? role : role + ": " + DartObjectGraph.relation(program, edge);
     }
+  }
+
+  /** Report facts that affect reading F5, without inventing exception edges.
+   * A serialized catch entry need not have an ordinary machine branch to it.
+   * A label alone must not imply that the decompiler has analyzed that path.
+   */
+  public static List<String> functionIssues(Program program,
+      Function function) {
+    var issues = new ArrayList<String>();
+    if (function.getSignatureSource() == SourceType.DEFAULT) {
+      issues.add("ABI not prepared: Dart > Analyze Current Function recovers arguments and returns.");
+    }
+    var labels = program.getSymbolTable().getSymbols(function.getBody(), SymbolType.LABEL, true);
+    for (var it = labels; it.hasNext();) {
+      var symbol = it.next();
+      String name = symbol.getName();
+      if (!name.startsWith("entry_catch_") && !name.startsWith("entry_exception_")) continue;
+      issues.add("Exception entry " + symbol.getAddress()
+          + ": VM exception dispatch; F5 from the primary entry can omit this path.");
+    }
+    for (var it = program.getListing().getInstructions(function.getBody(), true); it.hasNext();) {
+      var instruction = it.next();
+      if (instruction.getFlowType().isJump() && instruction.getFlowType().isComputed()
+          && instruction.getFlows().length == 0) {
+        issues.add("Unresolved indirect jump at " + instruction.getAddress()
+            + ": control flow and inferred signature may be incomplete.");
+      }
+    }
+    return List.copyOf(issues);
   }
 
   public static List<Record> records(Program program, Address address) {

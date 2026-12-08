@@ -36,6 +36,10 @@ public final class B4aAnnotationFieldFactory extends FieldFactory {
     String text = map == null ? null : map.getString(unit.getMinAddress());
     var descriptions = new java.util.LinkedHashSet<String>();
     if (unit instanceof ghidra.program.model.listing.Instruction) {
+      var function = unit.getProgram().getFunctionManager().getFunctionAt(unit.getMinAddress());
+      if (function != null && function.getSignatureSource() == ghidra.program.model.symbol.SourceType.DEFAULT) {
+        descriptions.add("ABI not prepared — Dart > Analyze Current Function");
+      }
       descriptions.addAll(DartSlotViews.at(unit.getProgram(), unit.getMinAddress()));
     }
     if (text != null) descriptions.addAll(java.util.Arrays.asList(text.split("\n")));

@@ -35,10 +35,11 @@ Install the ZIP from `dist/`, or run `./gradlew --no-daemon installExtension` an
    missing or fails validation, it reads the snapshot (L2). If the snapshot layout
    is unsupported, it can recover functions from a confirmed Dart instruction
    range (L1). Check **Dart → Show Analysis Status** and the Console for the result.
-3. Open the Decompiler on a function. For deeper ABI and type recovery, select the
-   functions you want to inspect and run **Dart Value Uses**. Include callees
-   whose return types you need. This pass decompiles each selected function, so it
-   is best run on the part of the call graph you are investigating.
+3. Open the Decompiler on a function. Use **Dart → Analyze Current Function**
+   to recover its ABI and value uses in the background. For several functions,
+   select them and run **Dart Value Uses**; include callees whose return types
+   you need. **Show Analysis Status** reports unprepared ABI, exception entries
+   outside ordinary control flow and unresolved indirect jumps.
 
 Use **Analysis → One Shot** to run a specific stage. **Dart b4a Import** accepts
 an explicit **b4a.json path**. **Dart AOT Objects** exposes the full snapshot

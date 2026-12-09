@@ -88,6 +88,49 @@ public final class DartAbiAnalyzer extends AbstractAnalyzer {
     }
   }
 
+  /** Prepare a small caller neighbourhood for interactive analysis, not the whole App.
+   * Ghidra's dependency builder orders only the supplied entries; it does not
+   * include their callees. Unprepared callees otherwise lose live call inputs.
+   * Existing contracts are reused. Limits are reported, never called complete.
+   */
+  public static AddressSet localCallGraph(Program program, Function root,
+      TaskMonitor monitor, MessageLog log) throws CancelledException {
+    final int depthLimit = 2;
+    final int functionLimit = 128;
+    var entries = new AddressSet(root.getEntryPoint());
+    var frontier = java.util.List.of(root);
+    boolean bounded = false;
+    for (int depth = 0; depth <= depthLimit && !frontier.isEmpty(); depth++) {
+      var next = new java.util.TreeMap<Address, Function>();
+      for (var caller : frontier) {
+        monitor.checkCancelled();
+        for (var callee : caller.getCalledFunctions(monitor)) {
+          if (!callee.isExternal() && !callee.isThunk()
+              && callee.getSignatureSource() == SourceType.DEFAULT
+              && !entries.contains(callee.getEntryPoint())) {
+            next.put(callee.getEntryPoint(), callee);
+          }
+        }
+      }
+      if (depth == depthLimit) {
+        bounded |= !next.isEmpty();
+        break;
+      }
+      var added = new ArrayList<Function>();
+      for (var callee : next.values()) {
+        if (entries.getNumAddresses() == functionLimit) { bounded = true; break; }
+        entries.add(callee.getEntryPoint());
+        added.add(callee);
+      }
+      frontier = added;
+    }
+    log.appendMsg("Dart ABI", "Interactive scope: " + entries.getNumAddresses()
+        + " functions, up to " + depthLimit + " callee levels. "
+        + (bounded ? "Unprepared callees remain outside this scope; select them for deeper analysis."
+            : "Known callee contracts are reused."));
+    return entries;
+  }
+
   private boolean analyze(Program program, AddressSetView entries, TaskMonitor monitor,
       MessageLog log) throws CancelledException {
     var graph = new AcyclicCallGraphBuilder(program, entries, true).getDependencyGraph(monitor);

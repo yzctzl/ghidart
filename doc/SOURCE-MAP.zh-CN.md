@@ -76,7 +76,8 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 | 单独打开按需加载的文件失败 | [DartLoadingUnits](../src/main/java/ghidart/snapshot/DartLoadingUnits.java) 查找并读取父单元，再把父引用表交给当前解析。先核对父链和程序身份，因为子文件中的引用号可以指向祖先。 |
 | 对象读到了，库、类或成员位置不对 | [DartSnapshotSymbols](../src/main/java/ghidart/snapshot/DartSnapshotSymbols.java) 把 L2 声明和地址组织成符号；[DartNamespaces](../src/main/java/ghidart/listing/DartNamespaces.java) 定义 L2/L3 共用的库与类层级，亦负责迁移旧命名空间；[DartSnapshotTypes](../src/main/java/ghidart/snapshot/DartSnapshotTypes.java) 把能解释的字段布局做成 Ghidra 原生结构。一个声明可以已经有名字，字段仍因布局证据不足而只能保留为原始槽。 |
 | 要沿实例、类或池槽去查关联对象 | [DartObjectGraph](../src/main/java/ghidart/snapshot/DartObjectGraph.java) 保存逻辑身份和双向关系。[DartObjectProvider](../src/main/java/ghidart/listing/DartObjectProvider.java) 读取这些关系，负责 Dart Records 的分页、跳转和类布局入口。查图里是否已保存正确关系，再查面板怎样显示；对象身份和可跳转的真实地址在这里各有用途。 |
-| 脚本或 MCP 要查询同一份数据库事实 | [DartProgramFacts](../src/main/java/ghidart/snapshot/DartProgramFacts.java) 的 `records`、`relations`、`find` 是与 Dart Records 面板共用的读取入口；`Index.dispatchTarget` 按快照作用域查询分派槽的静态目标，`functionIssues` 提示 ABI 和控制流的阅读限制。它读取现有记录，不再保存另一份对象数据库。 |
+| 自动 Stack 太慢或在 Dart 函数中耗尽符号地址空间 | [DartNativeStackAnalyzer](../src/main/java/ghidart/analysis/DartNativeStackAnalyzer.java) 复用官方 Stack，只接收不属于 L1/L2/L3 的函数；PSPEC 将通用 Stack 的默认自动开关关闭。手动 Stack 不受限制；Dart 的 x15 栈仍由原生 F5 和 Dart ABI 恢复。 |
+| 脚本或 MCP 要查询同一份数据库事实 | [DartProgramFacts](../src/main/java/ghidart/snapshot/DartProgramFacts.java) 的 `inspect` 将使用点、槽和初始对象串起来；`poolValues` 查询初始对象，`referenceValues` 保留序列化引用的顺序和重复项。`records`、`relations`、`find` 是与 Dart Records 面板共用的读取入口；`Index.dispatchTarget` 按快照作用域查询分派槽的静态目标，`functionIssues` 提示 ABI 和控制流的阅读限制；`inspect.callInputs` 和 `valueFlows` 保留实际调用表达式和来源，避免仅凭类名解释动态调用。它读取现有记录，不再保存另一份对象数据库。 |
 
 ### 从 Console 的第一处错误回到解析器
 

@@ -211,10 +211,27 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     if (!scope.isEmpty()) text.append(scope).append('\n');
     var data = program.getListing().getDefinedDataAt(selected);
     appendCharacters(text, data);
-    String slot = DartSlotViews.summary(program, selected);
-    if (!slot.isEmpty()) text.append(slot).append('\n');
+    for (String slot : DartSlotViews.at(program, selected)) text.append(slot).append('\n');
+    var function = program.getFunctionManager().getFunctionContaining(selected);
+    if (function != null) {
+      for (var call : ghidart.analysis.DartValueAnalyzer.callInputs(program, function)) {
+        if (!call.site().equals(selected.toString())) continue;
+        text.append(call.input() < 0 ? "Call target: " : "Physical input " + call.input() + ": ")
+            .append(call.expression()).append('\n');
+        for (var source : call.sources()) text.append("  ")
+            .append(source.conditional() ? "possible " : "").append(source.kind())
+            .append(" at ").append(source.site()).append(": ").append(source.detail()).append('\n');
+      }
+    }
     var json = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
-    for (var record : DartProgramFacts.records(program, selected)) {
+    var records = new ArrayList<>(DartProgramFacts.records(program, selected));
+    var initial = DartProgramFacts.poolValues(program, selected);
+    for (var record : initial) if (!records.contains(record)) records.add(record);
+    for (var record : records) {
+      if (initial.contains(record)) {
+        text.append("\nInitial pool object — ")
+            .append(DartObjectGraph.describe(program, record.address())).append('\n');
+      }
       String source = record.source();
       var node = record.value();
       var layout = node.has("layout") && node.get("layout").isJsonObject()
@@ -237,6 +254,18 @@ final class DartObjectProvider extends ComponentProviderAdapter {
       if (raw.isSelected()) text.append(json.toJson(node)).append('\n');
       else {
         appendSummary(text, node, "");
+        var refs = DartProgramFacts.referenceValues(program, record.address(), 0, 16);
+        for (var value : refs.getAsJsonArray("rows")) {
+          var row = value.getAsJsonObject();
+          text.append("Reference[").append(row.get("position").getAsInt()).append("]: ")
+              .append(row.has("integer") ? row.get("integer")
+                  : row.has("description") ? row.get("description").getAsString() : "unresolved identity")
+              .append('\n');
+        }
+        if (refs.get("nextOffset").getAsInt() >= 0) {
+          text.append("… ").append(refs.get("total").getAsInt())
+              .append(" serialized references; Raw records preserves their complete order.\n");
+        }
       }
     }
     if (text.toString().indexOf("\n") == text.length() - 1) {

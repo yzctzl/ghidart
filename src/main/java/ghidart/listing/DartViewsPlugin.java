@@ -124,8 +124,12 @@ public final class DartViewsPlugin extends ProgramPlugin {
       @Override public boolean applyTo(Program program, ghidra.util.task.TaskMonitor monitor) {
         try {
           var log = new ghidra.app.util.importer.MessageLog();
-          boolean ok = new DartValueAnalyzer().added(program,
-              new ghidra.program.model.address.AddressSet(entry), monitor, log);
+          var target = program.getFunctionManager().getFunctionAt(entry);
+          if (target == null) return false;
+          var analyzer = new DartValueAnalyzer();
+          analyzer.optionsChanged(program.getOptions(Program.ANALYSIS_PROPERTIES)
+              .getOptions(analyzer.getName()), program);
+          boolean ok = analyzer.analyzeFunction(program, target, monitor, log);
           print(log.toString());
           for (String line : analysisStatus(program, entry)) print(line);
           return ok;
@@ -251,7 +255,9 @@ public final class DartViewsPlugin extends ProgramPlugin {
     var uses = DartValueAnalyzer.uses(currentProgram, function);
     var objects = DartValueAnalyzer.objectUses(currentProgram, function);
     var flows = DartValueAnalyzer.flows(currentProgram, function);
-    if (uses.isEmpty() && objects.isEmpty() && flows.isEmpty()) print("No saved uses. Run Dart Value Uses on this function.");
+    var calls = DartValueAnalyzer.callInputs(currentProgram, function);
+    if (uses.isEmpty() && objects.isEmpty() && flows.isEmpty() && calls.isEmpty())
+      print("No saved uses. Run Dart Value Uses on this function.");
     for (var use : uses) {
       String value = use.origin() == null ? "0x" + Long.toUnsignedString(use.value(), 16)
           : use.origin() + (use.value() < 0 ? " - 0x" : " + 0x")
@@ -264,6 +270,12 @@ public final class DartViewsPlugin extends ProgramPlugin {
           : ghidart.snapshot.DartObjectGraph.describe(currentProgram, address);
       print(use.site() + "  " + use.kind() + "  " + description
           + (use.value().isEmpty() ? "" : " [" + (use.kind().equals("call-argument") ? "physical input " : "") + use.value() + "]"));
+    }
+    for (var call : calls) {
+      print(call.site() + "  " + (call.input() < 0 ? "call target" : "physical input " + call.input())
+          + "  " + call.width() + " bytes  " + call.expression());
+      for (var source : call.sources()) print("    " + (source.conditional() ? "possible " : "")
+          + source.kind() + " at " + source.site() + ": " + source.detail());
     }
     for (var flow : flows) {
       print(flow.site() + "  store " + flow.width() + " bytes to " + flow.base()

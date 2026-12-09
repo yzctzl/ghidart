@@ -381,6 +381,15 @@ final class DartObjectUses {
           if (raw == null || !raw.contains("\"kind\":\"RootReference\"")) continue;
           String role = JsonParser.parseString(raw).getAsJsonObject().get("name").getAsString();
           var contract = switch (role) {
+            // InitStaticFieldABI returns x0; the decoded input is x0 or x2.
+            // These roots prove the helper identity, not the field's live value.
+            case "stub.InitStaticField", "stub.InitLateStaticField",
+                "stub.InitLateFinalStaticField", "stub.InitSharedLateStaticField",
+                "object_store.init_static_field_stub",
+                "object_store.init_late_static_field_stub",
+                "object_store.init_late_final_static_field_stub",
+                "object_store.init_shared_late_static_field_stub" ->
+                    staticInitializer(program, target);
             case "stub.StackOverflowSharedWithFPURegs",
                 "object_store.stack_overflow_stub_with_fpu_regs_stub" ->
                     new DartThreadCalls.Contract("__dart_guard_fpu", List.of(), false, false, 32);
@@ -403,6 +412,36 @@ final class DartObjectUses {
       if (!conflict && agreed != null) result.put(target, agreed);
     }
     return result;
+  }
+
+  /** Older SDKs pass Field in x0, newer SDKs in x2. The validated root
+   * establishes the helper kind; its straight-line setup establishes storage.
+   * Do not choose a historical ABI from a hash or a function's display name.
+   */
+  private static DartThreadCalls.Contract staticInitializer(Program program, Address target) {
+    var function = program.getFunctionManager().getFunctionAt(target);
+    if (function == null) return null;
+    var written = new HashSet<String>();
+    var incoming = new HashSet<String>();
+    int count = 0;
+    for (var instruction : program.getListing().getInstructions(function.getBody(), true)) {
+      if (++count > 64 || instruction.getFlowType().isCall()
+          || instruction.getFlowType().isJump() || instruction.getFlowType().isTerminal()) break;
+      for (var input : instruction.getInputObjects()) {
+        if (!(input instanceof ghidra.program.model.lang.Register register)) continue;
+        String name = register.getBaseRegister().getName();
+        if ((name.equals("x0") || name.equals("x2")) && !written.contains(name)) incoming.add(name);
+      }
+      for (var output : instruction.getResultObjects()) {
+        if (output instanceof ghidra.program.model.lang.Register register) {
+          written.add(register.getBaseRegister().getName());
+        }
+      }
+    }
+    if (incoming.size() != 1) return null;
+    String input = incoming.iterator().next();
+    return new DartThreadCalls.Contract("__dart_call_static_init_" + input,
+        List.of(input), true, false, 0);
   }
 
   private static DartThreadCalls.Contract typeTest() {

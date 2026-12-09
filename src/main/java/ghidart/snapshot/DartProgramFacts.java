@@ -98,6 +98,165 @@ public final class DartProgramFacts {
     return List.copyOf(records);
   }
 
+  /** Initial pool objects at an instruction, a named PP slot or its record.
+   * Follow only proved reads and slot-value edges, never incoming users or the
+   * entire object graph. A Field here is a declaration, not its current value.
+   */
+  public static List<Record> poolValues(Program program, Address address) {
+    var slots = new LinkedHashSet<Address>();
+    slots.add(address);
+    for (var edge : DartObjectGraph.from(program, address)) {
+      if (edge.getReferenceType().isRead()) slots.add(edge.getToAddress());
+    }
+    for (var ref : program.getReferenceManager().getReferencesFrom(address)) {
+      if (ref.getReferenceType().isRead()) slots.add(ref.getToAddress());
+    }
+    for (var at : List.copyOf(slots)) {
+      Address record = DartSlotViews.forRecord(program, at);
+      if (record != null) slots.add(record);
+    }
+    var values = new LinkedHashMap<String, Record>();
+    for (var slot : slots) {
+      if (records(program, slot).stream().noneMatch(record -> record.value().has("poolRef"))) continue;
+      for (var edge : DartObjectGraph.from(program, slot)) {
+        if (edge.getReferenceType() != ghidra.program.model.symbol.RefType.DATA) continue;
+        for (var record : records(program, edge.getToAddress())) {
+          values.putIfAbsent(record.source() + ":" + record.address(), record);
+        }
+      }
+    }
+    return List.copyOf(values.values());
+  }
+
+  /** One read-only query for script/MCP consumers. Addresses are navigation
+   * coordinates, not heap pointers. Relations are explicitly paged; initial
+   * objects use the same bounded traversal as the native Dart Records panel.
+   */
+  public static JsonObject inspect(Program program, Address address, int offset, int limit) {
+    var page = relations(program, address, RelationKind.ALL, false, offset, limit);
+    var result = new JsonObject();
+    result.addProperty("address", address.toString());
+    result.addProperty("description", DartObjectGraph.describe(program, address));
+    var summaries = new com.google.gson.JsonArray();
+    DartSlotViews.at(program, address).forEach(summaries::add);
+    result.add("slotSummaries", summaries);
+    var own = new com.google.gson.JsonArray();
+    var initial = new com.google.gson.JsonArray();
+    for (var record : records(program, address)) own.add(jsonRecord(program, record));
+    for (var record : poolValues(program, address)) initial.add(jsonRecord(program, record));
+    result.add("records", own);
+    result.add("initialPoolObjects", initial);
+    result.add("serializedReferences", referenceValues(program, address, offset, limit));
+    var rows = new com.google.gson.JsonArray();
+    for (var row : page.rows()) {
+      var value = new JsonObject();
+      value.addProperty("relation", row.description(program));
+      value.addProperty("address", row.target().toString());
+      value.addProperty("description", DartObjectGraph.describe(program, row.target()));
+      rows.add(value);
+    }
+    result.add("relations", rows);
+    result.addProperty("totalRelations", page.matched());
+    result.addProperty("nextOffset", offset + rows.size() < page.matched() ? offset + rows.size() : -1);
+    var function = program.getFunctionManager().getFunctionContaining(address);
+    var issues = new com.google.gson.JsonArray();
+    if (function != null) functionIssues(program, function).forEach(issues::add);
+    result.add("functionIssues", issues);
+    var uses = new com.google.gson.JsonArray();
+    var objectUses = new com.google.gson.JsonArray();
+    var gson = new com.google.gson.Gson();
+    if (function != null) {
+      for (var use : ghidart.analysis.DartValueAnalyzer.uses(program, function)) {
+        if (use.site().equals(address.toString())) uses.add(gson.toJsonTree(use));
+      }
+      for (var use : ghidart.analysis.DartValueAnalyzer.objectUses(program, function)) {
+        if (!use.site().equals(address.toString())) continue;
+        var value = gson.toJsonTree(use).getAsJsonObject();
+        Address declaration = program.getAddressFactory().getAddress(use.declaration());
+        if (declaration != null) value.addProperty("description", DartObjectGraph.describe(program, declaration));
+        objectUses.add(value);
+      }
+    }
+    var calls = new com.google.gson.JsonArray();
+    var flows = new com.google.gson.JsonArray();
+    if (function != null) {
+      for (var call : ghidart.analysis.DartValueAnalyzer.callInputs(program, function)) {
+        if (!call.site().equals(address.toString())) continue;
+        var context = gson.toJsonTree(call).getAsJsonObject();
+        var origins = new com.google.gson.JsonArray();
+        for (var source : call.sources()) {
+          if (source.site().isEmpty()) continue;
+          Address at = program.getAddressFactory().getAddress(source.site());
+          if (at == null) continue;
+          for (var record : poolValues(program, at)) {
+            var origin = jsonRecord(program, record);
+            origin.addProperty("useSite", source.site());
+            origin.addProperty("conditional", source.conditional());
+            origins.add(origin);
+          }
+        }
+        context.add("initialPoolSources", origins);
+        calls.add(context);
+      }
+      for (var flow : ghidart.analysis.DartValueAnalyzer.flows(program, function))
+        if (flow.site().equals(address.toString())) flows.add(gson.toJsonTree(flow));
+    }
+    result.add("callInputs", calls);
+    result.add("valueFlows", flows);
+    result.add("machineUses", uses);
+    result.add("objectUses", objectUses);
+    return result;
+  }
+
+  /** Ordered serialized references, including duplicates. Graph edges alone
+   * cannot represent repeated array values or their positions. These are wire
+   * reference positions, not guessed Array indices or runtime field offsets.
+   */
+  public static JsonObject referenceValues(Program program, Address address, int offset, int limit) {
+    if (offset < 0 || limit < 1 || limit > 1000) throw new IllegalArgumentException("Invalid reference page");
+    var result = new JsonObject();
+    var rows = new com.google.gson.JsonArray();
+    int total = 0;
+    for (var record : records(program, address)) {
+      var serialized = record.value().getAsJsonObject("serialized");
+      if (serialized == null || !serialized.has("references")) continue;
+      var references = serialized.getAsJsonArray("references");
+      total = references.size();
+      int self = serialized.get("refId").getAsInt();
+      for (int i = offset; i < total && rows.size() < limit; i++) {
+        int ref = references.get(i).getAsInt();
+        var row = new JsonObject();
+        row.addProperty("position", i);
+        row.addProperty("refId", ref);
+        // The decoder's identity coordinates are scope-local refId * 8.
+        Address target = address.add(((long) ref - self) * 8);
+        var targetRecords = records(program, target);
+        if (!targetRecords.isEmpty()) {
+          row.addProperty("address", target.toString());
+          row.addProperty("description", DartObjectGraph.describe(program, target));
+          for (var value : targetRecords) {
+            if (value.value().has("integer")) row.add("integer", value.value().get("integer"));
+          }
+        }
+        rows.add(row);
+      }
+      break;
+    }
+    result.add("rows", rows);
+    result.addProperty("total", total);
+    result.addProperty("nextOffset", offset + rows.size() < total ? offset + rows.size() : -1);
+    return result;
+  }
+
+  private static JsonObject jsonRecord(Program program, Record record) {
+    var value = new JsonObject();
+    value.addProperty("address", record.address().toString());
+    value.addProperty("description", DartObjectGraph.describe(program, record.address()));
+    value.addProperty("source", record.source());
+    value.add("value", record.value());
+    return value;
+  }
+
   /** Immediate relationships only: a query does not traverse the whole graph. */
   public static List<Relation> relations(Program program, Address address) {
     var result = new LinkedHashSet<Relation>();

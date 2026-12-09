@@ -96,11 +96,24 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
 
   private record Link(String from, String to, String kind) {}
   private record Named(long symbol, String name, long type, long hash, int firstUse, String storage) {}
-  private record Facts(List<Use> uses, List<Link> links, List<Named> names) {
-    Facts(List<Use> uses, List<Link> links) {
-      this(uses, links, List.of());
-    }
+  /** A physical write and its SSA sources. Offsets are bytes from a proved
+   * parameter, SSA local or THR table, not an inferred class layout. Width is
+   * physical; sources describe value provenance, including truncation. GC may
+   * relocate pointers. Conditional sources can also be replaced by a call.
+   */
+  public record ValueSource(String kind, String site, String detail, boolean conditional) {
+    ValueSource(String kind, String site, String detail) { this(kind, site, detail, false); }
   }
+  public record ValueFlow(String site, String base, long offset, int width,
+      List<ValueSource> sources) {}
+
+  public static List<ValueFlow> flows(Program program, Function function) {
+    var facts = read(program, function);
+    return facts == null ? List.of() : facts.flows();
+  }
+
+  private record Facts(List<Use> uses, List<Link> links, List<Named> names,
+      List<ValueFlow> flows) {}
   private record Term(String origin, long value) {}
 
   public DartValueAnalyzer() {
@@ -252,7 +265,7 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
               throw new IllegalStateException("Cannot publish indirect THR access", e);
             }
           }
-          links += save(program, function, new Facts(facts.uses(), semanticLinks));
+          links += save(program, function, new Facts(facts.uses(), semanticLinks, List.of(), facts.flows()));
           var property = program.getUsrPropertyManager().getStringPropertyMap(OBJECT_USES);
           if (property == null) {
             try { property = program.getUsrPropertyManager().createStringPropertyMap(OBJECT_USES); }
@@ -291,15 +304,11 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
   }
 
   private static Facts collect(Program program, Function function, HighFunction high,
-      TaskMonitor monitor) throws CancelledException {
-    return collect(program, function, high, monitor, null);
-  }
-
-  private static Facts collect(Program program, Function function, HighFunction high,
       TaskMonitor monitor, ghidart.snapshot.DartProgramFacts.Index tables) throws CancelledException {
     var values = new Values(program, function, monitor, tables);
     var uses = new LinkedHashSet<Use>();
     var links = new LinkedHashSet<Link>();
+    var flows = new LinkedHashSet<ValueFlow>();
     var operations = high.getPcodeOps();
     while (operations.hasNext()) {
       monitor.checkCancelled();
@@ -316,6 +325,13 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
           add(uses, values, op, "write", 1, op.getInput(2).getSize());
           memoryLinks(program, links, values, op, "write", op.getInput(2).getSize());
           add(uses, values, op, "stored-value", 2, op.getInput(2).getSize());
+          for (var address : values.read(op.getInput(1))) {
+            if (address.origin() == null || !(address.origin().startsWith("ARG:")
+                || address.origin().startsWith("THR_TABLE:") || address.origin().startsWith("LOCAL:"))) continue;
+            var sources = sources(program, values, high, op.getInput(2), new HashSet<>(), new int[] {512});
+            flows.add(new ValueFlow(site.toString(), address.origin(), address.value(),
+                op.getInput(2).getSize(), List.copyOf(sources)));
+          }
         }
         case PcodeOp.CALL, PcodeOp.CALLIND -> {
           var instruction = program.getListing().getInstructionAt(site);
@@ -354,7 +370,98 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
         }
       }
     }
-    return new Facts(List.copyOf(uses), List.copyOf(links));
+    return new Facts(List.copyOf(uses), List.copyOf(links), List.of(), List.copyOf(flows));
+  }
+
+  /** Follow definitions, not textual proximity. Unknown branches stay explicit;
+   * call side effects and arithmetic are never treated as identity operations.
+   */
+  private static Set<ValueSource> sources(Program program, Values values, HighFunction high, Varnode node,
+      Set<Varnode> path, int[] budget) throws CancelledException {
+    values.monitor.checkCancelled();
+    if (node.isConstant()) return Set.of(new ValueSource("constant", "",
+        "0x" + Long.toUnsignedString(node.getOffset(), 16)));
+    if (--budget[0] < 0 || path.size() >= 24 || !path.add(node)) return Set.of(new ValueSource("unknown", "", "SSA walk limit"));
+    try {
+      var op = node.getDef();
+      if (op == null) {
+        String detail = node.getHigh() instanceof ghidra.program.model.pcode.HighParam parameter
+            ? "physical parameter " + parameter.getSlot() : node.getAddress().toString();
+        return Set.of(new ValueSource("input", "", detail));
+      }
+      String site = op.getSeqnum().getTarget().toString();
+      switch (op.getOpcode()) {
+        case PcodeOp.COPY, PcodeOp.CAST, PcodeOp.INT_ZEXT, PcodeOp.INT_SEXT -> {
+          return sources(program, values, high, op.getInput(0), path, budget);
+        }
+        case PcodeOp.SUBPIECE -> {
+          if (op.getInput(1).isConstant() && op.getInput(1).getOffset() == 0)
+            return sources(program, values, high, op.getInput(0), path, budget);
+        }
+        case PcodeOp.MULTIEQUAL -> {
+          var result = new LinkedHashSet<ValueSource>();
+          for (var input : op.getInputs()) {
+            result.addAll(sources(program, values, high, input, path, budget));
+            if (result.size() > ALTERNATIVES) return Set.of(new ValueSource("unknown", site, "SSA alternatives limit"));
+          }
+          return result;
+        }
+        case PcodeOp.INDIRECT -> {
+          if (node.getAddress().isStackAddress() && node.getOffset() < 0
+              && node.getSize() == op.getInput(0).getSize() && op.getInput(1).isConstant()) {
+            var effect = high.getOpRef((int) op.getInput(1).getOffset());
+            if (effect != null && (effect.getOpcode() == PcodeOp.CALL || effect.getOpcode() == PcodeOp.CALLIND)) {
+              var before = sources(program, values, high, op.getInput(0), path, budget);
+              if (DartThreadCalls.preservesSpilledObjectType(program, high.getFunction(), effect.getSeqnum().getTarget())) return before;
+              // Retain useful history without equating an arbitrary call's
+              // post-state to its pre-state. The UI exposes this uncertainty.
+              var result = new LinkedHashSet<ValueSource>();
+              result.add(new ValueSource("call effect", effect.getSeqnum().getTarget().toString(),
+                  "may change the local spill; earlier sources are conditional"));
+              for (var source : before) result.add(new ValueSource(source.kind(), source.site(), source.detail(), true));
+              return result.size() <= ALTERNATIVES ? result
+                  : Set.of(new ValueSource("unknown", site, "SSA alternatives limit"));
+            }
+          }
+        }
+        case PcodeOp.CPOOLREF -> {
+          var evidence = DartConstantPool.evidence(program, op.getSeqnum().getTarget());
+          if (evidence.liftable()) return Set.of(new ValueSource("string", site, evidence.value()));
+        }
+        case PcodeOp.CALL, PcodeOp.CALLIND -> {
+          var detail = new StringBuilder(op.getInput(0).toString());
+          for (int i = 1; i < op.getNumInputs(); i++) {
+            String argument = literal(program, op.getInput(i));
+            if (argument != null) detail.append("; input ").append(i - 1)
+                .append(" = ").append(JSON.toJson(argument));
+          }
+          return Set.of(new ValueSource("call result", site, detail.toString()));
+        }
+        case PcodeOp.LOAD -> {
+          var addresses = values.read(op.getInput(1));
+          if (!addresses.isEmpty()) return addresses.stream().map(address -> new ValueSource(
+              "memory read", site, (address.origin() == null ? "0x" : address.origin() + " + 0x") + Long.toHexString(address.value())))
+              .collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+        }
+      }
+      return Set.of(new ValueSource("unknown", site, op.getMnemonic()));
+    } finally {
+      path.remove(node);
+    }
+  }
+
+  /** Literal arguments only; do not recursively expand an entire call graph. */
+  private static String literal(Program program, Varnode node) {
+    for (int depth = 0; depth < 12 && node.getDef() != null; depth++) {
+      var op = node.getDef();
+      if (op.getOpcode() == PcodeOp.CPOOLREF) {
+        var evidence = DartConstantPool.evidence(program, op.getSeqnum().getTarget());
+        return evidence.liftable() ? evidence.value() : null;
+      }
+      if (op.getOpcode() != PcodeOp.COPY && op.getOpcode() != PcodeOp.CAST) break;
+      node = op.getInput(0);
+    }
+    return null;
   }
 
   /**
@@ -447,7 +554,7 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
           storage.isHashStorage() ? storage.getFirstVarnode().getOffset() : 0, firstUse,
           storage.getSerializationString()));
       program.getUsrPropertyManager().getStringPropertyMap(PROPERTY).add(function.getEntryPoint(),
-          JSON.toJson(new Facts(facts.uses(), facts.links(), names)));
+          JSON.toJson(new Facts(facts.uses(), facts.links(), names, facts.flows())));
       return true;
     } catch (InvalidInputException | DuplicateNameException e) {
       return false;
@@ -589,7 +696,8 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
     if (facts == null || facts.uses() == null || facts.links() == null) {
       throw new IllegalStateException("Invalid machine-value ownership at " + function.getEntryPoint());
     }
-    return facts.names() == null ? new Facts(facts.uses(), facts.links()) : facts;
+    return new Facts(facts.uses(), facts.links(), facts.names() == null ? List.of() : facts.names(),
+        facts.flows() == null ? List.of() : facts.flows());
   }
 
   static void clear(Program program, Function function) {
@@ -641,7 +749,7 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
       }
     }
     var owned = new ArrayList<Link>();
-    property.add(function.getEntryPoint(), JSON.toJson(new Facts(facts.uses(), owned)));
+    property.add(function.getEntryPoint(), JSON.toJson(new Facts(facts.uses(), owned, List.of(), facts.flows())));
     var references = program.getReferenceManager();
     for (var link : facts.links()) {
       Address from = program.getAddressFactory().getAddress(link.from());
@@ -652,7 +760,7 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
         if (!exists) {
           ghidart.snapshot.DartObjectGraph.link(program, from, to, referenceType(link));
           owned.add(link);
-          property.add(function.getEntryPoint(), JSON.toJson(new Facts(facts.uses(), owned)));
+          property.add(function.getEntryPoint(), JSON.toJson(new Facts(facts.uses(), owned, List.of(), facts.flows())));
         }
         continue;
       }
@@ -664,7 +772,7 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
       references.addMemoryReference(from, to, referenceType(link), SourceType.ANALYSIS, -1);
       owned.add(link);
       // Publish ownership after each change, including a partially cancelled run.
-      property.add(function.getEntryPoint(), JSON.toJson(new Facts(facts.uses(), owned)));
+      property.add(function.getEntryPoint(), JSON.toJson(new Facts(facts.uses(), owned, List.of(), facts.flows())));
     }
     return owned.size();
   }
@@ -703,6 +811,13 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
       } finally {
         pending.remove(node);
       }
+      // When call effects prevent a parameter/object identity proof, keep the
+      // actual SSA local value as the base. Never merge it with ARG or a class.
+      if (result.isEmpty() && node.getSize() == 8 && node.getAddress().isStackAddress()
+          && !node.isInput() && node.getDef() != null) {
+        result = Set.of(new Term("LOCAL:" + function.getEntryPoint() + ":"
+            + node.getOffset() + "@" + node.getDef().getSeqnum(), 0));
+      }
       cache.put(node, result);
       return result;
     }
@@ -723,6 +838,10 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
         if (node.getAddress().equals(program.getRegister("x26").getAddress())) {
           return Set.of(new Term("THR", 0));
         }
+      }
+      if (op == null && node.isInput() && node.getSize() == 8
+          && node.getHigh() instanceof ghidra.program.model.pcode.HighParam parameter) {
+        return Set.of(new Term("ARG:" + parameter.getSlot(), 0));
       }
       if (op == null) return Set.of();
       if (op.getOpcode() == PcodeOp.LOAD && node.getSize() == 8) {

@@ -180,7 +180,7 @@ public final class DartFunctionAnalyzer extends AbstractAnalyzer {
 
   /** Retain validated entry addresses independently of editable display labels. */
   public static void recordEntries(Program program, AddressSetView ranges,
-      AddressSetView entries, TaskMonitor monitor) throws CancelledException {
+      java.util.Map<Address, java.util.Set<String>> entries, TaskMonitor monitor) throws CancelledException {
     var properties = program.getUsrPropertyManager();
     var roots = properties.getStringPropertyMap("ghidart.codeEntries");
     if (roots == null) {
@@ -194,9 +194,9 @@ public final class DartFunctionAnalyzer extends AbstractAnalyzer {
       monitor.checkCancelled();
       roots.remove(it.next());
     }
-    for (var it = entries.getAddresses(true); it.hasNext();) {
+    for (var entry : entries.entrySet()) {
       monitor.checkCancelled();
-      roots.add(it.next(), "entry");
+      roots.add(entry.getKey(), String.join(",", new java.util.TreeSet<>(entry.getValue())));
     }
   }
 

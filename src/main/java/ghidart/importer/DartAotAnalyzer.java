@@ -311,13 +311,16 @@ public final class DartAotAnalyzer extends AbstractAnalyzer {
       java.util.List<DartCodeIndex.CodeUnit> units, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
     var entries = new AddressSet();
-    var roots = new AddressSet();
+    var roots = new java.util.LinkedHashMap<Address, java.util.Set<String>>();
     var ranges = new AddressSet();
     for (var unit : units) {
       monitor.checkCancelled();
       ranges.add(program.getImageBase().add(unit.start()), program.getImageBase().add(unit.end() - 1));
       if (unit.primaryEntry() != null) entries.add(program.getImageBase().add(unit.primaryEntry()));
-      for (var entry : unit.entries()) roots.add(program.getImageBase().add(entry.rva()));
+      for (var entry : unit.entries()) {
+        roots.computeIfAbsent(program.getImageBase().add(entry.rva()),
+            key -> new java.util.LinkedHashSet<>()).addAll(entry.roles());
+      }
     }
     DartFunctionAnalyzer.recordEntries(program, ranges, roots, monitor);
     int proved = DartFunctionAnalyzer.recoverNoReturns(program, entries, monitor);

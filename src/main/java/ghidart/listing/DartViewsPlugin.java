@@ -35,6 +35,11 @@ public final class DartViewsPlugin extends ProgramPlugin {
     action("Show Analysis Status", false, this::showStatus);
     action("Analyze Current Function", this::analyzeFunction);
     action("Browse Dart Records", () -> objects.show(currentProgram, currentLocation.getAddress()));
+    action("Browse Function Entries", () -> {
+      var function = currentProgram.getFunctionManager().getFunctionContaining(currentLocation.getAddress());
+      if (function == null) { print("Place the cursor inside a Dart function."); return; }
+      objects.showEntries(currentProgram, function.getEntryPoint());
+    });
     action("Show Dart Records", this::showRecords);
     action("Show Value Uses", this::showUses);
     action("Explain Pool Value", this::explainPool);
@@ -245,7 +250,8 @@ public final class DartViewsPlugin extends ProgramPlugin {
     }
     var uses = DartValueAnalyzer.uses(currentProgram, function);
     var objects = DartValueAnalyzer.objectUses(currentProgram, function);
-    if (uses.isEmpty() && objects.isEmpty()) print("No saved uses. Run Dart Value Uses on this function.");
+    var flows = DartValueAnalyzer.flows(currentProgram, function);
+    if (uses.isEmpty() && objects.isEmpty() && flows.isEmpty()) print("No saved uses. Run Dart Value Uses on this function.");
     for (var use : uses) {
       String value = use.origin() == null ? "0x" + Long.toUnsignedString(use.value(), 16)
           : use.origin() + (use.value() < 0 ? " - 0x" : " + 0x")
@@ -257,7 +263,13 @@ public final class DartViewsPlugin extends ProgramPlugin {
       String description = address == null ? use.declaration()
           : ghidart.snapshot.DartObjectGraph.describe(currentProgram, address);
       print(use.site() + "  " + use.kind() + "  " + description
-          + (use.value().isEmpty() ? "" : " [physical input " + use.value() + "]"));
+          + (use.value().isEmpty() ? "" : " [" + (use.kind().equals("call-argument") ? "physical input " : "") + use.value() + "]"));
+    }
+    for (var flow : flows) {
+      print(flow.site() + "  store " + flow.width() + " bytes to " + flow.base()
+          + " + 0x" + Long.toHexString(flow.offset()));
+      for (var source : flow.sources()) print("    " + (source.conditional() ? "possible " : "") + source.kind() + " at " + source.site()
+          + ": " + source.detail());
     }
   }
 

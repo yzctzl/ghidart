@@ -18,6 +18,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
+import javax.swing.JComboBox;
 import javax.swing.JLabel;
 import javax.swing.JTextField;
 import javax.swing.RowFilter;
@@ -50,8 +51,11 @@ final class DartObjectProvider extends ComponentProviderAdapter {
   private final JButton classLayout = new JButton("Class Layout");
   private ghidra.program.model.data.DataType selectedLayout;
   private static final int PAGE_SIZE = 200;
-  private final ArrayList<DartProgramFacts.Relation> relations = new ArrayList<>();
   private int page;
+  private final JComboBox<DartProgramFacts.RelationKind> kind =
+      new JComboBox<>(DartProgramFacts.RelationKind.values());
+  private final JCheckBox group = new JCheckBox("Group functions");
+  private DartProgramFacts.RelationPage pageResult;
   private final DefaultTableModel model = new DefaultTableModel(new String[] {"Relation", "Object / location"}, 0) {
     @Override public boolean isCellEditable(int row, int column) { return false; }
   };
@@ -89,6 +93,10 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     var navigation = new JPanel();
     navigation.add(back);
     navigation.add(raw);
+    navigation.add(kind);
+    navigation.add(group);
+    kind.addActionListener(event -> { page = 0; if (selected != null) renderPage(); });
+    group.addActionListener(event -> { page = 0; if (selected != null) renderPage(); });
     navigation.add(previous);
     navigation.add(next);
     previous.addActionListener(event -> { page--; renderPage(); });
@@ -131,9 +139,16 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     addToTool();
   }
 
+  void showEntries(Program program, Address address) {
+    display(program, address, true);
+    kind.setSelectedItem(DartProgramFacts.RelationKind.ENTRY);
+    setVisible(true);
+  }
+
   @Override public JComponent getComponent() { return panel; }
 
   void show(Program program, Address address) {
+    kind.setSelectedItem(DartProgramFacts.RelationKind.ALL);
     display(program, address, true);
     setVisible(true);
   }
@@ -149,7 +164,7 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     classLayout.setEnabled(false);
     history.clear();
     targets.clear();
-    relations.clear();
+    pageResult = null;
     model.setRowCount(0);
     details.setText("");
     previous.setEnabled(false);
@@ -170,13 +185,9 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     selected = address;
     setSubTitle(program.getDomainFile().getPathname() + " — " + DartObjectGraph.describe(program, address));
     back.setEnabled(!history.isEmpty());
-    relations.clear();
     page = 0;
     filter.setText("");
     showDetails();
-    var function = program.getFunctionManager().getFunctionContaining(address);
-    if (function != null && !function.getEntryPoint().equals(address)) add("containing function", function.getEntryPoint());
-    relations.addAll(DartProgramFacts.relations(program, address));
     renderPage();
   }
 
@@ -185,9 +196,11 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     var sorter = (TableRowSorter<DefaultTableModel>) table.getRowSorter();
     sorter.setRowFilter(filter.getText().isBlank() ? null
         : RowFilter.regexFilter("(?i)" + java.util.regex.Pattern.quote(filter.getText())));
+    if (pageResult == null) return;
     count.setText(table.getRowCount() + " shown on page " + (page + 1) + " / "
-        + Math.max(1, (relations.size() + PAGE_SIZE - 1) / PAGE_SIZE)
-        + "; " + relations.size() + " total relationships. Double-click to follow.");
+        + Math.max(1, (pageResult.matched() + PAGE_SIZE - 1) / PAGE_SIZE)
+        + "; " + pageResult.matched() + " matched / " + pageResult.total() + " relationships. Double-click to follow.");
+    count.setToolTipText(pageResult.counts().toString());
   }
 
   /** Start with the selected value and its meaning; raw serialization remains optional. */
@@ -229,6 +242,13 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     if (text.toString().indexOf("\n") == text.length() - 1) {
       text.append("Follow a relationship below for its decoded object or declaration.\n");
     }
+    for (var flow : DartProgramFacts.valueFlows(program, selected)) {
+      if (!flow.site().equals(selected.toString())) continue;
+      text.append("\nWrite ").append(flow.width()).append(" bytes to ").append(flow.base())
+          .append(" + 0x").append(Long.toHexString(flow.offset())).append('\n');
+      for (var source : flow.sources()) text.append(source.conditional() ? "Possible " : "").append(source.kind()).append(" at ")
+          .append(source.site()).append(": ").append(source.detail()).append('\n');
+    }
     classLayout.setEnabled(selectedLayout != null
         && tool.getService(ghidra.app.services.DataTypeManagerService.class) != null);
     details.setText(text.toString());
@@ -265,10 +285,6 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     }
   }
 
-  private void add(String relation, Address target) {
-    relations.add(new DartProgramFacts.Relation(relation, target));
-  }
-
   /** Resolve only one page. Shared null/types can have over 100,000 neighbours;
    * resolving every name and growing a sorted Swing model would stall the UI.
    * All edges remain navigable; pagination never discards database relations.
@@ -276,9 +292,9 @@ final class DartObjectProvider extends ComponentProviderAdapter {
   private void renderPage() {
     targets.clear();
     model.setRowCount(0);
-    int end = Math.min((page + 1) * PAGE_SIZE, relations.size());
-    for (int i = page * PAGE_SIZE; i < end; i++) {
-      var row = relations.get(i);
+    pageResult = DartProgramFacts.relations(program, selected,
+        (DartProgramFacts.RelationKind) kind.getSelectedItem(), group.isSelected(), page * PAGE_SIZE, PAGE_SIZE);
+    for (var row : pageResult.rows()) {
       Address target = row.target();
       targets.add(target);
       String description = DartObjectGraph.describe(program, target);
@@ -290,7 +306,7 @@ final class DartObjectProvider extends ComponentProviderAdapter {
       model.addRow(new Object[] {row.description(program), description});
     }
     previous.setEnabled(page > 0);
-    next.setEnabled(end < relations.size());
+    next.setEnabled((page + 1) * PAGE_SIZE < pageResult.matched());
     filterRows();
   }
 }

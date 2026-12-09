@@ -31,7 +31,12 @@ import java.util.List;
 final class DartThreadCalls {
   private DartThreadCalls() {}
 
-  record Contract(String name, List<String> inputs, boolean result, boolean array, int savedFpu) {}
+  record Contract(String name, List<String> inputs, boolean result, boolean array,
+      int savedFpu, boolean noReturn) {
+    Contract(String name, List<String> inputs, boolean result, boolean array, int savedFpu) {
+      this(name, inputs, result, array, savedFpu, false);
+    }
+  }
   private record Save(List<Register> registers, int bytes) {}
 
   // AddAllNonReservedRegisters in the ARM64 SDK. Roles, not Thread offsets.
@@ -74,7 +79,7 @@ final class DartThreadCalls {
           }
           var signature = DartRuntimeCalls.callSignature(program, caller, address);
           var instruction = program.getListing().getInstructionAt(address);
-          if (signature != null && fingerprint.equals(signature.getPrototypeString(true))
+          if (signature != null && fingerprint.equals(fingerprint(signature))
               && (!caller.getBody().contains(address) || instruction == null)) {
             stale.add(address);
           }
@@ -90,7 +95,7 @@ final class DartThreadCalls {
         discardShadowedContract(program, caller, call.getAddress(), generated);
         var existing = DartRuntimeCalls.callSignature(program, caller, call.getAddress());
         boolean owned = existing != null
-            && existing.getPrototypeString(true).equals(generated.getString(call.getAddress()));
+            && fingerprint(existing).equals(generated.getString(call.getAddress()));
         if (existing != null && !owned) {
           continue;
         }
@@ -123,7 +128,8 @@ final class DartThreadCalls {
           continue;
         }
         String name = contract.name();
-        if (owned && name.equals(existing.getCallingConventionName())) {
+        if (owned && name.equals(existing.getCallingConventionName())
+            && contract.noReturn() == existing.hasNoReturn()) {
           continue;
         }
         if (owned) {
@@ -153,6 +159,7 @@ final class DartThreadCalls {
           var signature = new ghidra.program.model.data.FunctionDefinitionDataType(
               name, program.getDataTypeManager());
           signature.setCallingConvention(name);
+          signature.setNoReturn(contract.noReturn());
           signature.setReturnType(mint ? ghidra.program.model.data.Undefined8DataType.dataType
                                        : ghidra.program.model.data.VoidDataType.dataType);
           var parameters = new ArrayList<ghidra.program.model.data.ParameterDefinition>();
@@ -166,7 +173,7 @@ final class DartThreadCalls {
               caller, call.getAddress(), signature);
           var written = DartRuntimeCalls.callSignature(program, caller, call.getAddress());
           if (written != null) {
-            generated.add(call.getAddress(), written.getPrototypeString(true));
+            generated.add(call.getAddress(), fingerprint(written));
           }
           recovered++;
         } catch (ghidra.util.exception.InvalidInputException | ghidra.framework.store.LockException
@@ -177,6 +184,10 @@ final class DartThreadCalls {
       }
     }
     return recovered;
+  }
+
+  private static String fingerprint(ghidra.program.model.listing.FunctionSignature signature) {
+    return signature.getPrototypeString(true) + (signature.hasNoReturn() ? " [noreturn]" : "");
   }
 
   /** Recognized guards, barriers and Mint helpers can relocate an object during
@@ -197,7 +208,7 @@ final class DartThreadCalls {
     }
     if (overrides != 1) return false;
     var signature = DartRuntimeCalls.callSignature(program, caller, site);
-    if (signature == null || !saved.equals(signature.getPrototypeString(true))) return false;
+    if (signature == null || !saved.equals(fingerprint(signature))) return false;
     String name = signature.getCallingConventionName();
     return name != null && (name.equals("__dart_stack_check")
         || name.equals("__dart_array_barrier") || name.startsWith("__dart_barrier_x")
@@ -229,7 +240,7 @@ final class DartThreadCalls {
                    instanceof ghidra.program.model.listing.FunctionSignature signature)) {
         continue;
       }
-      if (fingerprint.equals(signature.getPrototypeString(true))) {
+      if (fingerprint.equals(fingerprint(signature))) {
         owned.add(symbol);
       } else
         other = true;
@@ -679,8 +690,13 @@ final class DartThreadCalls {
         monitor.checkCancelled();
         var instruction = decoder.disassemble(address);
         if (instruction == null
-            || instruction.getFlowType().isJump() && !mnemonic(instruction, "ret")) {
+            || instruction.getFlowType().isJump() && !mnemonic(instruction, "ret")
+                && !mnemonic(instruction, "brk")) {
           return null;
+        }
+        if (mnemonic(instruction, "brk")) {
+          body.add(instruction);
+          break;
         }
         for (var op : instruction.getPcode()) {
           if (DartPcodeInjectLibrary.isPoolIdentity(program, op)) continue;
@@ -699,7 +715,8 @@ final class DartThreadCalls {
         | ghidra.program.model.lang.UnknownContextException e) {
       return null;
     }
-    if (body.isEmpty() || !returnsToLr(program, body.getLast())) {
+    if (body.isEmpty() || !(returnsToLr(program, body.getLast())
+        || mnemonic(body.getLast(), "brk"))) {
       return null;
     }
     int index = 0;
@@ -754,7 +771,7 @@ final class DartThreadCalls {
         expected.add(program.getRegister("q" + register));
       }
     }
-    if (!saved.equals(expected) || body.size() - index < 12) {
+    if (!saved.equals(expected) || body.size() - index < 8) {
       return null;
     }
     if (DartRuntimeCalls.threadLoad(program, List.of(body.get(index++)), "x24") == null) {
@@ -779,6 +796,18 @@ final class DartThreadCalls {
         || DartRuntimeCalls.threadLoad(program, List.of(load, call), "pc") == null) {
       return null;
     }
+    // GenerateSharedStub's allow_return=false arm: saved registers are GC
+    // roots, not Dart arguments. Reuse the zero-input model only after the
+    // same full save/frame/zero-argc/runtime-call proof as returning guards.
+    // No-return control flow itself is established independently by the CFG.
+    if (!result && index + 1 == body.size() && mnemonic(body.get(index), "brk")) {
+      return new Contract("__dart_guard" + (fpu ? "_fpu" : ""), List.of(),
+          false, false, fpu ? 32 : 0, true);
+    }
+    // Returning helpers must still have the result transfer (when present),
+    // frame teardown, inverse register restores, LR pop and RET.
+    int remaining = (result ? 2 : 0) + 2 + saves.size() + 2;
+    if (body.size() - index != remaining) return null;
     if (result) {
       if (!stackSave(program, body.get(index++), List.of(program.getRegister("x0")), false)) {
         return null;

@@ -178,6 +178,97 @@ public final class DartFunctionAnalyzer extends AbstractAnalyzer {
     }
   }
 
+  /** Retain validated entry addresses independently of editable display labels. */
+  public static void recordEntries(Program program, AddressSetView ranges,
+      AddressSetView entries, TaskMonitor monitor) throws CancelledException {
+    var properties = program.getUsrPropertyManager();
+    var roots = properties.getStringPropertyMap("ghidart.codeEntries");
+    if (roots == null) {
+      try {
+        roots = properties.createStringPropertyMap("ghidart.codeEntries");
+      } catch (ghidra.util.exception.DuplicateNameException e) {
+        throw new IllegalStateException(e);
+      }
+    }
+    for (var it = roots.getPropertyIterator(ranges); it.hasNext();) {
+      monitor.checkCancelled();
+      roots.remove(it.next());
+    }
+    for (var it = entries.getAddresses(true); it.hasNext();) {
+      monitor.checkCancelled();
+      roots.add(it.next(), "entry");
+    }
+  }
+
+  /** Reuse L1's CFG proof for existing L2/L3 owners without changing their bodies.
+   * Unknown successors reject the proof. A runtime call followed by BRK needs
+   * no Thread layout. Reopen only our automatic flags when code is patched.
+   */
+  public static int recoverNoReturns(Program program, AddressSetView selection,
+      TaskMonitor monitor) throws CancelledException {
+    var functions = new LinkedHashMap<Address, ghidra.program.model.listing.Function>();
+    var region = new AddressSet();
+    for (var function : program.getFunctionManager().getFunctions(selection, true)) {
+      monitor.checkCancelled();
+      if (function.isExternal()
+          || !function.getSignatureSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)
+          || function.getSymbol().getSource() == SourceType.USER_DEFINED) continue;
+      functions.put(function.getEntryPoint(), function);
+      region.add(function.getBody());
+    }
+    if (functions.isEmpty()) return 0;
+    var properties = program.getUsrPropertyManager();
+    var owned = properties.getStringPropertyMap("ghidart.L1.noReturns");
+    var discovery = new Discovery(program, executableRegion(program, region), monitor);
+    for (var function : functions.values()) {
+      boolean l1 = ownsUnmodifiedBody(program, function);
+      if (!l1 && (owned == null || owned.getString(function.getEntryPoint()) == null)) continue;
+      // Stronger entry evidence may reveal a returning catch path even when
+      // the original L1 body did not change. Reopen both automatic proofs.
+      function.setNoReturn(false);
+      if (owned != null) owned.remove(function.getEntryPoint());
+      if (l1) discovery.generated.add(function.getEntryPoint(), discovery.fingerprint(function));
+    }
+    var pending = new ArrayDeque<>(functions.keySet());
+    var scheduled = new LinkedHashSet<>(functions.keySet());
+    int proved = 0;
+    monitor.initialize(functions.size(), "Checking Dart no-return paths");
+    while (!pending.isEmpty()) {
+      monitor.checkCancelled();
+      Address entry = pending.removeFirst();
+      scheduled.remove(entry);
+      var function = functions.get(entry);
+      if (function.hasNoReturn()) continue;
+      monitor.setMessage("Checking Dart no-return paths at " + entry);
+      Trace trace = discovery.trace(entry, function.getBody());
+      monitor.increment();
+      if (!trace.complete() || trace.mayReturn()) continue;
+      if (owned == null) {
+        try {
+          owned = properties.createStringPropertyMap("ghidart.L1.noReturns");
+        } catch (ghidra.util.exception.DuplicateNameException e) {
+          throw new IllegalStateException(e);
+        }
+      }
+      boolean l1 = discovery.canUpdate(function);
+      function.setNoReturn(true);
+      owned.add(entry, "true");
+      if (l1) discovery.generated.add(entry, discovery.fingerprint(function));
+      proved++;
+      // A new no-return target may close a caller's last path. Revisit only
+      // affected selected callers instead of rescanning the whole image.
+      for (var reference : program.getReferenceManager().getReferencesTo(entry)) {
+        if (!reference.getReferenceType().isFlow()) continue;
+        var caller = program.getFunctionManager().getFunctionContaining(reference.getFromAddress());
+        if (caller != null && functions.containsKey(caller.getEntryPoint())
+            && !caller.hasNoReturn() && scheduled.add(caller.getEntryPoint())) {
+          pending.add(caller.getEntryPoint());
+        }
+      }
+    }
+    return proved;
+  }
+
   /** Revoke only our previous analysis edges, before they can influence SSA. */
   private static void clearJumpReferences(Program program, AddressSetView region,
       TaskMonitor monitor) throws CancelledException {
@@ -636,10 +727,30 @@ public final class DartFunctionAnalyzer extends AbstractAnalyzer {
     }
 
     private Trace trace(Address entry) throws CancelledException {
+      return trace(entry, null);
+    }
+
+    private Trace trace(Address entry, AddressSetView boundary) throws CancelledException {
       AddressSet body = new AddressSet();
       AddressSet calls = new AddressSet();
       var work = new ArrayDeque<Address>();
       work.add(entry);
+      // VM exception dispatch has no ordinary branch from the primary entry.
+      // Retained catch entries can still return from this same function.
+      if (boundary != null) {
+        var roots = program.getUsrPropertyManager().getStringPropertyMap("ghidart.codeEntries");
+        if (roots != null) {
+          for (var it = roots.getPropertyIterator(boundary); it.hasNext();) work.add(it.next());
+        }
+        // Compatibility with databases published before entry facts existed.
+        var labels = program.getSymbolTable().getSymbols(boundary,
+            ghidra.program.model.symbol.SymbolType.LABEL, true);
+        for (var symbol : labels) {
+          if (symbol.getName().startsWith("entry_catch_")
+              || symbol.getName().startsWith("entry_exception_")
+              || symbol.getName().startsWith("dart_catch_entry_")) work.add(symbol.getAddress());
+        }
+      }
       int failure = 0;
       boolean mayReturn = false;
       int count = 0;
@@ -652,7 +763,8 @@ public final class DartFunctionAnalyzer extends AbstractAnalyzer {
         if (++count > 100000) {
           return new Trace(body, calls, failure | BUDGET, true);
         }
-        if (address.getOffset() % 4 != 0 || !region.contains(address, address.add(3))) {
+        if (address.getOffset() % 4 != 0 || !region.contains(address, address.add(3))
+            || boundary != null && !boundary.contains(address, address.add(3))) {
           failure |= OUTSIDE;
           continue;
         }
@@ -669,7 +781,7 @@ public final class DartFunctionAnalyzer extends AbstractAnalyzer {
           continue;
         }
         Instruction instruction = program.getListing().getInstructionAt(address);
-        if (instruction == null) {
+        if (instruction == null && boundary == null) {
           var command = new DisassembleCommand(address,
               new AddressSet(address, address.add(3)), false);
           command.enableCodeAnalysis(false);
@@ -711,6 +823,8 @@ public final class DartFunctionAnalyzer extends AbstractAnalyzer {
           noReturn = noReturns.contains(instruction.getFlows()[0])
               || (callee != null && callee.hasNoReturn());
         }
+        // CALL_RETURN is a tail call, not proof that the target cannot return.
+        mayReturn |= flow.isCall() && flow.isTerminal() && !noReturn;
         if (!trap && !noReturn && instruction.getFallThrough() != null) {
           work.add(instruction.getFallThrough());
         }

@@ -101,6 +101,10 @@ public final class DartAbiAnalyzer extends AbstractAnalyzer {
         bottomUp.add(function);
       }
     }
+    var flowEntries = new AddressSet();
+    for (var function : bottomUp) flowEntries.add(function.getEntryPoint());
+    int noReturns = DartFunctionAnalyzer.recoverNoReturns(program, flowEntries, monitor);
+    log.appendMsg(getName(), noReturns + " machine-proved no-return contracts recovered.");
     // Discard only unchanged hints owned by the optional memory-shape pass.
     // This also revokes stale hints when the option is subsequently disabled.
     var unreadableTypes = new HashSet<Address>();

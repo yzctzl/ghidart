@@ -106,6 +106,7 @@ public final class DartAotAnalyzer extends AbstractAnalyzer {
       String imported = program.getOptions(PROGRAM_OPTIONS).getString(IMPORTED_IDENTITY, "");
       if (boundaryIdentity.equals(imported)
           && program.getOptions(PROGRAM_OPTIONS).getInt("boundaryVersion", 0) == 3) {
+        recoverNoReturns(program, index.codeUnits(), monitor, log);
         return true;
       }
 
@@ -292,6 +293,7 @@ public final class DartAotAnalyzer extends AbstractAnalyzer {
       }
       monitor.increment();
     }
+    recoverNoReturns(program, units, monitor, log);
     shortenEntryLabels(program, monitor);
     if (stats.functionsReconciled > 0) {
       log.appendMsg("Dart boundaries", "Reconciled " + stats.functionsReconciled
@@ -302,6 +304,24 @@ public final class DartAotAnalyzer extends AbstractAnalyzer {
           + " existing bodies differing from decoded payloads; no forced replacement was made.");
     }
     return stats;
+  }
+
+  /** Code ownership and return behavior are independent; F5 needs both. */
+  public static void recoverNoReturns(Program program,
+      java.util.List<DartCodeIndex.CodeUnit> units, TaskMonitor monitor, MessageLog log)
+      throws CancelledException {
+    var entries = new AddressSet();
+    var roots = new AddressSet();
+    var ranges = new AddressSet();
+    for (var unit : units) {
+      monitor.checkCancelled();
+      ranges.add(program.getImageBase().add(unit.start()), program.getImageBase().add(unit.end() - 1));
+      if (unit.primaryEntry() != null) entries.add(program.getImageBase().add(unit.primaryEntry()));
+      for (var entry : unit.entries()) roots.add(program.getImageBase().add(entry.rva()));
+    }
+    DartFunctionAnalyzer.recordEntries(program, ranges, roots, monitor);
+    int proved = DartFunctionAnalyzer.recoverNoReturns(program, entries, monitor);
+    log.appendMsg("Dart boundaries", proved + " machine-proved no-return contracts recovered.");
   }
 
   /** Complete an unanalysed loader placeholder at the preferred entry.
@@ -386,6 +406,9 @@ public final class DartAotAnalyzer extends AbstractAnalyzer {
         primary = manager.createFunction(null, entry, body, SourceType.ANALYSIS);
       } else {
         primary.setBody(body);
+        // The expanded owner may contain returning alternate/catch entries.
+        // Its previous L1 proof covered a different body; publication rechecks it.
+        primary.setNoReturn(false);
       }
       // L1 must not reclaim a body now owned by stronger payload evidence.
       var generated = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L1.functions");

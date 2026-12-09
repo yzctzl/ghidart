@@ -519,6 +519,7 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
     if (snapshot.objects().profile.normalEntryOffset(1) == 20) identity += ":arm64-entry20";
     String previous = program.getOptions(OWNER).getString(option, "");
     if (identity.equals(previous)) {
+      DartAotAnalyzer.recoverNoReturns(program, snapshot.units(), monitor, log);
       enrich(program, snapshot, monitor, log);
       log.appendMsg("Dart AOT Objects", snapshot.scope() + ": validated facts already published.");
       return;

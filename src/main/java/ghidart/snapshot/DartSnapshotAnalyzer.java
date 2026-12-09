@@ -871,7 +871,7 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
           }
         }, log);
     String semantics = OWNER + "." + snapshot.scope() + ".semanticFacts";
-    complete &= enhance(program, semantics, 2, "semantic facts", () -> {
+    complete &= enhance(program, semantics, 3, "semantic facts", () -> {
       publishSemanticFacts(program, snapshot, anchor, monitor);
     }, log);
     complete &= enhance(program, option, 11, "symbol hierarchy", () -> {
@@ -951,6 +951,15 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
         monitor.checkCancelled();
         detail(facts, anchor.add(opaque.getKey() * 8L), "interpretation",
             Map.of("status", "opaque", "capability", "Function role", "reason", opaque.getValue()));
+      }
+      for (var named : scope.namedObjects) {
+        if (named.cid != scope.profile.cids.unlinkedCall) continue;
+        var object = scope.object(named.refId);
+        String selector = scope.string(named.nameRefId);
+        if (object == null || object.references().length != 2 || selector == null) continue;
+        detail(facts, anchor.add(named.refId * 8L), "callSite", Map.of(
+            "kind", "UnlinkedCall", "selector", selector,
+            "descriptor", anchor.add(object.references()[1] * 8L).toString()));
       }
       for (var function : scope.functionInfos) {
         monitor.checkCancelled();

@@ -497,6 +497,19 @@ public final class DartAbiAnalyzer extends AbstractAnalyzer {
         known |= !callee.isExternal() && !callee.hasNoReturn()
             && callee.getReturn().getVariableStorage().equals(storage);
       }
+      // A shared completion tail may contain only an indirect call. Its
+      // caller-local override is independent evidence too; requiring a direct
+      // callee here would discard the very result that the SSA probe can prove.
+      var overrides = ghidra.program.model.pcode.HighFunction.findOverrideSpace(function);
+      if (!known && overrides != null) {
+        for (var symbol : program.getSymbolTable().getSymbols(overrides)) {
+          var signature = DartRuntimeCalls.callSignature(program, function, symbol.getAddress());
+          if (signature == null || signature.hasNoReturn() || signature.getReturnType().getLength() != 8) continue;
+          var model = program.getCompilerSpec().getCallingConvention(signature.getCallingConventionName());
+          known |= model != null && model.getStorageLocations(program,
+              new ghidra.program.model.data.DataType[] {signature.getReturnType()}, true, false)[0].equals(storage);
+        }
+      }
       if (!known || function.isThunk()) return null;
       var type = function.getReturnType();
       var oldStorage = function.getReturn().getVariableStorage();
@@ -523,8 +536,12 @@ public final class DartAbiAnalyzer extends AbstractAnalyzer {
               java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()),
               new int[] {4096})) return null;
         }
+        // Keep the proved physical word locked in subsequent native passes.
+        // undefined8 is an unlocked type: F5 can drop its unused call result
+        // again even after this successful probe. This asserts bits, not Future
+        // or the source-level value with which that Future is completed.
         return returns == 0 ? null : new ParameterImpl(Parameter.RETURN_NAME,
-            Undefined8DataType.dataType, storage, program);
+            ghidra.program.model.data.UnsignedLongLongDataType.dataType, storage, program);
       } finally {
         function.setReturn(type, oldStorage, source);
         function.setSignatureSource(signatureSource);
@@ -559,7 +576,7 @@ public final class DartAbiAnalyzer extends AbstractAnalyzer {
             return forwarded(op.getInput(0), high, path, budget);
           }
         }
-        if (op.getOpcode() != PcodeOp.CALL) return false;
+        if (op.getOpcode() != PcodeOp.CALL && op.getOpcode() != PcodeOp.CALLIND) return false;
         var caller = high.getFunction();
         var instruction = program.getListing().getInstructionAt(op.getSeqnum().getTarget());
         if (instruction == null) return false;
@@ -571,6 +588,7 @@ public final class DartAbiAnalyzer extends AbstractAnalyzer {
                   new ghidra.program.model.data.DataType[] {override.getReturnType()}, true, false)[0]
                   .equals(new VariableStorage(program, program.getRegister("x0")));
         }
+        if (op.getOpcode() != PcodeOp.CALL) return false;
         var callee = program.getFunctionManager().getFunctionAt(op.getInput(0).getAddress());
         if (callee == null || callee.isExternal() || callee.hasNoReturn()
             || callee.getEntryPoint().equals(caller.getEntryPoint())) return false;

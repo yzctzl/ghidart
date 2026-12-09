@@ -7,8 +7,9 @@
  * bounded codegen recognizers, not assumptions about a Thread field number.
  * An ABI contract never creates a destination address for an indirect call.
  * Snapshot hashes, feature strings, image headers and SDK layouts are unused.
- * L2 callers may supply independently decoded shared-helper roles; both paths
- * use the same ABI models and ownership checks. The machine path reads no L2 facts.
+ * L2 callers may supply independently decoded shared-helper roles and dispatch
+ * selectors; these supplement the same ABI models and ownership checks. Machine
+ * helper recognition remains usable without any snapshot metadata.
  */
 package ghidart.analysis;
 
@@ -63,6 +64,15 @@ final class DartThreadCalls {
     int recovered = 0;
     var targets = new java.util.HashMap<Address, Contract>(provedRoles);
     for (Function caller : callers) {
+      var callBody = new ghidra.program.model.address.AddressSet(caller.getBody());
+      // F5 follows shared return tails without transferring body ownership.
+      // Apply their call-site ABI in this caller's override namespace too.
+      for (var instruction : program.getListing().getInstructions(caller.getBody(), true)) {
+        if (!instruction.getFlowType().isJump() || instruction.getFlowType().isConditional()
+            || instruction.getFlows().length != 1) continue;
+        var tail = program.getFunctionManager().getFunctionAt(instruction.getFlows()[0]);
+        if (tail != null && suspendReturn(program, tail) != null) callBody.add(tail.getBody());
+      }
       // Body edits and instruction removal can hide old call sites from the
       // instruction iterator. Inspect our namespace facts before visiting code.
       var space = ghidra.program.model.pcode.HighFunction.findOverrideSpace(caller);
@@ -73,14 +83,14 @@ final class DartThreadCalls {
           monitor.checkCancelled();
           var symbol = symbols.next();
           Address address = symbol.getAddress();
-          String fingerprint = generated.getString(address);
+          String fingerprint = ownedFingerprint(generated, caller, address);
           if (fingerprint == null) {
             continue;
           }
           var signature = DartRuntimeCalls.callSignature(program, caller, address);
           var instruction = program.getListing().getInstructionAt(address);
           if (signature != null && fingerprint.equals(fingerprint(signature))
-              && (!caller.getBody().contains(address) || instruction == null)) {
+              && (!callBody.contains(address) || instruction == null)) {
             stale.add(address);
           }
         }
@@ -88,14 +98,14 @@ final class DartThreadCalls {
           clearContract(program, caller, address, generated);
         }
       }
-      var instructions = program.getListing().getInstructions(caller.getBody(), true);
+      var instructions = program.getListing().getInstructions(callBody, true);
       while (instructions.hasNext()) {
         monitor.checkCancelled();
         Instruction call = instructions.next();
         discardShadowedContract(program, caller, call.getAddress(), generated);
         var existing = DartRuntimeCalls.callSignature(program, caller, call.getAddress());
         boolean owned = existing != null
-            && fingerprint(existing).equals(generated.getString(call.getAddress()));
+            && fingerprint(existing).equals(ownedFingerprint(generated, caller, call.getAddress()));
         if (existing != null && !owned) {
           continue;
         }
@@ -109,7 +119,12 @@ final class DartThreadCalls {
         if (!call.getFlowType().isComputed() && call.getFlows().length == 1) {
           Address target = call.getFlows()[0];
           if (!targets.containsKey(target)) {
-            targets.put(target, sharedAt(program, target, monitor));
+            var callee = program.getFunctionManager().getFunctionAt(target);
+            var effect = callee == null ? null : frameEffect(program, callee);
+            updateFrameFixup(program, callee, effect);
+            targets.put(target, effect == null ? sharedAt(program, target, monitor)
+                : new Contract(effect.init() ? "__dart_call_init" : "__dart_call_suspend",
+                    effect.typed() ? List.of("x0", "x1") : List.of("x0"), true, false, 0));
           }
           contract = targets.get(target);
         }
@@ -120,6 +135,11 @@ final class DartThreadCalls {
           if (contract == null && threadCall) {
             contract = guardAt(program, caller, call, monitor);
           }
+        }
+        if (contract == null && call.getFlowType().isComputed()) {
+          var owner = program.getFunctionManager().getFunctionContaining(call.getAddress());
+          contract = owner == null ? null : suspendReturn(program, owner);
+          if (contract == null) contract = unlinkedIndex(program, caller, call);
         }
         if (contract == null) {
           if (owned) {
@@ -144,7 +164,7 @@ final class DartThreadCalls {
           // TypeTestABI has a conservative static model: the VM's evolving
           // scratch set cannot use a guard's all-register preservation model.
           if (!name.equals("__dart_type_test")) {
-            String xml = prototype(name, arguments, mint, contract.array(), contract.savedFpu());
+            String xml = prototype(program, name, arguments, mint, contract.array(), contract.savedFpu());
             var prior = ghidra.program.database.SpecExtension.getCompilerSpecExtension(
                 program, ghidra.program.database.SpecExtension.Type.PROTOTYPE_MODEL, name);
             if (prior != null && !prior.equals(xml)) {
@@ -160,20 +180,30 @@ final class DartThreadCalls {
               name, program.getDataTypeManager());
           signature.setCallingConvention(name);
           signature.setNoReturn(contract.noReturn());
-          signature.setReturnType(mint ? ghidra.program.model.data.Undefined8DataType.dataType
-                                       : ghidra.program.model.data.VoidDataType.dataType);
+          signature.setReturnType(mint ? (name.startsWith("__dart_call_")
+                  ? ghidra.program.model.data.UnsignedLongLongDataType.dataType
+                  : ghidra.program.model.data.Undefined8DataType.dataType)
+              : ghidra.program.model.data.VoidDataType.dataType);
           var parameters = new ArrayList<ghidra.program.model.data.ParameterDefinition>();
-          for (String register : arguments) {
+          for (int i = 0; i < arguments.size(); i++) {
+            String parameter = arguments.get(i);
+            if (name.equals("__dart_call_suspend_return")) parameter = i == 0 ? "suspend_state" : "completion_value";
+            else if (name.equals("__dart_call_index")) parameter = i == 0 ? "receiver" : "index";
             parameters.add(new ghidra.program.model.data.ParameterDefinitionImpl(
-                register, ghidra.program.model.data.Undefined8DataType.dataType, null));
+                parameter, ghidra.program.model.data.Undefined8DataType.dataType, null));
           }
           signature.setArguments(
               parameters.toArray(ghidra.program.model.data.ParameterDefinition[] ::new));
-          ghidra.program.model.pcode.HighFunctionDBUtil.writeOverride(
-              caller, call.getAddress(), signature);
+          // writeOverride(clearold=true) deletes other functions' symbols at
+          // this address. Dart shared tails legitimately have several owners.
+          var namespace = ghidra.program.model.pcode.HighFunction.findCreateOverrideSpace(caller);
+          new ghidra.program.model.pcode.DataTypeSymbol(signature, "prt",
+              ghidra.program.model.pcode.HighFunctionDBUtil.AUTO_CAT).writeSymbol(
+                  program.getSymbolTable(), call.getAddress(), namespace,
+                  program.getDataTypeManager(), false);
           var written = DartRuntimeCalls.callSignature(program, caller, call.getAddress());
           if (written != null) {
-            generated.add(call.getAddress(), fingerprint(written));
+            saveFingerprint(generated, caller, call.getAddress(), fingerprint(written));
           }
           recovered++;
         } catch (ghidra.util.exception.InvalidInputException | ghidra.framework.store.LockException
@@ -184,6 +214,36 @@ final class DartThreadCalls {
       }
     }
     return recovered;
+  }
+
+  /** A shared tail has one instruction address but several caller namespaces.
+   * Keep their ownership independently so reanalyzing one caller cannot orphan
+   * another's generated override. Read old single-owner records in place.
+   */
+  private static String ownedFingerprint(ghidra.program.model.util.StringPropertyMap map,
+      Function caller, Address site) {
+    String raw = map.getString(site);
+    if (raw == null) return null;
+    if (!raw.startsWith("{")) return caller.getBody().contains(site) ? raw : null;
+    var owners = com.google.gson.JsonParser.parseString(raw).getAsJsonObject();
+    var value = owners.get(caller.getEntryPoint().toString());
+    return value == null ? null : value.getAsString();
+  }
+
+  private static void saveFingerprint(ghidra.program.model.util.StringPropertyMap map,
+      Function caller, Address site, String fingerprint) {
+    String raw = map.getString(site);
+    var owners = raw != null && raw.startsWith("{")
+        ? com.google.gson.JsonParser.parseString(raw).getAsJsonObject() : new com.google.gson.JsonObject();
+    if (raw != null && !raw.startsWith("{")) {
+      var owner = caller.getProgram().getFunctionManager().getFunctionContaining(site);
+      if (owner != null) owners.addProperty(owner.getEntryPoint().toString(), raw);
+    }
+    String key = caller.getEntryPoint().toString();
+    if (fingerprint == null) owners.remove(key);
+    else owners.addProperty(key, fingerprint);
+    if (owners.isEmpty()) map.remove(site);
+    else map.add(site, owners.toString());
   }
 
   private static String fingerprint(ghidra.program.model.listing.FunctionSignature signature) {
@@ -198,7 +258,7 @@ final class DartThreadCalls {
    */
   static boolean preservesSpilledObjectType(Program program, Function caller, Address site) {
     var owned = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L1.helperCalls");
-    String saved = owned == null ? null : owned.getString(site);
+    String saved = owned == null ? null : ownedFingerprint(owned, caller, site);
     if (saved == null) return false;
     var space = ghidra.program.model.pcode.HighFunction.findOverrideSpace(caller);
     int overrides = 0;
@@ -223,7 +283,7 @@ final class DartThreadCalls {
    */
   private static void discardShadowedContract(Program program, Function caller, Address address,
       ghidra.program.model.util.StringPropertyMap generated) {
-    String fingerprint = generated.getString(address);
+    String fingerprint = ownedFingerprint(generated, caller, address);
     var space = ghidra.program.model.pcode.HighFunction.findOverrideSpace(caller);
     if (fingerprint == null || space == null) {
       return;
@@ -247,7 +307,7 @@ final class DartThreadCalls {
     }
     if (other) {
       owned.forEach(ghidra.program.model.symbol.Symbol::delete);
-      generated.remove(address);
+      saveFingerprint(generated, caller, address, null);
     }
   }
 
@@ -258,7 +318,7 @@ final class DartThreadCalls {
     if (symbol != null) {
       symbol.delete();
     }
-    generated.remove(address);
+    saveFingerprint(generated, caller, address, null);
     boolean automatic = caller.getSignatureSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)
         && caller.getReturn().getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS);
     for (var parameter : caller.getParameters()) {
@@ -281,7 +341,8 @@ final class DartThreadCalls {
    * its slot register x25; Mint's fast path clobbers its x1 temporary.
    */
   private static String prototype(
-      String name, List<String> inputs, boolean mint, boolean array, int savedFpu) {
+      Program program, String name, List<String> inputs, boolean mint, boolean array, int savedFpu) {
+    if (name.startsWith("__dart_call_")) return managedPrototype(program, name, inputs);
     var xml = new StringBuilder("<prototype name=\"")
                   .append(name)
                   .append("\" extrapop=\"0\" stackshift=\"0\"><input>");
@@ -318,6 +379,182 @@ final class DartThreadCalls {
       xml.append("<register name=\"q").append(register).append("\"/>");
     }
     return xml.append("</killedbycall></prototype>").toString();
+  }
+
+  /** Explicit dispatcher/core-library inputs still use the ordinary Dart save
+   * set, including the separate heap register in the older compiler model.
+   * These calls are not guards that preserve every allocatable register.
+   */
+  private static String managedPrototype(Program program, String name, List<String> inputs) {
+    var xml = new StringBuilder("<prototype name=\"").append(name)
+        .append("\" extrapop=\"0\" stackshift=\"0\"><input>");
+    for (String offset : inputs) {
+      xml.append("<pentry minsize=\"8\" maxsize=\"8\">");
+      if (offset.startsWith("x")) xml.append("<register name=\"").append(offset).append("\"/>");
+      else xml.append("<addr space=\"stack\" offset=\"").append(offset).append("\"/>");
+      xml.append("</pentry>");
+    }
+    xml.append("</input><output><pentry minsize=\"8\" maxsize=\"8\"><register name=\"x0\"/>")
+        .append("</pentry></output><unaffected>");
+    for (var value : program.getCompilerSpec().getDefaultCallingConvention().getUnaffectedList()) {
+      var register = program.getRegister(value.getAddress(), value.getSize());
+      xml.append("<register name=\"").append(register.getName()).append("\"/>");
+    }
+    return xml.append("</unaffected></prototype>").toString();
+  }
+
+  record FrameEffect(long slot, boolean init, boolean typed) {}
+
+  /** Identify caller-frame writes independently of THR offsets and heap layout.
+   * Init is a complete straight-line helper. Suspend also has the frame-size
+   * calculation, saved-parent-FP write and two-frame return emitted by the SDK;
+   * allocation/GC paths and object field offsets are deliberately not decoded.
+   */
+  static FrameEffect frameEffect(Program program, Function function) {
+    long size = function.getBody().getNumAddresses();
+    if (size > 4096) return null;
+    var first = program.getListing().getInstructionAt(function.getEntryPoint());
+    boolean init = size == 40 && mnemonic(first, "stp");
+    boolean suspend = mnemonic(first, "ldur") && registerOperand(first, 0, program, "x3")
+        && program.getRegister("x29").equals(memoryBase(first, 1));
+    if (!init && !suspend) return null;
+    var code = new ArrayList<Instruction>();
+    for (var instruction : program.getListing().getInstructions(function.getBody(), true)) code.add(instruction);
+    var frame = List.of(program.getRegister("x29"), program.getRegister("x30"));
+    if (code.size() == 10 && stackSave(program, code.get(0), frame, true)
+        && DartRuntimeCalls.copy(program, code.get(1), "x29", "x15")
+        && mnemonic(code.get(2), "ldr") && registerOperand(code.get(2), 0, program, "x4")
+        && program.getRegister("x27").equals(memoryBase(code.get(2), 1))
+        && stackSave(program, code.get(3), List.of(program.getRegister("x0")), true)
+        && DartRuntimeCalls.threadLoad(program, code.subList(4, 6), "pc") != null
+        && DartRuntimeCalls.copy(program, code.get(6), "x15", "x29")
+        && stackSave(program, code.get(7), frame, false)
+        && returnsToLr(program, code.get(9))) {
+      var store = code.get(8);
+      Long slot = displacement(store, 1);
+      if (mnemonic(store, "stur") && registerOperand(store, 0, program, "x0")
+          && program.getRegister("x29").equals(memoryBase(store, 1))
+          && slot != null && slot < 0 && slot % 8 == 0) return new FrameEffect(slot, true, false);
+    }
+    if (code.size() < 15) return null;
+    var load = code.get(0);
+    Long slot = displacement(load, 1);
+    if (!mnemonic(load, "ldur") || !registerOperand(load, 0, program, "x3")
+        || !program.getRegister("x29").equals(memoryBase(load, 1))
+        || slot == null || slot >= 0 || slot % 8 != 0
+        || !DartRuntimeCalls.copy(program, code.get(1), "x2", "x29")
+        || !mnemonic(code.get(2), "sub") || !registerOperand(code.get(2), 0, program, "x2")
+        || !registerOperand(code.get(2), 1, program, "x2")
+        || !registerOperand(code.get(2), 2, program, "x15")
+        || !stackSave(program, code.get(3), frame, true)
+        || !DartRuntimeCalls.copy(program, code.get(4), "x29", "x15")) return null;
+    boolean write = false, leave = false;
+    for (int i = 5; i + 1 < code.size(); i++) {
+      var parent = code.get(i);
+      var store = code.get(i + 1);
+      write |= mnemonic(parent, "ldr") && registerOperand(parent, 0, program, "x1")
+          && program.getRegister("x29").equals(memoryBase(parent, 1))
+          && Long.valueOf(0).equals(displacement(parent, 1))
+          && mnemonic(store, "stur") && registerOperand(store, 0, program, "x3")
+          && program.getRegister("x1").equals(memoryBase(store, 1))
+          && slot.equals(displacement(store, 1)) && contiguous(parent, store);
+      if (i + 4 < code.size()) leave |= DartRuntimeCalls.copy(program, parent, "x15", "x29")
+          && stackSave(program, store, frame, false)
+          && DartRuntimeCalls.copy(program, code.get(i + 2), "x15", "x29")
+          && stackSave(program, code.get(i + 3), frame, false) && returnsToLr(program, code.get(i + 4));
+    }
+    boolean typed = mnemonic(code.get(5), "str") && registerOperand(code.get(5), 0, program, "x1")
+        && stackSave(program, code.get(5), List.of(program.getRegister("x1")), true);
+    return write && leave ? new FrameEffect(slot, false, typed) : null;
+  }
+
+  private static void updateFrameFixup(Program program, Function function, FrameEffect effect) {
+    if (function == null) return;
+    var map = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L1.frameHelpers");
+    String fixup = function.getCallFixup();
+    if (effect == null) {
+      if (map != null && map.hasProperty(function.getEntryPoint())) {
+        if (DartPcodeInjectLibrary.FRAME_EFFECT.equals(fixup)) function.setCallFixup(null);
+        map.remove(function.getEntryPoint());
+      }
+    } else if (fixup == null || DartPcodeInjectLibrary.FRAME_EFFECT.equals(fixup)) {
+      if (map == null) {
+        try { map = program.getUsrPropertyManager().createStringPropertyMap("ghidart.L1.frameHelpers"); }
+        catch (ghidra.util.exception.DuplicateNameException e) { throw new IllegalStateException(e); }
+      }
+      function.setCallFixup(DartPcodeInjectLibrary.FRAME_EFFECT);
+      map.add(function.getEntryPoint(), Long.toString(effect.slot()));
+    }
+  }
+
+  /** GenerateReturnStub: read caller state, leave its frame, then pass
+   * [value,state] to the core completion function. No Thread offset is assumed.
+   */
+  private static Contract suspendReturn(Program program, Function function) {
+    if (function.getBody().getNumAddresses() != 44) return null;
+    var body = new ArrayList<Instruction>();
+    for (var instruction : program.getListing().getInstructions(function.getBody(), true)) body.add(instruction);
+    if (body.size() != 11) return null;
+    var state = body.get(0);
+    if (!mnemonic(state, "ldur") && !mnemonic(state, "ldr")) return null;
+    if (!registerOperand(state, 0, program, "x2")
+        || !program.getRegister("x29").equals(memoryBase(state, 1))) return null;
+    Long slot = displacement(state, 1);
+    if (slot == null || slot >= 0 || slot % 8 != 0) return null;
+    var frame = List.of(program.getRegister("x29"), program.getRegister("x30"));
+    if (!DartRuntimeCalls.copy(program, body.get(1), "x15", "x29")
+        || !stackSave(program, body.get(2), frame, false)
+        || !stackSave(program, body.get(3), frame, true)
+        || !DartRuntimeCalls.copy(program, body.get(4), "x29", "x15")) return null;
+    if (!stackSave(program, body.get(5), List.of(program.getRegister("x0"), program.getRegister("x2")), true)) return null;
+    if (DartRuntimeCalls.threadLoad(program, body.subList(6, 8), "pc") == null) return null;
+    if (!DartRuntimeCalls.copy(program, body.get(8), "x15", "x29")
+        || !stackSave(program, body.get(9), frame, false) || !returnsToLr(program, body.get(10))) return null;
+    return new Contract("__dart_call_suspend_return", List.of("8", "0"), true, false, 0);
+  }
+
+  /** UnlinkedCall's [] selector proves two stack arguments (receiver, index).
+   * The paired PP load and receiver reload prove the physical dispatch ABI;
+   * nearby strings and logical method counts never establish it.
+   */
+  private static Contract unlinkedIndex(Program program, Function caller, Instruction call) {
+    var pair = program.getListing().getInstructionBefore(call.getAddress());
+    if (!mnemonic(pair, "ldp") || !pair.getMaxAddress().add(1).equals(call.getAddress())) return null;
+    var target = call.getRegister(0);
+    if (target == null || !target.equals(pair.getRegister(0))
+        || !registerOperand(pair, 1, program, "x5")) return null;
+    var block = DartRuntimeCalls.blockBefore(program, caller.getBody(), call);
+    boolean receiver = false, descriptor = false;
+    for (int i = block.size() - 1; i >= 0; i--) {
+      var instruction = block.get(i);
+      if (!receiver && writesRegister(instruction, program.getRegister("x0"))) {
+        if (!mnemonic(instruction, "ldr") || !registerOperand(instruction, 0, program, "x0")
+            || !program.getRegister("x15").equals(memoryBase(instruction, 1))
+            || !Long.valueOf(8).equals(displacement(instruction, 1))) return null;
+        receiver = true;
+      }
+      if (!descriptor && writesRegister(instruction, program.getRegister("x4"))) {
+        if (!zero(program, instruction, "x4")) return null;
+        descriptor = true;
+      }
+      if (receiver && descriptor) break;
+    }
+    if (!receiver || !descriptor) return null;
+    var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
+    if (facts == null) return null;
+    for (var edge : ghidart.snapshot.DartObjectGraph.from(program, pair.getAddress())) {
+      if (edge.getReferenceType() != ghidra.program.model.symbol.RefType.READ) continue;
+      for (var value : ghidart.snapshot.DartObjectGraph.from(program, edge.getToAddress())) {
+        String raw = facts.getString(value.getToAddress());
+        if (raw == null || !raw.contains("\"callSite\"")) continue;
+        var info = com.google.gson.JsonParser.parseString(raw).getAsJsonObject().getAsJsonObject("callSite");
+        if (!"UnlinkedCall".equals(info.get("kind").getAsString())) continue;
+        if (java.util.Set.of("[]", "dyn:[]").contains(info.get("selector").getAsString())) {
+          return new Contract("__dart_call_index", List.of("8", "0"), true, false, 0);
+        }
+      }
+    }
+    return null;
   }
 
   private static Long targetSlot(Program program, Function function, Instruction call) {

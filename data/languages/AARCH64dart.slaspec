@@ -53,3 +53,7 @@ is Rt!=0x1f & ImmS_ImmR_TestSet=1 & size.ldstr=3 & b_2729=7 & v=0 & b_2425=0 & b
  Rt_GPR64 = *addrIndexed;
  Rt_GPR64 = dart_pool_value(Rt_GPR64);
 }
+
+# A decompiler-only observation of a caller slot written by a proved VM helper.
+# The machine decoder does not emit this operation. No heap layout is implied.
+define pcodeop dart_frame_slot_after_call;

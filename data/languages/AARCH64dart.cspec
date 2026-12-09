@@ -339,4 +339,7 @@
       <output name="value" size="8" />
     </pcode>
   </callotherfixup>
+  <callfixup name="dart_caller_frame_effect">
+    <pcode dynamic="true" />
+  </callfixup>
 </compiler_spec>

@@ -28,6 +28,7 @@ import java.util.TreeMap;
 /** Uses the official decoder instead of maintaining a handwritten stub summary. */
 public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
   public static final String RUNTIME_STUB = "dart_runtime_stub";
+  public static final String FRAME_EFFECT = "dart_caller_frame_effect";
 
   public DartPcodeInjectLibrary(SleighLanguage language) {
     super(language);
@@ -42,6 +43,11 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
   public InjectPayload allocateInject(String source, String name, int type) {
     if (type == InjectPayload.CALLOTHERFIXUP_TYPE && "dart_pool_value".equals(name)) {
       return new PoolValue(source);
+    }
+    if (type == InjectPayload.CALLFIXUP_TYPE && FRAME_EFFECT.equals(name)) {
+      long base = uniqueBase;
+      uniqueBase += 32;
+      return new CallerFrame(source, base);
     }
     if (type != InjectPayload.CALLFIXUP_TYPE || !RUNTIME_STUB.equals(name)) {
       return super.allocateInject(source, name, type);
@@ -76,6 +82,49 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
       return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.CPOOLREF,
           new Varnode[] {new Varnode(constants.getAddress(0), 8),
               new Varnode(constants.getAddress(slot), 8)}, output)};
+    }
+  }
+
+  /** A normal call prototype cannot describe a write below the caller's FP.
+   * Keep the original CALL (the official recursion guard prevents reinjection),
+   * then invalidate just the machine-proved slot. The userop observes its
+   * post-call value; it does not allocate an object or compute a fake value.
+   */
+  private static final class CallerFrame extends InjectPayloadCallfixup {
+    private final long temporaryBase;
+
+    CallerFrame(String source, long temporaryBase) {
+      super(source);
+      this.temporaryBase = temporaryBase;
+    }
+
+    @Override public boolean isFallThru() { return true; }
+
+    @Override
+    public PcodeOp[] getPcode(Program program, InjectContext context) {
+      var call = new PcodeOp(context.baseAddr, 0, PcodeOp.CALL,
+          new Varnode[] {new Varnode(context.callAddr, 8)});
+      var function = program.getFunctionManager().getFunctionAt(context.callAddr);
+      var effect = function == null ? null : DartThreadCalls.frameEffect(program, function);
+      if (effect == null) return new PcodeOp[] {call};
+      var constants = program.getAddressFactory().getConstantSpace();
+      var unique = program.getAddressFactory().getUniqueSpace();
+      var address = new Varnode(unique.getAddress(temporaryBase), 8);
+      var value = new Varnode(unique.getAddress(temporaryBase + 8), 8);
+      int userop = -1;
+      for (int i = 0; i < program.getLanguage().getNumberOfUserDefinedOpNames(); i++) {
+        if ("dart_frame_slot_after_call".equals(program.getLanguage().getUserDefinedOpName(i))) userop = i;
+      }
+      if (userop < 0) throw new IllegalStateException("Missing caller-frame observation operation");
+      return new PcodeOp[] {call,
+          new PcodeOp(context.baseAddr, 1, PcodeOp.INT_ADD, new Varnode[] {
+              new Varnode(program.getRegister("x29").getAddress(), 8),
+              new Varnode(constants.getAddress(effect.slot()), 8)}, address),
+          new PcodeOp(context.baseAddr, 2, PcodeOp.CALLOTHER, new Varnode[] {
+              new Varnode(constants.getAddress(userop), 4), address}, value),
+          new PcodeOp(context.baseAddr, 3, PcodeOp.STORE, new Varnode[] {
+              new Varnode(constants.getAddress(program.getAddressFactory().getDefaultAddressSpace().getSpaceID()), 4),
+              address, value})};
     }
   }
 

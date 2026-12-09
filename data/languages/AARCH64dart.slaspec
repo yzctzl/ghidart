@@ -2,6 +2,11 @@
 # Resolve the official processor module independently of extension location.
 @include "$(AARCH64)/data/languages/AARCH64instructions.sinc"
 
+# The decompiler may split the ambient NULL value after a 32-bit comparison.
+# Give its real upper word a name instead of printing uRegister000040b4.
+# This overlaps x22 without changing its bits, P-code or debugger identity.
+define register offset=0x40b4 size=4 [ NULL_HI ];
+
 # SBFX xD, xN, #1, #31 ignores the upper word. Express its identical
 # arithmetic as sign-extension of the low word followed by arithmetic shift.
 # This exposes signed 32-bit uses without an opaque userop or Dart layout.

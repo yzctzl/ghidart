@@ -5,6 +5,10 @@
     <property key="addressesDoNotAppearDirectlyInCode" value="true" />
     <property key="allowOffcutReferencesToFunctionStarts" value="false" />
     <property key="useNewFunctionStackAnalysis" value="true" />
+    <!-- Managed stack recovery belongs to the decompiler. The filtered native
+         Stack analyzer below retains ordinary file-code analysis. One Shot
+         Stack remains available for explicit selected-function comparisons. -->
+    <property key="Analyzers.Stack" value="false" />
     <property key="emulateInstructionStateModifierClass" value="ghidra.program.emulation.AARCH64EmulateInstructionStateModifier" />
     <property key="pcodeInjectLibraryClass" value="ghidart.analysis.DartPcodeInjectLibrary" />
     <property key="useropLibs" value="aarch64,ghidart.pool" />
@@ -29,6 +33,7 @@
     <register name="x17" rename="TMP2" alias="x17" />
     <register name="x21" rename="GDT" alias="x21" />
     <register name="x22" rename="NULL" alias="x22" />
+    <register name="w22" rename="NULL_LO" alias="w22" />
     <register name="x24" rename="CODE" alias="x24" />
     <register name="x26" rename="THR" alias="x26" />
     <register name="x27" rename="PP" alias="x27" />

@@ -1588,6 +1588,7 @@ public final class DartClusterParser {
     if (cid == ct.pcDescriptors || cid == ct.codeSourceMap || cid == ct.compressedStackMaps) {
       return AllocKind.RODATA;
     }
+    if (ct.localVarDescriptor != 0 && cid == ct.localVarDescriptor) return AllocKind.SIMPLE;
     if (cid == ct.localVarDescriptors) return AllocKind.LOCAL_VARIABLES;
     if (cid == ct.exceptionHandlers) {
       return AllocKind.EXCEPTION_HANDLERS;
@@ -1782,7 +1783,7 @@ public final class DartClusterParser {
           for (int i = 0; i < count; i++) {
             int sb = s.readTagged32();
             cm.codeStateBits[i] = sb;
-            if (((sb >>> 3) & 1) != 0) {
+            if (((sb >>> profile.codeDiscardedBit) & 1) != 0) {
               if (cm.discardedCodes == null) {
                 cm.discardedCodes = new HashSet<>();
               }
@@ -1798,7 +1799,7 @@ public final class DartClusterParser {
           for (int i = 0; i < deferred; i++) {
             int sb = s.readTagged32();
             cm.codeStateBits[(int) count + i] = sb;
-            if (((sb >>> 3) & 1) != 0) {
+            if (((sb >>> profile.codeDiscardedBit) & 1) != 0) {
               if (cm.discardedCodes == null) {
                 cm.discardedCodes = new HashSet<>();
               }
@@ -2172,6 +2173,8 @@ public final class DartClusterParser {
     if (cid == ct.typeArguments) {
       return new FillSpec(FillKind.TYPE_ARGUMENTS);
     }
+    if (ct.localVarDescriptor != 0 && cid == ct.localVarDescriptor)
+      return new FillSpec(FillKind.REFS, 2, null, -1, -1);
     if (cid == ct.localVarDescriptors) return new FillSpec(FillKind.LOCAL_VARIABLES);
     if (cid == ct.exceptionHandlers) {
       return new FillSpec(FillKind.EXCEPTION_HANDLERS);
@@ -2909,7 +2912,7 @@ public final class DartClusterParser {
           references.add((int) s.readRef(u));
         }
         stateBits = s.readTagged32();
-        discarded = ((stateBits >>> 3) & 1) != 0;
+        discarded = ((stateBits >>> profile.codeDiscardedBit) & 1) != 0;
         if (!discarded) {
           for (int j = stateBitsAfterRef; j < numRefs; j++) {
             int r = (int) s.readRef(u);

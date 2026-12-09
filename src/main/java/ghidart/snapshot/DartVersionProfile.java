@@ -97,6 +97,7 @@ public final class DartVersionProfile {
   public final boolean typeParamWideScalars;
   public final int typeRefNumRefs;
   public final int codeNumRefs;
+  public final int codeDiscardedBit;
   public final boolean codeTextOffsetDelta;
   public final int codeStateBitsAfterRef;
   public final boolean codeStateBitsAtEnd;
@@ -148,6 +149,7 @@ public final class DartVersionProfile {
     this.typeParamWideScalars = b.typeParamWideScalars;
     this.typeRefNumRefs = b.typeRefNumRefs;
     this.codeNumRefs = b.codeNumRefs;
+    this.codeDiscardedBit = b.codeDiscardedBit;
     this.codeTextOffsetDelta = b.codeTextOffsetDelta;
     this.codeStateBitsAfterRef = b.codeStateBitsAfterRef;
     this.codeStateBitsAtEnd = b.codeStateBitsAtEnd;
@@ -210,6 +212,7 @@ public final class DartVersionProfile {
     b.typeParamWideScalars = this.typeParamWideScalars;
     b.typeRefNumRefs = this.typeRefNumRefs;
     b.codeNumRefs = this.codeNumRefs;
+    b.codeDiscardedBit = this.codeDiscardedBit;
     b.codeTextOffsetDelta = this.codeTextOffsetDelta;
     b.codeStateBitsAfterRef = this.codeStateBitsAfterRef;
     b.codeStateBitsAtEnd = this.codeStateBitsAtEnd;
@@ -264,6 +267,7 @@ public final class DartVersionProfile {
     boolean typeParamWideScalars = false;
     int typeRefNumRefs = 2;
     int codeNumRefs = 6;
+    int codeDiscardedBit = 3;
     boolean codeTextOffsetDelta = false;
     int codeStateBitsAfterRef = 0;
     boolean codeStateBitsAtEnd = false;
@@ -529,6 +533,12 @@ public final class DartVersionProfile {
     layout.cids = DartClassId.CIDS_V3_13;
     layout.codeEncoding = CodeFormat.MERGED_TABLE;
     register("3.13.3", layout);
+
+    // SDK 3.14.2: new LocalVarDescriptor CID; merged Code framing is unchanged.
+    layout.cids = DartClassId.CIDS_V3_14;
+    // Code::CanBeDeoptimizedBit shifts AliveBit and DiscardedBit in object.h.
+    layout.codeDiscardedBit = 4;
+    register("3.14.2", layout);
   }
 
   private static void register(String version, Builder layout) {

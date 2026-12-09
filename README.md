@@ -76,10 +76,12 @@ in the program's analysis options.
 
 **Experimental. Correctness and stability have only been tested on selected samples.**
 ARM64 machine-code analysis targets Dart 2.10 onward. Snapshot decoding covers
-selected layouts. The Dart 3.13.7 baseline is used by release tooling and records
-a sample run: **42 ELF fixtures across 21 selected versions and two Mach-O
-fixtures**, with gaps in string literal delivery. Coverage of every SDK version
-or platform combination through 3.13.7 has not been established. See
+selected layouts. The release baseline is **Dart 3.14.2**, tested with normal and
+obfuscated ARM64 ELF snapshots, SIMD constants and unknown snapshot hashes.
+Historical regression covers **42 ELF fixtures across 21 selected versions**;
+two Mach-O fixtures were validated previously. The selected native decompiler
+checks retain a known string-literal delivery gap. Not every SDK version or
+platform combination has been tested, including 3.14.2 Mach-O. See
 [what the tests check](doc/GUIDE.zh-CN.md#这几种验收分别能说明什么).
 
 ## Documentation

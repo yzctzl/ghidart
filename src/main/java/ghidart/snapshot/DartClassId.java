@@ -35,6 +35,7 @@ public final class DartClassId {
     public final int compressedStackMaps;
     public final int exceptionHandlers;
     public final int localVarDescriptors;
+    public final int localVarDescriptor;
     public final int context;
     public final int contextScope;
     public final int sentinel;
@@ -121,6 +122,7 @@ public final class DartClassId {
       this.compressedStackMaps = b.compressedStackMaps;
       this.exceptionHandlers = b.exceptionHandlers;
       this.localVarDescriptors = b.localVarDescriptors;
+      this.localVarDescriptor = b.localVarDescriptor;
       this.context = b.context;
       this.contextScope = b.contextScope;
       this.sentinel = b.sentinel;
@@ -202,6 +204,7 @@ public final class DartClassId {
       registerName(compressedStackMaps, "CompressedStackMaps");
       registerName(exceptionHandlers, "ExceptionHandlers");
       registerName(localVarDescriptors, "LocalVarDescriptors");
+      registerName(localVarDescriptor, "LocalVarDescriptor");
       registerName(context, "Context");
       registerName(contextScope, "ContextScope");
       registerName(sentinel, "Sentinel");
@@ -362,6 +365,7 @@ public final class DartClassId {
     int compressedStackMaps;
     int exceptionHandlers;
     int localVarDescriptors;
+    int localVarDescriptor;
     int context;
     int contextScope;
     int sentinel;
@@ -469,6 +473,7 @@ public final class DartClassId {
   /** Dart 3.9–3.13+ CID table. */
   public static final Table CIDS_V3_9;
   public static final Table CIDS_V3_13;
+  public static final Table CIDS_V3_14;
 
   static {
     Builder b210 = new Builder();
@@ -1491,5 +1496,65 @@ public final class DartClassId {
     b39.byteDataViewCid = 169;
     b39.numPredefinedCids = 176;
     CIDS_V3_13 = b39.build();
+    // SDK 3.14.2 class_id.h inserts LocalVarDescriptor after LocalVarDescriptors.
+    b39.exceptionHandlers++;
+    b39.context++;
+    b39.contextScope++;
+    b39.sentinel++;
+    b39.singleTargetCache++;
+    b39.monomorphicSmiableCall++;
+    b39.callSiteData++;
+    b39.unlinkedCall++;
+    b39.icData++;
+    b39.megamorphicCache++;
+    b39.subtypeTestCache++;
+    b39.loadingUnit++;
+    b39.languageError++;
+    b39.apiError++;
+    b39.unwindError++;
+    b39.unhandledException++;
+    b39.instance++;
+    b39.libraryPrefix++;
+    b39.typeArguments++;
+    b39.type++;
+    b39.functionType++;
+    b39.recordType++;
+    b39.typeParameter++;
+    b39.closure++;
+    b39.mint++;
+    b39.doubleCid++;
+    b39.float32x4++;
+    b39.int32x4++;
+    b39.float64x2++;
+    b39.record++;
+    b39.typedData++;
+    b39.externalTypedData++;
+    b39.typedDataView++;
+    b39.capability++;
+    b39.receivePort++;
+    b39.sendPort++;
+    b39.stackTrace++;
+    b39.suspendState++;
+    b39.regExp++;
+    b39.weakProperty++;
+    b39.weakReference++;
+    b39.futureOr++;
+    b39.userTag++;
+    b39.transferableTypedData++;
+    b39.map++;
+    b39.constMap++;
+    b39.set++;
+    b39.constSet++;
+    b39.array++;
+    b39.immutableArray++;
+    b39.growableObjectArray++;
+    b39.string++;
+    b39.oneByteString++;
+    b39.twoByteString++;
+    b39.typedDataInt8ArrayCid++;
+    b39.byteDataViewCid++;
+    b39.numPredefinedCids++;
+    b39.localVarDescriptor = 28;
+    CIDS_V3_14 = b39.build();
   }
 }

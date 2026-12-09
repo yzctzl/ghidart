@@ -1,7 +1,7 @@
 {
-  "dart_stable": "3.13.7",
-  "dart_revision": "416e33b0ffaef062a60ec966bb8c82ed2b83f128",
+  "dart_stable": "3.14.2",
+  "dart_revision": "00891b1a251ec6b56a9819c6e2fedad7a9de5372",
   "ghidra_tag": "Ghidra_12.2_build",
-  "validated_commit": "e5543747c4d1c357405b2714187c318fad92ad74",
-  "evidence": "ARM64 headless acceptance: 42 ELF fixtures across 21 selected versions; 2 Mach-O fixtures. Selected decompilation and character XREF checks passed; literal delivery has recorded gaps. This is not complete semantic validation."
+  "evidence": "Dart 3.14.2 ARM64 ELF: normal/obfuscated baseline and SIMD fixtures; complete parsing and exact debug-symbol payload ranges. Unknown-hash variants passed. Historical plus target regression: 46 fixtures, 153861 oracle payloads, no missing/extra starts or different ends; two further SIMD fixtures passed. Native Ghidra: 18 selected functions per baseline flavor, 12/12 character XREFs, 11/12 literal delivery (unchanged known gap). Earlier Mach-O validation remains historical; 3.14.2 Mach-O is not newly tested. Not complete semantic validation.",
+  "validated_ref": "refs/tags/0.3.0"
 }

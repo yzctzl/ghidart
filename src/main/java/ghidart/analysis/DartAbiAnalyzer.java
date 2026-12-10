@@ -199,22 +199,24 @@ public final class DartAbiAnalyzer extends AbstractAnalyzer {
     // establish the runtime-initialized destination address of a Thread field.
     log.appendMsg(getName(), runtimeCalls + " proved RuntimeEntry call sites recovered.");
     // Reopen automatic prototypes so a corrected helper contract can remove
-    // stale inputs. Keep explicit void returns and imported or user contracts;
-    // clearing at ANALYSIS level would also erase those return facts.
+    // stale inputs. An automatic void return must not lock yesterday's inferred
+    // parameters as well. Keep its existing type as an unlocked starting point;
+    // native recovery may revise it. Preserve imported/user signatures completely.
     for (Function function : bottomUp) {
       monitor.checkCancelled();
       boolean automatic = function.getSignatureSource() == SourceType.ANALYSIS
-          && !function.getReturnType().isEquivalent(ghidra.program.model.data.VoidDataType.dataType)
           && function.getReturn().getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS);
       for (Parameter parameter : function.getParameters()) {
         automatic &= parameter.getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS);
       }
       if (automatic) {
         function.setSignatureSource(SourceType.DEFAULT);
-        try {
-          function.setReturnType(ghidra.program.model.data.DataType.DEFAULT, SourceType.DEFAULT);
-        } catch (InvalidInputException e) {
-          throw new IllegalStateException(e);
+        if (!function.getReturnType().isEquivalent(ghidra.program.model.data.VoidDataType.dataType)) {
+          try {
+            function.setReturnType(ghidra.program.model.data.DataType.DEFAULT, SourceType.DEFAULT);
+          } catch (InvalidInputException e) {
+            throw new IllegalStateException(e);
+          }
         }
       }
     }

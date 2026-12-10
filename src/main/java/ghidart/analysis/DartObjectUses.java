@@ -396,6 +396,17 @@ final class DartObjectUses {
             case "stub.StackOverflowSharedWithoutFPURegs",
                 "object_store.stack_overflow_stub_without_fpu_regs_stub" ->
                     new DartThreadCalls.Contract("__dart_guard", List.of(), false, false, 0);
+            // RangeErrorABI: x0 is length, x1 is index. Shared-stub
+            // register saves preserve runtime state, not additional arguments.
+            // GenerateRangeError boxes these two values and cannot return.
+            case "stub.RangeErrorSharedWithFPURegs",
+                "object_store.range_error_shared_with_fpu_regs_stub" ->
+                    new DartThreadCalls.Contract("__dart_range_error_fpu",
+                        List.of("x0", "x1"), false, false, 32, true);
+            case "stub.RangeErrorSharedWithoutFPURegs",
+                "object_store.range_error_shared_without_fpu_regs_stub" ->
+                    new DartThreadCalls.Contract("__dart_range_error",
+                        List.of("x0", "x1"), false, false, 0, true);
             case "stub.AllocateMintSharedWithFPURegs",
                 "object_store.allocate_mint_with_fpu_regs_stub" ->
                     new DartThreadCalls.Contract("__dart_mint_fpu", List.of(), true, false, 32);
@@ -615,6 +626,55 @@ final class DartObjectUses {
     return -1;
   }
 
+  /** Carry a proved caller layout through a saved parameter-return summary.
+   * Unlike the raw COPY-only leaf shortcut, this also handles framed functions
+   * and unanimous branch returns. A field read is not a parameter identity and
+   * cannot borrow the receiver's Class. No heap value is guessed here.
+   */
+  private ObjectValue returnedParameter(Function callee, PcodeOp call, HighFunction high,
+      Values cache, Set<Varnode> active, int depth, TaskMonitor monitor) throws CancelledException {
+    if (call.getNumInputs() != callee.getParameterCount() + 1) return null;
+    var returned = DartValueAnalyzer.returnValues(program, callee);
+    if (returned.isEmpty()) return null;
+    ObjectValue common = null;
+    for (var item : returned) {
+      if (item.width() != 8 || !DartValueAnalyzer.contract(callee).equals(item.contract())) return null;
+      var incoming = summaryParameter(item.tree(), callee, call, high, cache, active, depth, monitor);
+      if (incoming == null || incoming == CYCLE || incoming.compressed || incoming.displacement != 1) return null;
+      if (common == null) common = incoming;
+      else if (!common.candidates.equals(incoming.candidates)) return null;
+      else if (!java.util.Objects.equals(common.instance, incoming.instance))
+        common = new ObjectValue(common.type, common.candidates, 1, null);
+    }
+    return common;
+  }
+
+  private ObjectValue summaryParameter(DartValueAnalyzer.ValueExpression tree, Function callee,
+      PcodeOp call, HighFunction high, Values cache, Set<Varnode> active, int depth,
+      TaskMonitor monitor) throws CancelledException {
+    if (tree == null || tree.width() != 8 || depth >= 64) return null;
+    if (tree.kind().equals("parameter")) {
+      int separator = tree.value().indexOf(':');
+      int ordinal = Integer.parseInt(tree.value().substring(0, separator));
+      var parameter = callee.getParameter(ordinal);
+      if (parameter == null || !parameter.getVariableStorage().getSerializationString()
+          .equals(tree.value().substring(separator + 1)) || call.getInput(ordinal + 1).getSize() != 8) return null;
+      return value(call.getInput(ordinal + 1), high, cache, active, depth + 1, monitor);
+    }
+    if (!tree.kind().equals("alternatives")) return null;
+    ObjectValue common = null;
+    for (var branch : tree.inputs()) {
+      var incoming = summaryParameter(branch, callee, call, high, cache, active, depth + 1, monitor);
+      if (incoming == null || incoming == CYCLE) return null;
+      if (common == null) common = incoming;
+      else if (!common.candidates.equals(incoming.candidates) || common.displacement != incoming.displacement
+          || common.compressed != incoming.compressed) return null;
+      else if (!java.util.Objects.equals(common.instance, incoming.instance))
+        common = new ObjectValue(common.type, common.candidates, common.displacement, null, common.compressed);
+    }
+    return common;
+  }
+
   private boolean hasCallOverride(Function caller, Address site) {
     var space = HighFunction.findOverrideSpace(caller);
     if (space == null) return false;
@@ -689,6 +749,11 @@ final class DartObjectUses {
             && allocations.containsKey(op.getInput(0).getAddress())) {
           uses.add(new ObjectUse(site.toString(), "allocation", result.type.toString(), ""));
           names.put(op.getOutput(), "new_" + name(result.type));
+        }
+        if (result != null && result != CYCLE && result.type != null
+            && result.displacement == 1 && !result.compressed) {
+          uses.add(new ObjectUse(site.toString(), "call-result", result.type.toString(), ""));
+          names.putIfAbsent(op.getOutput(), "object_" + name(result.type));
         }
         for (int input = 1; input < op.getNumInputs(); input++) {
           var argument = value(op.getInput(input), high, values, active, 0, monitor);
@@ -852,6 +917,11 @@ final class DartObjectUses {
         if (op != null) {
           switch (op.getOpcode()) {
             case PcodeOp.LOAD -> {
+              var stored = DartValueAnalyzer.storedValue(op);
+              if (stored != null) {
+                result = value(stored.getInput(2), high, cache, active, depth + 1, monitor);
+                break;
+              }
               // 1. PP slot load
               int loads = 0;
               var instructions = op.getParent().getIterator();
@@ -957,8 +1027,17 @@ final class DartObjectUses {
                 int parameter = forwardedParameter(callee);
                 if (parameter >= 0 && op.getNumInputs() == callee.getParameterCount() + 1) {
                   result = value(op.getInput(parameter + 1), high, cache, active, depth + 1, monitor);
+                } else {
+                  result = returnedParameter(callee, op, high, cache, active, depth + 1, monitor);
                 }
               }
+            }
+            case PcodeOp.SUBPIECE -> {
+              if (node.getSize() != 4 || op.getInput(0).getSize() != 8
+                  || !op.getInput(1).isConstant() || op.getInput(1).getOffset() != 0) break;
+              var input = value(op.getInput(0), high, cache, active, depth + 1, monitor);
+              if (input != null && input != CYCLE && !input.compressed && input.displacement == 1)
+                result = new ObjectValue(input.type, input.candidates, 1, input.instance, true);
             }
             case PcodeOp.COPY, PcodeOp.CAST, PcodeOp.INT_ZEXT -> {
               var input = value(op.getInput(0), high, cache, active, depth + 1, monitor);

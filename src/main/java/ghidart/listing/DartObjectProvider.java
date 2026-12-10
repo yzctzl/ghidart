@@ -218,10 +218,30 @@ final class DartObjectProvider extends ComponentProviderAdapter {
         if (!call.site().equals(selected.toString())) continue;
         text.append(call.input() < 0 ? "Call target: " : "Physical input " + call.input() + ": ")
             .append(call.expression()).append('\n');
-        for (var source : call.sources()) text.append("  ")
-            .append(source.conditional() ? "possible " : "").append(source.kind())
-            .append(" at ").append(source.site()).append(": ").append(source.detail()).append('\n');
+        appendSources(text, program, call.sources());
+        text.append("  Value: ").append(DartProgramFacts.valueExpression(program, function, call.tree()).get("display").getAsString()).append('\n');
       }
+    }
+    if (function != null) {
+      for (var flow : ghidart.analysis.DartValueAnalyzer.flows(program, function)) {
+        if (!flow.site().equals(selected.toString())) continue;
+        text.append("Write ").append(flow.width()).append(" bytes at ")
+            .append(flow.base()).append(" + ").append(flow.offset()).append('\n');
+        appendSources(text, program, flow.sources());
+      }
+      for (var returned : ghidart.analysis.DartValueAnalyzer.returnValues(program, function)) {
+        if (!returned.site().equals(selected.toString()) && !selected.equals(function.getEntryPoint())) continue;
+        text.append("Return at ").append(returned.site()).append(": ")
+            .append(returned.expression()).append('\n');
+        appendSources(text, program, returned.sources());
+      }
+    }
+    for (var value : DartProgramFacts.callTargets(program, selected)) {
+      var target = value.getAsJsonObject();
+      text.append(target.get("alternative").getAsBoolean() ? "Possible static call target: " : "Static call target: ")
+          .append(target.get("description").getAsString())
+          .append(" — ").append(target.get("returnState").getAsString()).append('\n');
+      appendReturns(text, target, "  ");
     }
     var json = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
     var records = new ArrayList<>(DartProgramFacts.records(program, selected));
@@ -338,4 +358,43 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     next.setEnabled((page + 1) * PAGE_SIZE < pageResult.matched());
     filterRows();
   }
+  private static void appendSources(StringBuilder text, Program program,
+      java.util.List<ghidart.analysis.DartValueAnalyzer.ValueSource> sources) {
+    for (var value : DartProgramFacts.valueSources(program, sources)) {
+      var source = value.getAsJsonObject();
+      text.append("  ").append(source.get("conditional").getAsBoolean() ? "possible " : "")
+          .append(source.get("kind").getAsString()).append(" at ")
+          .append(source.get("site").getAsString()).append(": ")
+          .append(source.get("detail").getAsString()).append('\n');
+      if (source.has("instructionObjects")) {
+        for (var item : source.getAsJsonArray("instructionObjects")) {
+          var object = item.getAsJsonObject();
+          text.append("    Instruction ").append(object.get("kind").getAsString()).append(": ")
+              .append(object.has("description") ? object.get("description").getAsString()
+                  : object.get("declaration").getAsString()).append('\n');
+        }
+      }
+      if (source.has("callTargets")) {
+        for (var item : source.getAsJsonArray("callTargets")) {
+          var target = item.getAsJsonObject();
+          text.append(target.get("alternative").getAsBoolean() ? "    Possible static target: " : "    Static target: ")
+              .append(target.get("description").getAsString())
+              .append(" — ").append(target.get("returnState").getAsString()).append('\n');
+          appendReturns(text, target, "      ");
+        }
+      }
+    }
+  }
+
+  private static void appendReturns(StringBuilder text, com.google.gson.JsonObject target, String indent) {
+    for (var returned : target.getAsJsonArray("returnValues")) {
+      var value = returned.getAsJsonObject();
+      text.append(indent).append(value.has("boundExpression") ? "Bound return: " : "Saved return: ")
+          .append(value.has("boundExpression")
+              ? value.getAsJsonObject("boundExpression").get("display").getAsString()
+              : value.get("expression").getAsString()).append('\n');
+      text.append(indent).append("  ").append(value.get("bindingState").getAsString()).append('\n');
+    }
+  }
+
 }

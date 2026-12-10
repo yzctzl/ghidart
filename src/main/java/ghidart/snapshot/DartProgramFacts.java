@@ -196,16 +196,233 @@ public final class DartProgramFacts {
           }
         }
         context.add("initialPoolSources", origins);
+        context.add("sourceFacts", valueSources(program, call.sources()));
+        context.add("valueExpression", valueExpression(program, function, call.tree()));
         calls.add(context);
       }
-      for (var flow : ghidart.analysis.DartValueAnalyzer.flows(program, function))
-        if (flow.site().equals(address.toString())) flows.add(gson.toJsonTree(flow));
+      for (var flow : ghidart.analysis.DartValueAnalyzer.flows(program, function)) {
+        if (!flow.site().equals(address.toString())) continue;
+        var value = gson.toJsonTree(flow).getAsJsonObject();
+        value.add("sourceFacts", valueSources(program, flow.sources()));
+        flows.add(value);
+      }
     }
     result.add("callInputs", calls);
+    result.add("callTargets", callTargets(program, address));
+    var returns = new com.google.gson.JsonArray();
+    if (function != null) {
+      for (var returned : ghidart.analysis.DartValueAnalyzer.returnValues(program, function)) {
+        if (!returned.site().equals(address.toString()) && !address.equals(function.getEntryPoint())) continue;
+        var value = gson.toJsonTree(returned).getAsJsonObject();
+        value.add("sourceFacts", valueSources(program, returned.sources()));
+        value.add("valueExpression", valueExpression(program, function, returned.tree()));
+        returns.add(value);
+      }
+    }
+    result.add("returnValues", returns);
     result.add("valueFlows", flows);
     result.add("machineUses", uses);
     result.add("objectUses", objectUses);
     return result;
+  }
+
+  /** Join saved SSA sources with existing instruction facts. A declaration
+   * at the same instruction describes a use, not the loaded object's exact CID.
+   * Calls are static database targets. Structured return expressions can bind
+   * physical arguments, but are never asserted to be current runtime values.
+   */
+  public static com.google.gson.JsonArray valueSources(Program program,
+      List<ghidart.analysis.DartValueAnalyzer.ValueSource> sources) {
+    var rows = new com.google.gson.JsonArray();
+    var gson = new com.google.gson.Gson();
+    for (var source : sources) {
+      var row = gson.toJsonTree(source).getAsJsonObject();
+      Address at = source.site().isEmpty() ? null
+          : program.getAddressFactory().getAddress(source.site());
+      if (at != null) {
+        var function = program.getFunctionManager().getFunctionContaining(at);
+        if (function != null) row.addProperty("function", function.getEntryPoint().toString());
+        var declarations = new com.google.gson.JsonArray();
+        if (function != null) {
+          for (var use : ghidart.analysis.DartValueAnalyzer.objectUses(program, function)) {
+            if (!use.site().equals(source.site())) continue;
+            if (!use.kind().equals("field-read") && !use.kind().equals("receiver-input")
+                && !use.kind().equals("allocation") && !use.kind().equals("call-result")
+                && !use.kind().equals("string-read")) continue;
+            var declaration = gson.toJsonTree(use).getAsJsonObject();
+            Address identity = program.getAddressFactory().getAddress(use.declaration());
+            if (identity != null) declaration.addProperty("description", DartObjectGraph.describe(program, identity));
+            declarations.add(declaration);
+          }
+        }
+        row.add("instructionObjects", declarations);
+        if (!declarations.isEmpty()) row.addProperty("association", "same instruction; not runtime object identity");
+        if (source.kind().equals("call result")) row.add("callTargets", callTargets(program, at));
+      }
+      rows.add(row);
+    }
+    return rows;
+  }
+
+  /** Only existing call references count as targets. Missing return facts mean
+   * not analysed/unknown, never void. This query does not launch decompilation.
+   */
+  public static com.google.gson.JsonArray callTargets(Program program, Address site) {
+    return callTargets(program, site, Map.of(), new LinkedHashSet<>(), 0, new int[] {512});
+  }
+
+  /** Resolve only saved expressions. This is a query, not another decompiler or
+   * a snapshot evaluator. Caller expressions are bound structurally to physical
+   * callee parameters; LOAD remains a read at the time of that call, never a
+   * current heap value. Bounds and cycles are visible unknowns.
+   */
+  public static JsonObject valueExpression(Program program, Function function,
+      ghidart.analysis.DartValueAnalyzer.ValueExpression expression) {
+    return expand(program, function, expression, Map.of(), new LinkedHashSet<>(), 0, new int[] {512});
+  }
+
+  private static com.google.gson.JsonArray callTargets(Program program, Address site,
+      Map<Integer, JsonObject> outer, java.util.Set<String> active, int depth, int[] budget) {
+    var targets = new LinkedHashSet<Address>();
+    for (var ref : program.getReferenceManager().getReferencesFrom(site)) {
+      if (ref.getReferenceType().isCall()) targets.add(ref.getToAddress());
+    }
+    var rows = new com.google.gson.JsonArray();
+    var gson = new com.google.gson.Gson();
+    var caller = program.getFunctionManager().getFunctionContaining(site);
+    var saved = caller == null ? List.<ghidart.analysis.DartValueAnalyzer.CallInput>of()
+        : ghidart.analysis.DartValueAnalyzer.callInputs(program, caller).stream()
+            .filter(input -> input.site().equals(site.toString())).toList();
+    var inputs = saved.stream().filter(input -> input.input() >= 0).toList();
+    var signatures = saved.stream().filter(input -> input.input() == -1).toList();
+    for (var target : targets) {
+      var row = new JsonObject();
+      row.addProperty("address", target.toString());
+      row.addProperty("description", DartObjectGraph.describe(program, target));
+      row.addProperty("evidence", "static call reference");
+      row.addProperty("alternative", targets.size() > 1);
+      var function = program.getFunctionManager().getFunctionAt(target);
+      // A call-site helper model may intentionally expose no result even
+      // when ordinary analysis of the stub body inferred saved machine state.
+      // Such internal returns are not values available to this caller.
+      boolean noResult = ghidart.analysis.DartValueAnalyzer.callHasNoResult(program, caller, site);
+      var returns = function == null || noResult
+          ? List.<ghidart.analysis.DartValueAnalyzer.ReturnValue>of()
+          : ghidart.analysis.DartValueAnalyzer.returnValues(program, function);
+      var returnedRows = new com.google.gson.JsonArray();
+      String key = site + "->" + target;
+      boolean entered = depth < 4 && budget[0] > 0 && active.add(key);
+      var bindings = new LinkedHashMap<Integer, JsonObject>();
+      String contract = function == null ? null : ghidart.analysis.DartValueAnalyzer.contract(function);
+      boolean bindable = entered && function != null && inputs.size() == function.getParameterCount()
+          && signatures.size() == 1 && java.util.Objects.equals(contract, signatures.get(0).contract());
+      if (bindable) for (var input : inputs) {
+        if (input.tree() == null || !java.util.Objects.equals(contract, input.contract())
+            || input.input() >= function.getParameterCount()
+            || input.width() != function.getParameter(input.input()).getLength()) {
+          bindable = false;
+          break;
+        }
+      }
+      if (inputs.stream().map(input -> input.input()).distinct().count() != inputs.size()) bindable = false;
+      if (bindable) for (var input : inputs)
+        bindings.put(input.input(), expand(program, caller, input.tree(), outer, active, depth + 1, budget));
+      for (var returned : returns) {
+        var value = gson.toJsonTree(returned).getAsJsonObject();
+        boolean current = returned.tree() != null && java.util.Objects.equals(contract, returned.contract());
+        if (entered && current && bindable) {
+          value.add("boundExpression", expand(program, function, returned.tree(), bindings, active, depth + 1, budget));
+        }
+        value.addProperty("bindingState", !entered ? "call expansion limit or cycle"
+            : !current ? "return expression absent or contract changed"
+            : !bindable ? "call arguments absent or contract mismatch" : "physical arguments bound");
+        returnedRows.add(value);
+      }
+      if (entered) active.remove(key);
+      row.add("returnValues", returnedRows);
+      row.addProperty("returnState", noResult ? "effective call contract has no result"
+          : returns.isEmpty() ? "no saved return evidence" : "saved SSA return evidence");
+      rows.add(row);
+    }
+    return rows;
+  }
+
+  private static JsonObject expand(Program program, Function function,
+      ghidart.analysis.DartValueAnalyzer.ValueExpression expression, Map<Integer, JsonObject> bindings,
+      java.util.Set<String> active, int depth, int[] budget) {
+    var row = new JsonObject();
+    if (expression == null || --budget[0] < 0) {
+      row.addProperty("kind", "unknown");
+      row.addProperty("display", expression == null ? "no saved expression" : "expression expansion limit");
+      return row;
+    }
+    row.addProperty("kind", expression.kind());
+    row.addProperty("width", expression.width());
+    row.addProperty("site", expression.site());
+    row.addProperty("value", expression.value());
+    if (expression.kind().equals("parameter") && function != null) {
+      int separator = expression.value().indexOf(':');
+      int ordinal = Integer.parseInt(expression.value().substring(0, separator));
+      String storage = expression.value().substring(separator + 1);
+      var parameter = function.getParameter(ordinal);
+      if (parameter != null && parameter.getLength() == expression.width()
+          && parameter.getVariableStorage().getSerializationString().equals(storage)
+          && bindings.containsKey(ordinal)) {
+        var bound = bindings.get(ordinal).deepCopy();
+        bound.addProperty("boundParameter", ordinal);
+        return bound;
+      }
+    }
+    var children = new com.google.gson.JsonArray();
+    var descriptions = new ArrayList<String>();
+    for (var input : expression.inputs()) {
+      var child = expand(program, function, input, bindings, active, depth, budget);
+      children.add(child);
+      descriptions.add(child.get("display").getAsString());
+    }
+    row.add("inputs", children);
+    String display = expression.value();
+    if (expression.kind().equals("parameter")) display = "arg[" + expression.value().split(":", 2)[0] + "]";
+    if (expression.kind().equals("input")) {
+      Address address = program.getAddressFactory().getAddress(expression.value());
+      var register = address == null ? null : program.getRegister(address, expression.width());
+      display = register == null ? "input@" + expression.value() : register.getName();
+    }
+    if (expression.kind().equals("unknown")) display = "unknown(" + expression.value() + ")";
+    if (expression.kind().equals("operation") || expression.kind().equals("alternatives"))
+      display = expression.value() + expression.width() + "(" + String.join(", ", descriptions) + ")";
+    if (expression.kind().equals("stored"))
+      display = "stored@" + expression.site() + "(" + String.join(", ", descriptions) + ")";
+    if (expression.kind().equals("load")) {
+      String spaceName = descriptions.get(0);
+      var spaceNode = expression.inputs().get(0);
+      if (spaceNode.kind().equals("constant")) {
+        var space = program.getAddressFactory().getAddressSpace((int) Long.parseUnsignedLong(spaceNode.value().substring(2), 16));
+        if (space != null) spaceName = space.getName();
+      }
+      display = "read" + expression.width() + "[" + spaceName + "](" + descriptions.get(1) + ")@" + expression.site();
+      row.addProperty("meaning", "memory read at this execution point; not a snapshot value");
+      if (children.size() == 2) row.add("addressExpression", children.get(1));
+    }
+    if (expression.kind().equals("call")) {
+      Address site = program.getAddressFactory().getAddress(expression.site());
+      var targets = callTargets(program, site, bindings, active, depth, budget);
+      row.add("callTargets", targets);
+      var alternatives = new ArrayList<String>();
+      for (var target : targets) for (var returned : target.getAsJsonObject().getAsJsonArray("returnValues")) {
+        var value = returned.getAsJsonObject();
+        alternatives.add(value.has("boundExpression")
+            ? value.getAsJsonObject("boundExpression").get("display").getAsString() : "unknown return");
+      }
+      for (var target : targets) if (target.getAsJsonObject().getAsJsonArray("returnValues").isEmpty())
+        alternatives.add("unknown return");
+      display = "result@" + expression.site();
+      // Multiple targets/returns remain explicit alternatives, even if some
+      // are missing evidence. A known branch cannot hide an unknown branch.
+      if (!alternatives.isEmpty()) display += " {" + String.join(" | ", alternatives) + "}";
+    }
+    row.addProperty("display", display);
+    return row;
   }
 
   /** Ordered serialized references, including duplicates. Graph edges alone
@@ -291,9 +508,35 @@ public final class DartProgramFacts {
         result.add(new Relation((source.conditional() ? "possible value source: " : "value source: ") + source.kind(), from));
       }
     }
+    if (function != null) {
+      for (var call : ghidart.analysis.DartValueAnalyzer.callInputs(program, function)) {
+        Address site = program.getAddressFactory().getAddress(call.site());
+        if (function.getEntryPoint().equals(address) && !site.equals(address))
+          result.add(new Relation("CALL inputs", site));
+        if (site.equals(address)) sourceRelations(program, result, address,
+            call.input() < 0 ? "CALL target" : "CALL input " + call.input(), call.sources());
+      }
+      for (var returned : ghidart.analysis.DartValueAnalyzer.returnValues(program, function)) {
+        Address site = program.getAddressFactory().getAddress(returned.site());
+        if (function.getEntryPoint().equals(address) && !site.equals(address))
+          result.add(new Relation("returned value", site));
+        if (site.equals(address)) sourceRelations(program, result, address, "return", returned.sources());
+      }
+    }
     Address slot = DartSlotViews.forRecord(program, address);
     if (slot != null) result.add(new Relation("pool slot record", slot));
     return List.copyOf(result);
+  }
+
+  private static void sourceRelations(Program program, java.util.Set<Relation> result,
+      Address selected, String role, List<ghidart.analysis.DartValueAnalyzer.ValueSource> sources) {
+    for (var source : sources) {
+      if (source.site().isEmpty()) continue;
+      Address from = program.getAddressFactory().getAddress(source.site());
+      if (from != null && !from.equals(selected))
+        result.add(new Relation((source.conditional() ? "possible " : "")
+            + role + " source: " + source.kind(), from));
+    }
   }
 
   /** Saved physical write provenance, shared by the UI and script/MCP callers. */
@@ -380,6 +623,7 @@ public final class DartProgramFacts {
   public static final class Index {
     private final Program program;
     private final Map<Address, Map<Long, Address>> dispatch = new LinkedHashMap<>();
+    private final Map<Address, java.util.Set<Long>> conflicts = new LinkedHashMap<>();
 
     private Index(Program program) { this.program = program; }
 
@@ -387,16 +631,27 @@ public final class DartProgramFacts {
       var index = new Index(program);
       for (var record : find(program, "DispatchCodeIndex", null, monitor)) {
         var value = record.value();
-        if (!value.has("target")) continue;
         String name = value.get("name").getAsString();
         if (!name.startsWith("dispatch[") || !name.endsWith("]")) continue;
-        Address target = program.getAddressFactory().getAddress(value.get("target").getAsString());
-        if (target == null || program.getFunctionManager().getFunctionAt(target) == null) continue;
+        Address target = value.has("target")
+            ? program.getAddressFactory().getAddress(value.get("target").getAsString()) : null;
         var block = program.getMemory().getBlock(record.address());
         Address scope = block == null ? record.address().getNewAddress(record.address().getOffset() & ~0xffffffffL)
             : block.getStart();
         long slot = Long.parseLong(name.substring(9, name.length() - 1));
-        index.dispatch.computeIfAbsent(scope, key -> new LinkedHashMap<>()).put(slot, target);
+        var table = index.dispatch.computeIfAbsent(scope, key -> new LinkedHashMap<>());
+        var rejected = index.conflicts.computeIfAbsent(scope, key -> new java.util.HashSet<>());
+        if (rejected.contains(slot)) continue;
+        if (target == null || program.getFunctionManager().getFunctionAt(target) == null) {
+          table.remove(slot);
+          rejected.add(slot);
+          continue;
+        }
+        Address previous = table.putIfAbsent(slot, target);
+        if (previous != null && !previous.equals(target)) {
+          table.remove(slot);
+          rejected.add(slot);
+        }
       }
       return index;
     }

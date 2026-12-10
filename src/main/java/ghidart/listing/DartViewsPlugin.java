@@ -256,7 +256,8 @@ public final class DartViewsPlugin extends ProgramPlugin {
     var objects = DartValueAnalyzer.objectUses(currentProgram, function);
     var flows = DartValueAnalyzer.flows(currentProgram, function);
     var calls = DartValueAnalyzer.callInputs(currentProgram, function);
-    if (uses.isEmpty() && objects.isEmpty() && flows.isEmpty() && calls.isEmpty())
+    var returns = DartValueAnalyzer.returnValues(currentProgram, function);
+    if (uses.isEmpty() && objects.isEmpty() && flows.isEmpty() && calls.isEmpty() && returns.isEmpty())
       print("No saved uses. Run Dart Value Uses on this function.");
     for (var use : uses) {
       String value = use.origin() == null ? "0x" + Long.toUnsignedString(use.value(), 16)
@@ -274,7 +275,15 @@ public final class DartViewsPlugin extends ProgramPlugin {
     for (var call : calls) {
       print(call.site() + "  " + (call.input() < 0 ? "call target" : "physical input " + call.input())
           + "  " + call.width() + " bytes  " + call.expression());
+      if (call.tree() != null) print("    Value: "
+          + ghidart.snapshot.DartProgramFacts.valueExpression(currentProgram, function, call.tree()).get("display").getAsString());
       for (var source : call.sources()) print("    " + (source.conditional() ? "possible " : "")
+          + source.kind() + " at " + source.site() + ": " + source.detail());
+    }
+    for (var returned : returns) {
+      print(returned.site() + "  return " + returned.input() + "  "
+          + returned.width() + " bytes  " + returned.expression());
+      for (var source : returned.sources()) print("    " + (source.conditional() ? "possible " : "")
           + source.kind() + " at " + source.site() + ": " + source.detail());
     }
     for (var flow : flows) {

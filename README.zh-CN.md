@@ -21,18 +21,19 @@ export GHIDRA_INSTALL_DIR=/path/to/ghidra_12.2_PUBLIC
 ## 分析文件
 
 1. ELF 选择 **Dart AOT ELF**。Mach-O 使用 Ghidra 原生加载器，选择 ARM64 slice、语言 `AARCH64:LE:64:dart` 和编译器 `dart`。对已确认用 x23 作为独立堆基址的 Dart 2.13 时代样本，选 `dart-r23`。ELF 的快照标记经过修改时，可以在原生 ELF 加载器中手动选择 Dart 语言。
-2. 在 CodeBrowser 中打开程序，**Dart Startup Analysis** 会在后台开始。它先验证二进制旁边的 `b4a.json`（L3）。找不到导出或验证失败时，改读快照（L2）。快照格式无法识别时，如果能确认 Dart 指令范围，就从这段机器码恢复函数（L1）。结果可在 **Dart → Show Analysis Status** 和 Console 查看。
-3. 在函数上打开 Decompiler。用 **Dart → Analyze Current Function** 在后台恢复当前函数的 ABI 和值使用关系。要处理多个函数，选中后运行 **Dart Value Uses**，并包含需要恢复返回值的被调用函数。**Show Analysis Status** 会提示尚未分析的 ABI、未接入普通控制流的异常入口，以及未解析的间接跳转。
+2. 在 CodeBrowser 中打开程序，接受 Ghidra 的分析提示，保持 **Dart Program Analysis** 开启。它会导入匹配的 `b4a.json`，继续用快照对象补充信息；缺少可靠边界时，在能够确认的代码范围内回退机器码恢复。**Dart Native Stack** 和 **Dart Native References** 单独处理原生函数。在 **Dart → Analysis Status** 和 Console 查看结果。
+3. 在函数上打开 Decompiler。需要深入恢复 ABI 和值来源时，使用 **Dart → Analyze Functions…**。没有框选时默认分析当前函数，有框选时分析与范围相交的函数；对话框会显示数量。分析全部函数必须显式选择范围。
 
-也可以从 **Analysis → One Shot** 单独运行某一步。**Dart b4a Import** 可以通过 **b4a.json path** 指定导出。**Dart AOT Objects** 可以读完整的快照对象图，分析单独打包的延迟加载单元时可用 **Parent AOT file** 指定父文件。如果无法确认托管代码区域，手动选中对应范围再运行 **Dart Machine Code Functions**。只需恢复存储和调用约定时用 **Dart ABI**。想自己选择步骤，可以在程序的分析选项里关闭 **Dart Startup Analysis**。
+**Dart → Analyze Program…** 始终作用于整个程序，不受当前地址选择限制。Dart 任务不再重复出现在 **Analysis → One Shot** 中。后来增加导出数据或需要补齐阶段时，可以重新运行；已有有效结果和用户修改会保留。
 
 ### 常用选项和排错
 
-- **Dart → Show Analysis Status** 显示已保存的结果。如果 Dart 菜单或 Listing 的 **Dart Analysis** 字段没出现，在 **File → Configure** 检查 **Dart fact views** 插件。
-- **Value Uses** 会逐个反编译选中的函数，单函数默认超时 20 秒。**Recover ABI before value analysis** 控制是否先恢复 ABI。**Name L2 pool values**、**Name THR values** 和 **Name heap-base expressions** 控制自动命名。缺少类数据时，**Dart ABI → Infer observed memory shapes** 可以展示经参数观测到的成员偏移。
-- **检查原始字符。** 已知地址、长度和编码时，可以应用 `dart_chars8` 或 `dart_chars16le`。用 **Dart → Show Characters** 查看内嵌 NUL 和孤立 UTF-16 码元，用 **Bytes** 修改原始 UTF-16 码元。
-- **旧数据库。** 接受语言升级后保存程序。函数边界或原型变动后，对相关函数重跑 **Value Uses**。如果 Dart 2.10–2.18 的 ARM64 样本是在入口修正前分析的，或者后来换了 JSON 导出或快照映射，请导入到新数据库。同一份 JSON 可以重跑以升级旧版展示。
-- **大型 b4a 导出文件。** 如果临时目录空间不足，启动 Ghidra 时设置 JVM 参数 `-Djava.io.tmpdir=/path/on/disk`，让临时文件写到磁盘。
+- **Dart → Settings…** 保存程序与函数设置。可指定 `b4a.json`，或为延迟加载单元指定父 AOT 文件。函数设置包括仅恢复 ABI、单函数超时（默认 20 秒）、PP/THR/HBS 命名，以及可选的内存访问形状推断。自动分析与菜单任务共用程序设置。
+- **Dart → Browse Dart Records** 提供总览、函数入口、值链、PP/THR、字符和原始记录视图。它只读取已有事实；缺少函数分析时，可用 **Analyze Function…** 补齐。浏览不会启动反编译。
+- **Dart → Advanced** 保留仅边界导入、指定代码区域的机器码恢复、单独的 b4a/快照阶段及 Console 诊断。这些用于特殊恢复和排查，不是正常分析前必须逐个运行的步骤。
+- Dart 界面通过 Ghidra 原生 CodeBrowser 插件配置加载。若曾被禁用，在 **File → Configure** 启用 **Dart analysis and records** 并保存工具。打开 Dart 程序时添加 Listing 的 **Dart Analysis** 字段。**Advanced → Print Diagnostics…** 可选择向 Console 输出原始记录、函数值使用、池证据或完整字符。已知地址、长度和编码时，可应用 `dart_chars8` 或 `dart_chars16le`，在 **Bytes** 修改原始码元。
+- **旧数据库。** 接受语言升级后保存。边界或原型改变后重跑 **Analyze Functions…**；旧分析设置在首次使用时迁移。更换 JSON 代次或快照映射时，应重新导入到新数据库。Dart 2.10–2.18 的数据库若早于入口修正，也应重新导入。
+- **大型 b4a 导出。** 临时空间不足时，启动 Ghidra 设置 `-Djava.io.tmpdir=/path/on/disk`。
 
 ## 兼容性与验证
 

@@ -21,35 +21,38 @@ import ghidra.framework.plugintool.util.PluginStatus;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.Program;
-import ghidra.program.util.GhidraProgramUtilities;
 import ghidra.util.Msg;
 import java.util.LinkedHashSet;
 
 @PluginInfo(status = PluginStatus.RELEASED, packageName = CorePluginPackage.NAME, category = "Analysis",
-    shortDescription = "Dart fact views", description = "Show saved b4a records, value uses and full character payloads in the Console.")
+    shortDescription = "Dart analysis and records", description = "Run scoped program/function tasks and browse saved Dart evidence.")
 public final class DartViewsPlugin extends ProgramPlugin {
   private final DartObjectProvider objects;
   public DartViewsPlugin(PluginTool tool) {
     super(tool);
     objects = new DartObjectProvider(tool, getName());
-    action("Show Analysis Status", false, this::showStatus);
-    action("Analyze Current Function", this::analyzeFunction);
-    action("Browse Dart Records", () -> objects.show(currentProgram, currentLocation.getAddress()));
-    action("Browse Function Entries", () -> {
-      var function = currentProgram.getFunctionManager().getFunctionContaining(currentLocation.getAddress());
-      if (function == null) { print("Place the cursor inside a Dart function."); return; }
-      objects.showEntries(currentProgram, function.getEntryPoint());
+    objects.setAnalyzeAction((program, address) -> openTask(DartAnalysisDialog.Task.FUNCTIONS,
+        program, address, new ghidra.program.model.address.AddressSet()));
+    taskAction("Analyze Program...", DartAnalysisDialog.Task.PROGRAM);
+    taskAction("Analyze Functions...", DartAnalysisDialog.Task.FUNCTIONS);
+    action("Browse Dart Records", false, () -> {
+      Address address = currentLocation == null ? currentProgram.getImageBase() : currentLocation.getAddress();
+      objects.show(currentProgram, address);
     });
-    action("Show Dart Records", this::showRecords);
-    action("Show Value Uses", this::showUses);
-    action("Explain Pool Value", this::explainPool);
-    action("Show Characters", this::showCharacters);
+    action("Analysis Status", false, this::showStatus);
+    action("Settings...", false, () -> openTask(DartAnalysisDialog.Task.SETTINGS));
+    advanced("Import b4a Boundaries Only...", false, () -> openTask(DartAnalysisDialog.Task.BOUNDARIES));
+    advanced("Recover Functions from Machine Code...", true, () -> openTask(DartAnalysisDialog.Task.MACHINE));
+    addAction("Import b4a Information...", new String[] {"Dart", "Advanced", "Program Stages", "Import b4a Information..."},
+        false, false, () -> openTask(DartAnalysisDialog.Task.B4A));
+    addAction("Refresh Snapshot Objects...", new String[] {"Dart", "Advanced", "Program Stages", "Refresh Snapshot Objects..."},
+        false, false, () -> openTask(DartAnalysisDialog.Task.SNAPSHOT));
+    advanced("Print Diagnostics...", true, this::printDiagnostics);
   }
 
   @Override
   protected void programActivated(Program program) {
     if (!"AARCH64:LE:64:dart".equals(program.getLanguageID().toString())) return;
-    startAnalysis(program);
     var viewer = tool.getService(ghidra.app.services.CodeViewerService.class);
     if (viewer == null) return;
     var model = viewer.getFormatManager().getCodeUnitFormat();
@@ -64,20 +67,6 @@ public final class DartViewsPlugin extends ProgramPlugin {
     model.getFactorys(row)[0].setWidth(900);
   }
 
-  private void startAnalysis(Program program) {
-    if (!GhidraProgramUtilities.shouldAskToAnalyze(program)) return;
-    if (!program.getOptions(Program.ANALYSIS_PROPERTIES)
-        .getBoolean(DartStartupAnalyzer.NAME, true)) return;
-
-    // Activation precedes Ghidra's post-activation Analyze? dialog. Defer the
-    // queued work to its analysis manager and honor the same saved program flag.
-    GhidraProgramUtilities.markProgramNotToAskToAnalyze(program);
-    if (!DartStartupAnalyzer.hasResults(program)) {
-      var manager = AutoAnalysisManager.getAnalysisManager(program);
-      manager.scheduleOneTimeAnalysis(new DartStartupAnalyzer(), program.getMemory());
-    }
-  }
-
   @Override
   protected void programClosed(Program program) {
     objects.clear(program);
@@ -90,52 +79,125 @@ public final class DartViewsPlugin extends ProgramPlugin {
     super.dispose();
   }
 
-  private void action(String name, Runnable show) {
-    action(name, true, show);
+  private final java.util.Set<Program> running = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+  private void taskAction(String name, DartAnalysisDialog.Task task) {
+    action(name, false, () -> openTask(task));
   }
 
   private void action(String name, boolean needsLocation, Runnable show) {
-    var action = new DockingAction(name, getName()) {
-      @Override
-      public boolean isEnabledForContext(ActionContext context) {
+    addAction(name, new String[] {"Dart", name}, needsLocation, true, show);
+  }
+
+  private void advanced(String name, boolean needsLocation, Runnable show) {
+    addAction(name, new String[] {"Dart", "Advanced", name}, needsLocation, false, show);
+  }
+
+  /** Menu ellipses are presentation, not part of the persisted shortcut key.
+   * Ghidra Options rejects consecutive '.' path delimiters in action names.
+   */
+  private static String actionName(String label) {
+    return label.endsWith("...") ? label.substring(0, label.length() - 3) : label;
+  }
+
+  private void addAction(String name, String[] path, boolean needsLocation, boolean popup,
+      Runnable run) {
+    var action = new DockingAction(actionName(name), getName()) {
+      @Override public boolean isEnabledForContext(ActionContext context) {
         return currentProgram != null
             && "AARCH64:LE:64:dart".equals(currentProgram.getLanguageID().toString())
             && (!needsLocation || currentLocation != null);
       }
-
-      @Override
-      public void actionPerformed(ActionContext context) {
-        show.run();
-      }
+      @Override public void actionPerformed(ActionContext context) { run.run(); }
     };
-    action.setMenuBarData(new MenuData(new String[] {"Dart", name}));
-    action.setPopupMenuData(new MenuData(new String[] {"Dart", name}));
+    action.setDescription(String.join(" > ", path));
+    String group = path.length > 2 ? "40Advanced"
+        : name.startsWith("Analyze") ? "10Analysis"
+        : name.equals("Settings...") ? "30Settings" : "20Results";
+    var menu = new MenuData(path, group);
+    menu.setMenuSubGroup(name.contains("Program") ? "10" : "20");
+    action.setMenuBarData(menu);
+    if (popup) action.setPopupMenuData(new MenuData(menu));
     action.markHelpUnnecessary();
     tool.addAction(action);
   }
 
-  /** Queue work through the tool; never decompile on Swing's event thread. */
-  private void analyzeFunction() {
-    var function = currentProgram.getFunctionManager().getFunctionContaining(currentLocation.getAddress());
-    if (function == null) { print("Place the cursor inside a Dart function."); return; }
-    Address entry = function.getEntryPoint();
+  private void openTask(DartAnalysisDialog.Task task) {
+    Program program = currentProgram;
+    if (program == null) return;
+    Address location = currentLocation == null ? null : currentLocation.getAddress();
+    var selection = currentSelection == null ? new ghidra.program.model.address.AddressSet()
+        : new ghidra.program.model.address.AddressSet(currentSelection);
+    openTask(task, program, location, selection);
+  }
+
+  private void openTask(DartAnalysisDialog.Task task, Program program, Address location,
+      ghidra.program.model.address.AddressSet selection) {
+    if (running.contains(program)
+        || AutoAnalysisManager.getAnalysisManager(program).isAnalyzing()) {
+      print("Dart: analysis is already running for this program. Wait or cancel it before starting another task.");
+      return;
+    }
+    tool.showDialog(new DartAnalysisDialog(program, task, location, selection,
+        entries -> runTask(program, task, entries)));
+  }
+
+  /** Execute an explicit task outside Swing's event thread. */
+  private void runTask(Program program, DartAnalysisDialog.Task task,
+      ghidra.program.model.address.AddressSet entries) {
+    if (!running.add(program)) { print("Dart: this program already has a queued task."); return; }
+    print("Dart: queued " + DartAnalysisDialog.title(task) + (task == DartAnalysisDialog.Task.FUNCTIONS
+        ? " for " + entries.getNumAddresses() + " functions." : "."));
     tool.executeBackgroundCommand(new ghidra.framework.cmd.BackgroundCommand<Program>(
-        "Analyze Dart function", true, true, false) {
-      @Override public boolean applyTo(Program program, ghidra.util.task.TaskMonitor monitor) {
+        DartAnalysisDialog.title(task), true, true, false) {
+      @Override public boolean applyTo(Program target, ghidra.util.task.TaskMonitor monitor) {
+        var log = new ghidra.app.util.importer.MessageLog();
         try {
-          var log = new ghidra.app.util.importer.MessageLog();
-          var target = program.getFunctionManager().getFunctionAt(entry);
-          if (target == null) return false;
-          var analyzer = new DartValueAnalyzer();
-          analyzer.optionsChanged(program.getOptions(Program.ANALYSIS_PROPERTIES)
-              .getOptions(analyzer.getName()), program);
-          boolean ok = analyzer.analyzeFunction(program, target, monitor, log);
-          print(log.toString());
-          for (String line : analysisStatus(program, entry)) print(line);
+          boolean ok;
+          switch (task) {
+            case PROGRAM -> ok = DartStartupAnalyzer.analyzeProgram(target, monitor, log);
+            case FUNCTIONS -> ok = ghidart.analysis.DartAnalysisTasks.analyzeFunctions(target, entries, monitor, log);
+            case B4A -> {
+              var importer = new ghidart.importer.B4aImportAnalyzer();
+              importer.optionsChanged(ghidart.analysis.DartAnalysisTasks.programOptions(target), target);
+              ok = importer.added(target, target.getMemory(), monitor, log);
+            }
+            case SNAPSHOT -> {
+              var snapshot = new ghidart.snapshot.DartSnapshotAnalyzer();
+              snapshot.optionsChanged(ghidart.analysis.DartAnalysisTasks.programOptions(target), target);
+              ok = snapshot.added(target, target.getMemory(), monitor, log);
+            }
+            case BOUNDARIES -> {
+              var boundaries = new ghidart.importer.DartAotAnalyzer();
+              boundaries.optionsChanged(ghidart.analysis.DartAnalysisTasks.programOptions(target), target);
+              ok = boundaries.added(target, target.getMemory(), monitor, log);
+            }
+            case MACHINE -> {
+              if (entries.isEmpty()) { print("Dart: select a confirmed executable code region first."); return false; }
+              var functions = new ghidart.analysis.DartFunctionAnalyzer();
+              functions.optionsChanged(target.getOptions(Program.ANALYSIS_PROPERTIES)
+                  .getOptions(functions.getName()), target);
+              ok = functions.added(target, entries, monitor, log);
+            }
+            default -> throw new IllegalStateException("Settings are not an analysis task");
+          }
+          if (log.hasMessages()) print(log.toString());
+          print("Dart: " + DartAnalysisDialog.title(task) + (ok ? " completed. See stage messages for reused, partial or skipped results."
+              : " did not complete; inspect the preceding messages."));
+          ghidra.util.Swing.runLater(() -> {
+            objects.refresh(target);
+          });
           return ok;
-        } catch (ghidra.util.exception.CancelledException e) { return false; }
+        } catch (ghidra.util.exception.CancelledException e) {
+          print("Dart: " + DartAnalysisDialog.title(task) + " cancelled. Inspect Analysis Status before relying on partial results.");
+          return false;
+        } catch (RuntimeException e) {
+          print("Dart: " + DartAnalysisDialog.title(task) + " failed: " + e.getMessage());
+          Msg.error(this, "Dart task failed", e);
+          return false;
+        } finally { running.remove(target); }
       }
-    }, currentProgram);
+    }, program);
   }
 
   private void print(String text) {
@@ -184,13 +246,12 @@ public final class DartViewsPlugin extends ProgramPlugin {
       }
     }
     if (B4aImporter.isImported(program)) {
-      lines.add("b4a is the boundary source. Dart AOT Objects is optional for the full snapshot graph.");
+      lines.add("b4a supplies imported semantics; Analyze Program also attempts the complementary snapshot graph.");
     } else if (properties.getStringPropertyMap("ghidart.L2.objects.v1") == null) {
-      lines.add("Next: Analysis > One Shot > Dart b4a Import if a matching sidecar is available, "
-          + "or Dart AOT Objects for a supported snapshot.");
+      lines.add("Next: Dart > Analyze Program to import matching b4a information and read a supported snapshot.");
     }
     lines.add("Open the Decompiler on a function. For deeper ABI and type recovery, "
-        + "select the relevant functions and run Dart Value Uses.");
+        + "use Dart > Analyze Functions; an empty selection means the current function, not the whole App.");
     lines.add("Browse: Namespaces for declarations; Library > PP / THR for instruction uses; "
         + "Defined Strings for characters; Dart > Browse Dart Records for relationships.");
     return java.util.List.copyOf(lines);
@@ -210,6 +271,21 @@ public final class DartViewsPlugin extends ProgramPlugin {
       }
     }
     return addresses;
+  }
+
+  private void printDiagnostics() {
+    String[] choices = {"Raw records", "Function value uses", "Pool evidence", "Full characters"};
+    String choice = docking.widgets.OptionDialog.showInputChoiceDialog(tool.getToolFrame(),
+        "Dart Diagnostics", "Print to Console:", choices, choices[0],
+        javax.swing.JOptionPane.PLAIN_MESSAGE);
+    if (choice == null) return;
+    switch (choice) {
+      case "Raw records" -> showRecords();
+      case "Function value uses" -> showUses();
+      case "Pool evidence" -> explainPool();
+      case "Full characters" -> showCharacters();
+      default -> throw new IllegalArgumentException(choice);
+    }
   }
 
   private void showRecords() {
@@ -258,7 +334,7 @@ public final class DartViewsPlugin extends ProgramPlugin {
     var calls = DartValueAnalyzer.callInputs(currentProgram, function);
     var returns = DartValueAnalyzer.returnValues(currentProgram, function);
     if (uses.isEmpty() && objects.isEmpty() && flows.isEmpty() && calls.isEmpty() && returns.isEmpty())
-      print("No saved uses. Run Dart Value Uses on this function.");
+      print("No saved uses. Run Dart > Analyze Functions on this function.");
     for (var use : uses) {
       String value = use.origin() == null ? "0x" + Long.toUnsignedString(use.value(), 16)
           : use.origin() + (use.value() < 0 ? " - 0x" : " + 0x")

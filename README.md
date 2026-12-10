@@ -30,47 +30,44 @@ Install the ZIP from `dist/`, or run `./gradlew --no-daemon installExtension` an
    Use `dart-r23` for Dart 2.13-era binaries known to use x23 as a dedicated heap
    base. For ELF with modified snapshot markers, select the Dart language manually
    in the standard ELF loader.
-2. Open the program in CodeBrowser. **Dart Startup Analysis** runs in the background.
-   It first tries a matching `b4a.json` beside the binary (L3). If the export is
-   missing or fails validation, it reads the snapshot (L2). If the snapshot layout
-   is unsupported, it can recover functions from a confirmed Dart instruction
-   range (L1). Check **Dart → Show Analysis Status** and the Console for the result.
-3. Open the Decompiler on a function. Use **Dart → Analyze Current Function**
-   to recover its ABI and value uses in the background. For several functions,
-   select them and run **Dart Value Uses**; include callees whose return types
-   you need. **Show Analysis Status** reports unprepared ABI, exception entries
-   outside ordinary control flow and unresolved indirect jumps.
+2. Open the program in CodeBrowser and accept Ghidra's analysis prompt. Keep
+   **Dart Program Analysis** enabled. It imports a matching `b4a.json`, complements
+   it with snapshot objects, and uses bounded machine-code recovery when reliable
+   boundaries are unavailable. **Dart Native Stack** and **Dart Native References**
+   handle native functions separately. Check **Dart → Analysis Status** and Console.
+3. Open the Decompiler on a function. Use **Dart → Analyze Functions…** for deeper
+   ABI and value recovery. Without a selection it targets the current function;
+   with a selection it targets the intersecting functions. The dialog shows the
+   count. Whole-program function analysis requires an explicit scope choice.
 
-Use **Analysis → One Shot** to run a specific stage. **Dart b4a Import** accepts
-an explicit **b4a.json path**. **Dart AOT Objects** exposes the full snapshot
-object graph, and accepts **Parent AOT file** for a separately packaged loading unit.
-If no managed region can be verified, select it yourself before running
-**Dart Machine Code Functions**. **Dart ABI** runs storage and calling-convention
-recovery alone. To choose the workflow manually, disable **Dart Startup Analysis**
-in the program's analysis options.
+**Dart → Analyze Program…** operates on the entire program, even if addresses
+are selected. Dart tasks are not duplicated under **Analysis → One Shot**. Run it again to import newly supplied data or refresh
+incomplete stages; existing valid results and user edits are preserved.
 
 ### Options and troubleshooting
 
-- **Dart → Show Analysis Status** shows what was saved. If the Dart menu or
-  Listing's **Dart Analysis** field is missing, check **File → Configure** for
-  the **Dart fact views** plugin.
-- **Value Uses** decompiles the selected functions. The per-function timeout is
-  20 seconds by default. **Recover ABI before value analysis** controls whether
-  it recomputes the ABI. **Name L2 pool values**, **Name THR values** and
-  **Name heap-base expressions** control automatic naming. **Dart ABI →
-  Infer observed memory shapes** can model observed offsets through an input
-  when class data is unavailable.
-- **Exact character views.** For a known address, length and encoding, apply
-  `dart_chars8` or `dart_chars16le`. Use **Dart → Show Characters** to see embedded
-  NULs and isolated UTF-16 code units. Edit the raw UTF-16 units in **Bytes**.
-- **Older databases.** Save after accepting a language upgrade. Rerun
-  **Value Uses** for functions whose boundaries or prototypes have changed.
-  Reimport the binary into a fresh database if it was analyzed before the old
-  Dart 2.10–2.18 ARM64 entry correction, or if you switch to a different JSON
-  export or snapshot mapping. The same export can be rerun to upgrade its old
-  presentation.
-- **Large b4a exports.** If the temporary directory is too small, start Ghidra
-  with a disk-backed Java temporary directory via `-Djava.io.tmpdir=/path/on/disk`.
+- **Dart → Settings…** stores program and function settings. Provide a `b4a.json`
+  path or a parent AOT binary for a loading unit here. Function settings include
+  ABI-only recovery, a per-function timeout (20 seconds by default), PP/THR/HBS
+  naming, and optional observed memory shapes. Automatic analysis and menu tasks share the program settings.
+- **Dart → Browse Dart Records** provides overview, function entries, value chain,
+  PP/THR, characters and raw-record views. It reads saved facts; **Analyze Function…**
+  prepares missing function evidence. Browsing does not start decompilation.
+- **Dart → Advanced** retains boundary-only import, recovery from a selected code
+  region, individual b4a/snapshot stages and Console diagnostics. These are for
+  targeted recovery or investigation, not prerequisites for normal analysis.
+- Ghidra loads Dart views through the standard CodeBrowser plugin configuration.
+  If previously disabled, enable **Dart analysis and records** under **File → Configure**
+  and save the tool. Listing's **Dart Analysis** field is added for Dart programs.
+  **Advanced → Print Diagnostics…** prints raw records, function value uses, pool
+  evidence or full characters to Console. For known
+  address/length/encoding, apply `dart_chars8` or `dart_chars16le`; edit raw units in **Bytes**.
+- **Older databases.** Save after a language upgrade. Rerun **Analyze Functions…**
+  after boundary/prototype changes. Legacy analysis settings are migrated on first
+  use. Reimport into a fresh database if switching JSON generations or snapshot
+  mappings, or if an old Dart 2.10–2.18 database predates the entry correction.
+- **Large b4a exports.** If temporary space is limited, start Ghidra with
+  `-Djava.io.tmpdir=/path/on/disk`.
 
 ## Compatibility and validation
 

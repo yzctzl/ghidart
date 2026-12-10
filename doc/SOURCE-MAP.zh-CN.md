@@ -38,14 +38,14 @@ Ghidra 里的函数名、调用参数和字符串可以出现在同一段伪代�
 
 ## 2. 没找到函数，或者入口落在另一个函数中
 
-打开后没有看到函数，先在 Console 和 **Dart → Show Analysis Status** 查实际走了哪条路径。[DartViewsPlugin](../src/main/java/ghidart/listing/DartViewsPlugin.java) 把首次分析交给 Ghidra 的后台队列，[DartStartupAnalyzer](../src/main/java/ghidart/analysis/DartStartupAnalyzer.java) 按 L3、L2、L1 的顺序协调。JSON 通过验证后，L2 对象图仍可从 One Shot 单独读取。已有分析结果的数据库会直接使用保存的结果。
+打开后没有看到函数，先在 Console 和 **Dart → Analysis Status** 查实际走了哪条路径。[DartStartupAnalyzer](../src/main/java/ghidart/analysis/DartStartupAnalyzer.java) 是唯一的 Dart 程序级自动分析器，由 Ghidra 的分析开关控制；它先导入匹配的 b4a，再读取快照补充对象，缺少边界时协调 L1。[DartViewsPlugin](../src/main/java/ghidart/listing/DartViewsPlugin.java) 负责菜单和 Listing 字段，不再在激活程序时另行排队。Dart 菜单使用 [DartAnalysisDialog](../src/main/java/ghidart/listing/DartAnalysisDialog.java) 及 [DartAnalysisTasks](../src/main/java/ghidart/analysis/DartAnalysisTasks.java)：前者展示范围、保存设置并启动后台任务，后者迁移旧配置、解析函数范围并协调函数分析。手动程序任务检查并补齐阶段，自动调度则复用本轮已建立的结果。
 
 | 眼下的情况 | 沿哪条路查 |
 | --- | --- |
-| 只跑了 **Dart Machine Code Functions** | 从 [DartFunctionAnalyzer](../src/main/java/ghidart/analysis/DartFunctionAnalyzer.java) 的 `recover` 追入口来源、选定的托管区和分支。先确认入口为何成为候选，再查它为何与已有函数冲突，或在哪条分支失去可证明的后继。 |
-| 先跑了 **Dart AOT Objects** | 从 [DartSnapshotAnalyzer](../src/main/java/ghidart/snapshot/DartSnapshotAnalyzer.java) 的 `added` 追快照映像、候选及事务。查 [DartInstructionsTable](../src/main/java/ghidart/snapshot/DartInstructionsTable.java) 和分析器中的范围换算，核对相邻 Code、最后一个范围的结束位置与备用入口。 |
-| 先跑了 **Dart b4a Import** 或 **Dart AOT Code Boundaries** | [B4aImportAnalyzer](../src/main/java/ghidart/importer/B4aImportAnalyzer.java) 是完整导入的入口，负责取路径和反馈错误；[DartCodeIndex](../src/main/java/ghidart/importer/DartCodeIndex.java) 读取导出的目标、映像、范围和入口角色。[B4aImporter](../src/main/java/ghidart/importer/B4aImporter.java) 的 `importFile` 先调用 `DartAotAnalyzer.verifyIdentity` 核对文件身份和已加载字节，然后预读记录，最后在事务中发布名称、类、池和注释。两个 JSON 入口都需要做身份校验，因为两者都能在程序里建函数。旧导出缺少的记录要在这一步确认，避免把导出缺项误认为后续传播失败。 |
-| 范围和入口已经算对，Listing 里的函数仍不对 | L2、L3 都走 [DartAotAnalyzer.applyBoundaries](../src/main/java/ghidart/importer/DartAotAnalyzer.java)。核对主入口、备用入口标签、重叠范围与用户编辑保护。这个类也是仅从 JSON 发布边界的 One Shot 入口，因此两种 JSON 用法共用同一套函数发布规则。 |
+| 从 Advanced 运行机器码函数恢复 | 从 [DartFunctionAnalyzer](../src/main/java/ghidart/analysis/DartFunctionAnalyzer.java) 的 `recover` 追入口来源、选定的托管区和分支。先确认入口为何成为候选，再查它为何与已有函数冲突，或在哪条分支失去可证明的后继。 |
+| 程序任务进入快照解析阶段 | 从 [DartSnapshotAnalyzer](../src/main/java/ghidart/snapshot/DartSnapshotAnalyzer.java) 的 `added` 追快照映像、候选及事务。查 [DartInstructionsTable](../src/main/java/ghidart/snapshot/DartInstructionsTable.java) 和分析器中的范围换算，核对相邻 Code、最后一个范围的结束位置与备用入口。 |
+| 程序任务进入 b4a 导入阶段，或运行高级仅边界导入 | [B4aImportAnalyzer](../src/main/java/ghidart/importer/B4aImportAnalyzer.java) 是完整导入的入口，负责取路径和反馈错误；[DartCodeIndex](../src/main/java/ghidart/importer/DartCodeIndex.java) 读取导出的目标、映像、范围和入口角色。[B4aImporter](../src/main/java/ghidart/importer/B4aImporter.java) 的 `importFile` 先调用 `DartAotAnalyzer.verifyIdentity` 核对文件身份和已加载字节，然后预读记录，最后在事务中发布名称、类、池和注释。两个 JSON 入口都需要做身份校验，因为两者都能在程序里建函数。旧导出缺少的记录要在这一步确认，避免把导出缺项误认为后续传播失败。 |
+| 范围和入口已经算对，Listing 里的函数仍不对 | L2、L3 都走 [DartAotAnalyzer.applyBoundaries](../src/main/java/ghidart/importer/DartAotAnalyzer.java)。核对主入口、备用入口标签、重叠范围与用户编辑保护。这个类也是高级菜单中仅从 JSON 发布边界的内部实现，因此两种 JSON 用法共用同一套函数发布规则。 |
 
 这些分析器的消息可从 [DartAnalysisLog](../src/main/java/ghidart/analysis/DartAnalysisLog.java) 追到当前工具的 Console。没有活动工具时沿用调用方的日志；这样 GUI 和 headless 都能收到同一阶段的诊断。
 
@@ -96,7 +96,7 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 ## 4. 函数已经存在，参数、字段或伪代码为什么还不对
 
-用 **Dart → Show Analysis Status** 核对当前函数及原型来源。先查 Ghidra 是否找对了实参和返回值的存储，再查对应的类或字段能否沿这些值传下去。类型传播要知道从哪个寄存器或栈槽开始，两步顺序反了，就容易把错误的参数认成正确的对象。 [实操中的 ABI 与值分析](GUIDE.zh-CN.md#2-沿一次调用核对参数和字段)
+用 **Dart → Analysis Status** 核对当前函数及原型来源。先查 Ghidra 是否找对了实参和返回值的存储，再查对应的类或字段能否沿这些值传下去。类型传播要知道从哪个寄存器或栈槽开始，两步顺序反了，就容易把错误的参数认成正确的对象。 [实操中的 ABI 与值分析](GUIDE.zh-CN.md#2-沿一次调用核对参数和字段)
 
 1. 从 [DartAbiAnalyzer](../src/main/java/ghidart/analysis/DartAbiAnalyzer.java) 的 `added` 查看 Ghidra 传进来的地址，再到 `analyze` 查函数能否参与恢复。若标签是 `Dart: incomplete CFG`，应回到边界发现；若有用户或导入原型，先核对它的来源。自动 ABI 分析先用 [DartThreadCalls](../src/main/java/ghidart/analysis/DartThreadCalls.java) 和 RuntimeEntry 识别器补辅助调用的局部约定，再调用 Ghidra 的 `DecompilerParameterIdCmd`，最后补证据充分的托管返回位置。检查一条调用时要带着**调用指令地址和被调用函数入口**，因为它们可能分别有局部原型和函数默认原型。
 2. 在 [DartRuntimeCalls.recover](../src/main/java/ghidart/analysis/DartRuntimeCalls.java) 核对用于证明从托管代码进入运行时所需的 Thread 访问、参数准备和栈对象。如果函数配置了 runtime callfixup（Ghidra 展开调用行为时使用的修正），但当前调用点没有专门的原生调用约定，[DartPcodeInjectLibrary](../src/main/java/ghidart/analysis/DartPcodeInjectLibrary.java) 的 `RuntimeStub.getPcode` 会返回普通调用。知道常见辅助例程的保存规则，也可能仍不知道 THR 槽在当前进程里指向的目标地址。

@@ -42,7 +42,11 @@ import javax.swing.table.DefaultTableModel;
 final class DartObjectProvider extends ComponentProviderAdapter {
   private final JPanel panel = new JPanel(new BorderLayout());
   private final JTextArea details = new JTextArea();
-  private final JCheckBox raw = new JCheckBox("Raw records");
+  private final JComboBox<String> view = new JComboBox<>(new String[] {
+      "Overview", "Function entries", "Value chain", "PP / THR", "Characters", "Raw records"});
+  private final JButton analyzeFunction = new JButton("Analyze Function...");
+  private java.util.function.BiConsumer<Program, Address> analyze;
+  private boolean rawRecords;
   private final JTextField filter = new JTextField(20);
   private final JLabel count = new JLabel();
   private final JButton back = new JButton("Back");
@@ -88,11 +92,16 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     back.addActionListener(event -> {
       if (!history.isEmpty()) display(program, history.pop(), false);
     });
-    raw.addActionListener(event -> { if (selected != null) showDetails(); });
     var controls = new JPanel(new BorderLayout(8, 0));
     var navigation = new JPanel();
     navigation.add(back);
-    navigation.add(raw);
+    navigation.add(view);
+    view.addActionListener(event -> {
+      rawRecords = view.getSelectedIndex() == 5;
+      kind.setSelectedItem(view.getSelectedIndex() == 1
+          ? DartProgramFacts.RelationKind.ENTRY : DartProgramFacts.RelationKind.ALL);
+      if (selected != null) { showDetails(); renderPage(); }
+    });
     navigation.add(kind);
     navigation.add(group);
     kind.addActionListener(event -> { page = 0; if (selected != null) renderPage(); });
@@ -103,7 +112,7 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     next.addActionListener(event -> { page++; renderPage(); });
     previous.setEnabled(false);
     next.setEnabled(false);
-    controls.add(navigation, BorderLayout.WEST);
+    controls.add(navigation, BorderLayout.NORTH);
     var search = new JPanel(new BorderLayout(6, 0));
     search.add(new JLabel("Filter page"), BorderLayout.WEST);
     search.add(filter, BorderLayout.CENTER);
@@ -112,7 +121,13 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     panel.add(controls, BorderLayout.NORTH);
     var footer = new JPanel(new BorderLayout(8, 0));
     footer.add(count, BorderLayout.CENTER);
-    footer.add(classLayout, BorderLayout.EAST);
+    var actions = new JPanel();
+    actions.add(analyzeFunction);
+    actions.add(classLayout);
+    footer.add(actions, BorderLayout.EAST);
+    analyzeFunction.addActionListener(event -> {
+      if (analyze != null && program != null && selected != null) analyze.accept(program, selected);
+    });
     classLayout.setEnabled(false);
     classLayout.setToolTipText("Select this Class's decoded structure in Ghidra Data Types");
     classLayout.addActionListener(event -> {
@@ -139,8 +154,15 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     addToTool();
   }
 
+  void setAnalyzeAction(java.util.function.BiConsumer<Program, Address> action) { analyze = action; }
+
+  void refresh(Program updated) {
+    if (program == updated && selected != null && isVisible()) display(program, selected, false);
+  }
+
   void showEntries(Program program, Address address) {
     display(program, address, true);
+    view.setSelectedIndex(1);
     kind.setSelectedItem(DartProgramFacts.RelationKind.ENTRY);
     setVisible(true);
   }
@@ -148,7 +170,8 @@ final class DartObjectProvider extends ComponentProviderAdapter {
   @Override public JComponent getComponent() { return panel; }
 
   void show(Program program, Address address) {
-    kind.setSelectedItem(DartProgramFacts.RelationKind.ALL);
+    kind.setSelectedItem(view.getSelectedIndex() == 1
+        ? DartProgramFacts.RelationKind.ENTRY : DartProgramFacts.RelationKind.ALL);
     display(program, address, true);
     setVisible(true);
   }
@@ -162,6 +185,7 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     selected = null;
     selectedLayout = null;
     classLayout.setEnabled(false);
+    analyzeFunction.setEnabled(false);
     history.clear();
     targets.clear();
     pageResult = null;
@@ -210,13 +234,23 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     String scope = DartNamespaces.scopeDescription(program.getFunctionManager().getFunctionContaining(selected));
     if (!scope.isEmpty()) text.append(scope).append('\n');
     var data = program.getListing().getDefinedDataAt(selected);
-    appendCharacters(text, data);
+    appendCharacters(text, data, view.getSelectedIndex() == 4);
+    if (view.getSelectedIndex() == 3) {
+      var evidence = ghidart.analysis.DartConstantPool.evidence(program, selected);
+      text.append("Pool evidence: ").append(evidence.explanation()).append('\n');
+      if (evidence.slot() != null) text.append("Pool slot: ")
+          .append(DartObjectGraph.describe(program, evidence.slot())).append('\n');
+    }
     for (String slot : DartSlotViews.at(program, selected)) text.append(slot).append('\n');
     var function = program.getFunctionManager().getFunctionContaining(selected);
+    analyzeFunction.setEnabled(function != null && analyze != null);
     if (function != null) {
+      var saved = program.getUsrPropertyManager().getStringPropertyMap("ghidart.machineValueUses.v1");
+      if (saved == null || !saved.hasProperty(function.getEntryPoint())) text.append(
+          "No saved function value analysis. Analyze Function prepares ABI and value sources.\n");
       for (var call : ghidart.analysis.DartValueAnalyzer.callInputs(program, function)) {
-        if (!call.site().equals(selected.toString())) continue;
-        text.append(call.input() < 0 ? "Call target: " : "Physical input " + call.input() + ": ")
+        if (view.getSelectedIndex() != 2 && !call.site().equals(selected.toString())) continue;
+        text.append(call.site()).append("  ").append(call.input() < 0 ? "Call target: " : "Physical input " + call.input() + ": ")
             .append(call.expression()).append('\n');
         appendSources(text, program, call.sources());
         text.append("  Value: ").append(DartProgramFacts.valueExpression(program, function, call.tree()).get("display").getAsString()).append('\n');
@@ -224,13 +258,13 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     }
     if (function != null) {
       for (var flow : ghidart.analysis.DartValueAnalyzer.flows(program, function)) {
-        if (!flow.site().equals(selected.toString())) continue;
+        if (view.getSelectedIndex() != 2 && !flow.site().equals(selected.toString())) continue;
         text.append("Write ").append(flow.width()).append(" bytes at ")
             .append(flow.base()).append(" + ").append(flow.offset()).append('\n');
         appendSources(text, program, flow.sources());
       }
       for (var returned : ghidart.analysis.DartValueAnalyzer.returnValues(program, function)) {
-        if (!returned.site().equals(selected.toString()) && !selected.equals(function.getEntryPoint())) continue;
+        if (view.getSelectedIndex() != 2 && !returned.site().equals(selected.toString()) && !selected.equals(function.getEntryPoint())) continue;
         text.append("Return at ").append(returned.site()).append(": ")
             .append(returned.expression()).append('\n');
         appendSources(text, program, returned.sources());
@@ -267,11 +301,11 @@ final class DartObjectProvider extends ComponentProviderAdapter {
           Address payload = program.getAddressFactory().getAddress(node.get("payload").getAsString());
           var characters = payload == null ? null : program.getListing().getDefinedDataAt(payload);
           long expected = (long) length * (node.get("encoding").getAsString().equals("utf16le") ? 2 : 1);
-          if (characters != null && characters.getLength() == expected) appendCharacters(text, characters);
+          if (characters != null && characters.getLength() == expected) appendCharacters(text, characters, view.getSelectedIndex() == 4);
         }
       }
       text.append('\n').append(source.equals(B4aImporter.FACTS) ? "b4a export" : "Decoded AOT").append('\n');
-      if (raw.isSelected()) text.append(json.toJson(node)).append('\n');
+      if (rawRecords) text.append(json.toJson(node)).append('\n');
       else {
         appendSummary(text, node, "");
         var refs = DartProgramFacts.referenceValues(program, record.address(), 0, 16);
@@ -304,11 +338,11 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     details.setCaretPosition(0);
   }
 
-  private static void appendCharacters(StringBuilder text, ghidra.program.model.listing.Data data) {
+  private static void appendCharacters(StringBuilder text, ghidra.program.model.listing.Data data, boolean full) {
     if (data == null || !data.hasStringValue() || !(data.getValue() instanceof String value)) return;
-    int end = value.offsetByCodePoints(0, Math.min(1024, value.codePointCount(0, value.length())));
+    int end = value.offsetByCodePoints(0, full ? value.codePointCount(0, value.length()) : Math.min(1024, value.codePointCount(0, value.length())));
     text.append("Characters: ").append(new com.google.gson.Gson().toJson(value.substring(0, end)))
-        .append(end < value.length() ? "… (Dart > Show Characters prints the full payload)" : "").append('\n');
+        .append(end < value.length() ? "… (select Characters to see the full payload)" : "").append('\n');
     text.append(data.getDataType().getName()).append("; ").append(data.getLength())
         .append(" bytes; ").append(value.length()).append(" UTF-16 code units\n");
   }

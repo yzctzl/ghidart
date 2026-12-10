@@ -49,6 +49,8 @@
 
 默认自动分析中的 **Dart Native Stack** 只处理没有 Dart 边界记录的原生函数。已恢复为 Dart 函数的部分由 F5 和 Dart ABI 按需恢复栈变量，避免在整个应用上再跑一次成本很高的通用符号传播。普通 **Stack** 默认关闭，但仍可在 One Shot 中对选定函数运行；如果旧数据库保存了 Stack=true，原有设置会保留，需要在 Analysis Options 中关闭 Stack，启用 Dart Native Stack。过滤器根据 L1/L2/L3 保存的函数身份判断，不根据名称猜测，也不把跳过的函数标成“栈分析成功”。
 
+**Dart Native References** 同样只处理非 Dart 函数，复用官方的常量引用分析。通用 **Basic Constant Reference Analyzer** 默认关闭，因为它在大型 Dart 函数上重复扫描，并可能耗尽符号地址空间；Dart 的 PP/THR 引用和按需 SSA 分析不依赖这项扫描。旧数据库若已保存该开关为 true，需要在 Analysis Options 中关闭它，启用 Dart Native References。手动 One Shot 仍然可用。
+
 动态栈偏移的少数伪代码可能显示 `register0x00004078`，它对应入口的 VMSP（x15），不是未知对象地址。Ghidra 原生打印器不给这类未变化的栈基址分配变量名；ghi-dart 保留正确的栈模型，不通过改变调用约定来隐藏这个显示限制。
 
 在调用指令上打开 **Browse Dart Records**，或用 **Show Value Uses**，可以看到每个物理实参及目标的 SSA 表达式、来源指令和调用副作用。它们回答“这个值是从接收者、字段、池还是另一次调用而来”，不是把声明类型当成精确运行时 CID。动态目标无法算定时保留表达式，不会为了补齐调用图而选一个猜测目标。脚本查询中的 `callInputs` 和 `valueFlows` 提供相同内容。它也可以用于检查 protobuf 等库的注册调用：直接核对传入的字段名、数字和类型对象；这些库层含义不会被写进 Dart ABI 或快照解析器。

@@ -9,6 +9,9 @@
          Stack analyzer below retains ordinary file-code analysis. One Shot
          Stack remains available for explicit selected-function comparisons. -->
     <property key="Analyzers.Stack" value="false" />
+    <!-- Native pointer speculation is retained only for non-managed functions.
+         PP/THR references are published by Dart analyzers; SSA runs on demand. -->
+    <property key="Analyzers.Basic Constant Reference Analyzer" value="false" />
     <property key="emulateInstructionStateModifierClass" value="ghidra.program.emulation.AARCH64EmulateInstructionStateModifier" />
     <property key="pcodeInjectLibraryClass" value="ghidart.analysis.DartPcodeInjectLibrary" />
     <property key="useropLibs" value="aarch64,ghidart.pool" />

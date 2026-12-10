@@ -121,7 +121,7 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
         DartAotAnalyzer.shortenEntryLabels(program, monitor);
         boolean slotDisplay = enhance(program, OWNER + ".slotDisplay", 1, "slot display", () -> {
           ghidart.listing.DartSlotViews.upgradeAnchors(program, monitor);
-        }, log);
+        }, monitor, log);
         ghidart.importer.B4aImporter.restoreModelReferences(program, monitor);
         monitor.checkCancelled();
         boolean partial = !recovery.failure().isEmpty() || !slotDisplay
@@ -620,11 +620,18 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
       reference(program, object, payload);
       monitor.increment();
     }
+    monitor.initialize((long) objects.classes.size() + objects.fields.size()
+        + objects.namedObjects.size() + objects.types.size() + objects.funcTypes.size()
+        + objects.mintValues.size() + objects.codes.size() + objects.exceptionEntries.size(),
+        "Publishing Dart declarations and code relationships");
     for (var cls : objects.classes) {
+      monitor.checkCancelled();
+      monitor.increment();
       facts.add(anchor.add((long) cls.refId * 8), JSON.toJson(Map.of("kind", "Class", "object", cls)));
     }
     for (var field : objects.fields) {
       monitor.checkCancelled();
+      monitor.increment();
       Address address = anchor.add((long) field.refId * 8);
       facts.add(address, JSON.toJson(Map.of("kind", "Field", "object", field)));
       var storage = objects.fieldStorage(field);
@@ -638,6 +645,7 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
     }
     for (var named : objects.namedObjects) {
       monitor.checkCancelled();
+      monitor.increment();
       Address address = anchor.add((long) named.refId * 8);
       detail(facts, address, "declaration", named);
       for (int ref : new int[] {named.nameRefId, named.ownerRefId, named.signatureRefId}) {
@@ -646,6 +654,7 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
     }
     for (var type : objects.types) {
       monitor.checkCancelled();
+      monitor.increment();
       Address address = anchor.add((long) type.refId * 8);
       detail(facts, address, "type", type);
       Integer classRef = objects.classRefByCid.get(objects.typeClassId(type));
@@ -656,15 +665,18 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
     }
     for (var signature : objects.funcTypes) {
       monitor.checkCancelled();
+      monitor.increment();
       // Logical Dart counts are metadata, never a physical ABI prototype.
       detail(facts, anchor.add((long) signature.refId * 8), "signature", signature);
     }
     for (var mint : objects.mintValues.entrySet()) {
       monitor.checkCancelled();
+      monitor.increment();
       detail(facts, anchor.add((long) mint.getKey() * 8), "integer", mint.getValue());
     }
     for (var code : objects.codes) {
       monitor.checkCancelled();
+      monitor.increment();
       Address object = anchor.add((long) code.refId * 8);
       detail(facts, object, "kind", "Code");
       detail(facts, object, "object", code);
@@ -678,12 +690,16 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
       reference(program, object, snapshot.instructions().add(pc));
     }
     for (var handlers : objects.exceptionEntries.entrySet()) {
+      monitor.checkCancelled();
+      monitor.increment();
       facts.add(anchor.add((long) handlers.getKey() * 8), JSON.toJson(Map.of("kind", "ExceptionHandlers", "offsets", handlers.getValue())));
     }
     int position = 0;
     Map<Integer, Address> pools = new LinkedHashMap<>();
+    monitor.initialize(objects.imagePoolEntries().size(), "Publishing Dart pool slot identities");
     for (var entry : objects.imagePoolEntries()) {
       monitor.checkCancelled();
+      monitor.increment();
       Address slot = anchor.add((references + position++) * 8);
       pools.putIfAbsent(entry.poolRef, slot);
       facts.add(slot, JSON.toJson(entry));
@@ -832,8 +848,10 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
       throws IOException, CancelledException {
     String option = OWNER + "." + snapshot.scope() + ".presentation";
     Address anchor = program.getMemory().getBlock("DartObjects_" + snapshot.scope()).getStart();
+    monitor.initialize(snapshot.objects().classes.size(), "Linking Dart class declarations");
     for (var cls : snapshot.objects().classes) {
       monitor.checkCancelled();
+      monitor.increment();
       ghidart.importer.B4aImporter.annotateClass(program, anchor.add(cls.refId * 8L), cls.classId);
     }
     boolean complete = snapshot.objects().opaqueObjects.isEmpty();
@@ -869,26 +887,26 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
           if (conflicts > 0) {
             throw new IOException(conflicts + " string data conflicts; first at " + firstConflict);
           }
-        }, log);
+        }, monitor, log);
     String semantics = OWNER + "." + snapshot.scope() + ".semanticFacts";
     complete &= enhance(program, semantics, 3, "semantic facts", () -> {
       publishSemanticFacts(program, snapshot, anchor, monitor);
-    }, log);
+    }, monitor, log);
     complete &= enhance(program, option, 11, "symbol hierarchy", () -> {
       DartSnapshotSymbols.publish(program, snapshot, anchor, monitor, log);
-    }, log);
+    }, monitor, log);
     String typeOption = OWNER + "." + snapshot.scope() + ".classTypes";
     complete &= enhance(program, typeOption, 5, "class types", () -> {
       DartSnapshotTypes.publish(program, snapshot, monitor, log);
-    }, log);
+    }, monitor, log);
     String codeOption = OWNER + "." + snapshot.scope() + ".functionCodes";
     complete &= enhance(program, codeOption, 1, "Function/Code relationships", () -> {
       publishFunctionCodes(program, snapshot, anchor, monitor);
-    }, log);
+    }, monitor, log);
     String views = OWNER + "." + snapshot.scope() + ".slotViews";
     complete &= enhance(program, views, 2, "PP views", () -> {
       ghidart.listing.DartSlotViews.publishPools(program, snapshot, anchor, monitor);
-    }, log);
+    }, monitor, log);
     String threadOption = OWNER + "." + snapshot.scope() + ".threadReferences";
     complete &= enhance(program, threadOption, 1, "THR references", () -> {
       var ranges = new AddressSet();
@@ -898,12 +916,12 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
       }
       int links = ghidart.listing.DartSlotViews.publishThreadAccesses(program, ranges, monitor);
       log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + links + " observed THR accesses (no layout required).");
-    }, log);
+    }, monitor, log);
     String poolOption = OWNER + "." + snapshot.scope() + ".poolReferences";
     complete &= enhance(program, poolOption, 5, "PP references", () -> {
       int links = DartPoolReferences.publish(program, snapshot, anchor, monitor);
       log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + links + " PP slot references.");
-    }, log);
+    }, monitor, log);
     program.getOptions(OWNER).setBoolean(OWNER + "." + snapshot.scope() + ".partial", !complete);
   }
 
@@ -918,11 +936,15 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
    * Cancellation and unexpected programming failures still abort the transaction.
    */
   private static boolean enhance(Program program, String key, int version, String label,
-      Enhancement action, MessageLog log) throws CancelledException {
+      Enhancement action, TaskMonitor monitor, MessageLog log) throws CancelledException {
     var options = program.getOptions(OWNER);
     if (options.getInt(key, 0) == version) return true;
+    long started = System.nanoTime();
+    monitor.setMessage("Publishing Dart " + label);
     try {
       action.publish();
+      log.appendMsg("Dart AOT Objects", label + " completed in "
+          + String.format(java.util.Locale.ROOT, "%.2f", (System.nanoTime() - started) / 1e9) + " s.");
       options.setInt(key, version);
       options.removeOption(key + ".error");
       return true;
@@ -1138,6 +1160,7 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
       if (!Set.of("kDartVmSnapshotData", "kDartIsolateSnapshotData", "kDartSnapshotData").contains(name)) continue;
       // Clear only the loader's raw placeholder, after full L2 validation and
       // inside the publication transaction. Labels, bytes and references stay.
+      monitor.setMessage("Preserving references in raw Dart snapshot data");
       var references = program.getReferenceManager();
       var saved = new ArrayList<ghidra.program.model.symbol.Reference>();
       var region = new ghidra.program.model.address.AddressSet(data.getMinAddress(), data.getMaxAddress());
@@ -1145,6 +1168,7 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
         monitor.checkCancelled();
         java.util.Collections.addAll(saved, references.getReferencesFrom(address));
       }
+      monitor.initialize(data.getLength(), "Clearing raw Dart snapshot placeholder");
       listing.clearCodeUnits(data.getMinAddress(), data.getMaxAddress(), false, monitor);
       for (var reference : saved) references.addReference(reference);
       return;

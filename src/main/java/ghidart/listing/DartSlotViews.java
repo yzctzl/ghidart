@@ -353,6 +353,13 @@ public final class DartSlotViews {
     }
     var bases = new HashMap<Integer, Address>();
     var owners = new HashMap<Integer, Namespace>();
+    // These slots are a logical offset view, never executable/runtime memory.
+    // One RESTORED notification refreshes the UI instead of enqueuing 100k+
+    // synthetic CODE_ADDED records for every native instruction analyzer.
+    // Real string data, instructions and function events are published outside
+    // this scope and retain their normal incremental-analysis notifications.
+    boolean events = program.isSendingEvents();
+    program.setEventsEnabled(false);
     try {
       var library = DartNamespaces.namespace(program, program.getGlobalNamespace(), "Library", false, SourceType.ANALYSIS);
       if (sizes.isEmpty()) return;
@@ -401,6 +408,8 @@ public final class DartSlotViews {
       throw e;
     } catch (Exception e) {
       throw new IOException("Cannot publish named pool views", e);
+    } finally {
+      program.setEventsEnabled(events);
     }
   }
 

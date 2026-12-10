@@ -27,7 +27,7 @@ public final class DartNativeReferencesAnalyzer extends AbstractAnalyzer {
         AnalyzerType.INSTRUCTION_ANALYZER);
     setPriority(nativeReferences.getPriority());
     setDefaultEnablement(true);
-    setSupportsOneTimeAnalysis();
+    // Manual native diagnostics remain available through Ghidra's official analyzers.
   }
 
   @Override

@@ -10,9 +10,6 @@
 package ghidart.analysis;
 
 import ghidra.app.cmd.disassemble.DisassembleCommand;
-import ghidra.app.services.AbstractAnalyzer;
-import ghidra.app.services.AnalysisPriority;
-import ghidra.app.services.AnalyzerType;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.options.Options;
 import ghidra.program.database.function.OverlappingFunctionException;
@@ -38,7 +35,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 
 /** Opt-in CFG recovery; existing function definitions remain user-controlled. */
-public final class DartFunctionAnalyzer extends AbstractAnalyzer {
+public final class DartFunctionAnalyzer {
   public static final String INCOMPLETE_TAG = "Dart: incomplete CFG";
   private static final String JUMPS = "ghidart.L1.jumps.v1";
   private static final int OUTSIDE = 1;
@@ -73,25 +70,17 @@ public final class DartFunctionAnalyzer extends AbstractAnalyzer {
     return previous.endsWith(body.toString());
   }
 
-  public DartFunctionAnalyzer() {
-    super("Dart Machine Code Functions", "Recover Dart functions from entries, calls and CFG.",
-        AnalyzerType.BYTE_ANALYZER);
-    setPriority(AnalysisPriority.DISASSEMBLY.after());
-    setSupportsOneTimeAnalysis();
-  }
+  public String getName() { return "Dart Machine Code Functions"; }
 
-  @Override
   public boolean canAnalyze(Program program) {
     return "AARCH64:LE:64:dart".equals(program.getLanguageID().toString());
   }
 
-  @Override
   public boolean getDefaultEnablement(Program program) {
     // The image can also contain native code. Select a managed code region.
     return false;
   }
 
-  @Override
   public void registerOptions(Options options, Program program) {
     options.registerOption(ENTRY_OPTION, "", null,
         "Optional confirmed database addresses (hex, separated by spaces or commas).");
@@ -99,17 +88,18 @@ public final class DartFunctionAnalyzer extends AbstractAnalyzer {
         "Find frame and post-terminator candidates inside the selected managed code region.");
   }
 
-  @Override
   public void optionsChanged(Options options, Program program) {
     configuredEntries = options.getString(ENTRY_OPTION, "").trim();
     scanEntries = options.getBoolean(SCAN_OPTION, true);
   }
 
-  @Override
   public boolean added(Program program, AddressSetView selection, TaskMonitor monitor,
       MessageLog log) throws CancelledException {
     try (var output = new DartAnalysisLog(program, log)) {
-      if (ghidart.importer.B4aImporter.isImported(program)) return true;
+      if (ghidart.importer.B4aImporter.isImported(program)) {
+        output.messages().appendMsg(getName(), "Skipped: b4a already supplies validated boundaries. Existing imported ranges were preserved.");
+        return true;
+      }
       return analyze(program, selection, monitor, output.messages());
     }
   }

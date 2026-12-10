@@ -14,9 +14,6 @@ import ghidart.analysis.DartAnalysisLog;
 import ghidart.analysis.DartFunctionAnalyzer;
 import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.app.cmd.function.CreateFunctionCmd;
-import ghidra.app.services.AbstractAnalyzer;
-import ghidra.app.services.AnalysisPriority;
-import ghidra.app.services.AnalyzerType;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.options.Options;
 import ghidra.program.model.address.Address;
@@ -38,33 +35,23 @@ import java.nio.file.Path;
 import java.util.Optional;
 
 /** Discovers Dart AOT functions from validated Code payload boundaries. */
-public final class DartAotAnalyzer extends AbstractAnalyzer {
+public final class DartAotAnalyzer {
   private static final String METADATA_OPTION = "b4a.json path";
   private static final String PROGRAM_OPTIONS = "ghidart";
   private static final String IMPORTED_IDENTITY = "codeIndexSha256";
 
   private String configuredMetadataPath = "";
 
-  public DartAotAnalyzer() {
-    super(
-        "Dart AOT Code Boundaries",
-        "Disassembles and creates functions from validated Dart Code payload ranges.",
-        AnalyzerType.BYTE_ANALYZER);
-    setPriority(AnalysisPriority.DISASSEMBLY.before());
-    setSupportsOneTimeAnalysis();
-  }
+  public String getName() { return "Dart AOT Code Boundaries"; }
 
-  @Override
   public boolean getDefaultEnablement(Program program) {
     return false;
   }
 
-  @Override
   public boolean canAnalyze(Program program) {
     return "AARCH64:LE:64:dart".equals(program.getLanguageID().toString());
   }
 
-  @Override
   public void registerOptions(Options options, Program program) {
     options.registerOption(
         METADATA_OPTION,
@@ -73,12 +60,10 @@ public final class DartAotAnalyzer extends AbstractAnalyzer {
         "Optional b4a.json path. If empty, ghidart looks next to the input binary.");
   }
 
-  @Override
   public void optionsChanged(Options options, Program program) {
     configuredMetadataPath = options.getString(METADATA_OPTION, "").trim();
   }
 
-  @Override
   public boolean added(
       Program program, AddressSetView set, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
@@ -90,7 +75,10 @@ public final class DartAotAnalyzer extends AbstractAnalyzer {
   private boolean analyze(
       Program program, AddressSetView set, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
-    if (B4aImporter.isImported(program)) return true;
+    if (B4aImporter.isImported(program)) {
+      log.appendMsg(getName(), "Skipped: full b4a import already owns these boundaries.");
+      return true;
+    }
     Optional<Path> metadataPath = findMetadata(program);
     if (metadataPath.isEmpty()) {
       log.appendMsg(

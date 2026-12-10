@@ -23,7 +23,7 @@ public final class DartNativeStackAnalyzer extends ghidra.app.services.AbstractA
         ghidra.app.services.AnalyzerType.FUNCTION_ANALYZER);
     setPriority(nativeStack.getPriority());
     setDefaultEnablement(true);
-    setSupportsOneTimeAnalysis();
+    // Manual native diagnostics remain available through Ghidra's official analyzers.
   }
 
   @Override

@@ -2,9 +2,6 @@
 package ghidart.importer;
 
 import ghidart.analysis.DartAnalysisLog;
-import ghidra.app.services.AbstractAnalyzer;
-import ghidra.app.services.AnalysisPriority;
-import ghidra.app.services.AnalyzerType;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.options.Options;
 import ghidra.program.model.address.AddressSetView;
@@ -13,39 +10,28 @@ import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 
 /** Imports a sidecar on request or as the first stage of Dart startup analysis. */
-public final class B4aImportAnalyzer extends AbstractAnalyzer {
+public final class B4aImportAnalyzer {
   private final DartAotAnalyzer source = new DartAotAnalyzer();
 
-  public B4aImportAnalyzer() {
-    super("Dart b4a Import", "Import b4a names, layouts, pool/Thread observations and Listing-only annotations.",
-        AnalyzerType.BYTE_ANALYZER);
-    setPriority(AnalysisPriority.DISASSEMBLY.before().before().before());
-    setSupportsOneTimeAnalysis();
-    setDefaultEnablement(false);
-  }
+  public String getName() { return "Dart b4a Import"; }
 
-  @Override
   public boolean getDefaultEnablement(Program program) {
     // The startup analyzer chooses between L3 and L2.
     return false;
   }
 
-  @Override
   public boolean canAnalyze(Program program) {
     return source.canAnalyze(program);
   }
 
-  @Override
   public void registerOptions(Options options, Program program) {
     source.registerOptions(options, program);
   }
 
-  @Override
   public void optionsChanged(Options options, Program program) {
     source.optionsChanged(options, program);
   }
 
-  @Override
   public boolean added(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
     try (var output = new DartAnalysisLog(program, log)) {

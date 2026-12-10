@@ -8,9 +8,6 @@ import ghidart.datatype.DartLatin1DataType;
 import ghidart.datatype.DartUtf16DataType;
 import ghidart.importer.DartAotAnalyzer;
 import ghidart.importer.DartCodeIndex;
-import ghidra.app.services.AbstractAnalyzer;
-import ghidra.app.services.AnalysisPriority;
-import ghidra.app.services.AnalyzerType;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.options.Options;
 import ghidra.program.model.address.Address;
@@ -47,7 +44,7 @@ import java.util.Set;
  * addresses and cannot accidentally participate in debugger module mappings.
  * Functions use the same bounded publisher as b4a; this class owns no CFG engine.
  */
-public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
+public final class DartSnapshotAnalyzer {
   private static final String FACTS = "ghidart.L2.objects.v1";
   private static final String OWNER = "ghidart.L2";
   private static final int FACT_GENERATION = 10;
@@ -62,35 +59,25 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
   /** Only complete, unambiguous scopes may survive another scope's rejection. */
   private record Recovery(List<Snapshot> snapshots, String failure) {}
 
-  public DartSnapshotAnalyzer() {
-    super("Dart AOT Objects", "Read validated AOT boundaries, objects, pools and strings (L2).",
-        AnalyzerType.BYTE_ANALYZER);
-    setPriority(AnalysisPriority.DISASSEMBLY.before().before());
-    setSupportsOneTimeAnalysis();
-  }
+  public String getName() { return "Dart AOT Objects"; }
 
-  @Override
   public boolean canAnalyze(Program program) {
     return "AARCH64:LE:64:dart".equals(program.getLanguageID().toString());
   }
 
-  @Override
   public boolean getDefaultEnablement(Program program) {
     return false;
   }
 
-  @Override
   public void registerOptions(Options options, Program program) {
     options.registerOption(PARENT_FILE, "", null,
         "Parent AOT binary for a non-root loading unit. Empty uses the standard sibling filename.");
   }
 
-  @Override
   public void optionsChanged(Options options, Program program) {
     parentFile = options.getString(PARENT_FILE, "");
   }
 
-  @Override
   public boolean added(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
     try (var output = new DartAnalysisLog(program, log)) {
@@ -162,9 +149,9 @@ public final class DartSnapshotAnalyzer extends AbstractAnalyzer {
       boolean published = java.util.Arrays.stream(program.getMemory().getBlocks())
           .anyMatch(block -> block.getName().startsWith("DartObjects_"));
       var managed = findManagedExecutableRange(program);
-      if (published) {
+      if (published || ghidart.importer.B4aImporter.isImported(program)) {
         log.appendMsg("Dart AOT Objects", reason
-            + "; existing L2 generation preserved; automatic recovery was not run.");
+            + "; existing imported generation preserved; automatic boundary recovery was not run.");
       } else if (!managed.isEmpty()) {
         log.appendMsg("Dart AOT Objects", reason + "; running L1 recovery in bounded instruction image.");
         DartFunctionAnalyzer.recover(program, new AddressSet(), managed, true, monitor, log);

@@ -14,9 +14,6 @@ package ghidart.analysis;
 
 import com.google.gson.Gson;
 import ghidra.app.decompiler.DecompInterface;
-import ghidra.app.services.AbstractAnalyzer;
-import ghidra.app.services.AnalysisPriority;
-import ghidra.app.services.AnalyzerType;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.options.Options;
 import ghidra.pcode.opbehavior.BinaryOpBehavior;
@@ -49,7 +46,7 @@ import java.util.Map;
 import java.util.Set;
 
 /** Selected-function SSA uses, concrete references and validated Dart declaration uses. */
-public final class DartValueAnalyzer extends AbstractAnalyzer {
+public final class DartValueAnalyzer {
   private static final String PROPERTY = "ghidart.machineValueUses.v1";
   private static final Gson JSON = new Gson();
   private static final int ALTERNATIVES = 8;
@@ -173,24 +170,16 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
       List<ValueFlow> flows, List<CallInput> calls, List<ReturnValue> returns) {}
   private record Term(String origin, long value) {}
 
-  public DartValueAnalyzer() {
-    super("Dart Value Uses", "Index proved PP-relative accesses and constant uses from SSA.",
-        AnalyzerType.FUNCTION_ANALYZER);
-    setPriority(AnalysisPriority.DATA_TYPE_PROPOGATION.after().after().after());
-    setSupportsOneTimeAnalysis();
-  }
+  public String getName() { return "Dart Value Uses"; }
 
-  @Override
   public boolean canAnalyze(Program program) {
     return "AARCH64:LE:64:dart".equals(program.getLanguageID().toString());
   }
 
-  @Override
   public boolean getDefaultEnablement(Program program) {
     return false;
   }
 
-  @Override
   public void registerOptions(Options options, Program program) {
     options.registerOption(ABI_FIRST, true, null,
         "Recover physical ABI first, then apply proved object types in call-graph order.");
@@ -205,7 +194,6 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
         "Name exact HBS << 32 expressions using native local symbols; no P-code replacement.");
   }
 
-  @Override
   public void optionsChanged(Options options, Program program) {
     recoverAbi = options.getBoolean(ABI_FIRST, true);
     nameHeapBases = options.getBoolean(HEAP_NAMES, false);
@@ -220,7 +208,6 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
     return facts == null ? List.of() : List.copyOf(facts.uses());
   }
 
-  @Override
   public boolean added(Program program, AddressSetView entries, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
     try (var output = new DartAnalysisLog(program, log)) {
@@ -233,14 +220,34 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
    */
   public boolean analyzeFunction(Program program, Function function, TaskMonitor monitor,
       MessageLog log) throws CancelledException {
+    return analyzeFunctions(program, new AddressSet(function.getEntryPoint()), monitor, log);
+  }
+
+  /** All user entry points share neighbourhood preparation and value recovery. */
+  public boolean analyzeFunctions(Program program, AddressSetView selected, TaskMonitor monitor,
+      MessageLog log) throws CancelledException {
     try (var output = new DartAnalysisLog(program, log)) {
       var messages = output.messages();
-      if (recoverAbi) {
-        var entries = DartAbiAnalyzer.localCallGraph(program, function, monitor, messages);
-        if (!new DartAbiAnalyzer().added(program, entries, monitor, messages)) return false;
+      var roots = new ArrayList<Function>();
+      for (var address : selected.getAddresses(true)) {
+        var function = program.getFunctionManager().getFunctionAt(address);
+        if (function != null && !function.isExternal() && !function.isThunk()) roots.add(function);
       }
-      prepareReturnSummaries(program, function, monitor, messages);
-      return analyze(program, new AddressSet(function.getEntryPoint()), monitor, messages, false);
+      if (roots.isEmpty()) {
+        messages.appendMsg(getName(), "No functions selected; no analysis was run.");
+        return false;
+      }
+      messages.appendMsg(getName(), "Requested functions: " + roots.size());
+      if (recoverAbi) {
+        var entries = new AddressSet();
+        for (var root : roots) entries.add(DartAbiAnalyzer.localCallGraph(program, root, monitor, messages));
+        var abi = new DartAbiAnalyzer();
+        abi.optionsChanged(DartAnalysisTasks.functionOptions(program), program);
+        if (!abi.added(program, entries, monitor, messages)) return false;
+      }
+      var prepared = new HashSet<Address>();
+      for (var root : roots) prepareReturnSummaries(program, root, prepared, monitor, messages);
+      return analyze(program, selected, monitor, messages, false);
     }
   }
 
@@ -248,7 +255,7 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
    * callees. Two levels/128 entries and a 30-second scheduling budget prevent
    * one interactive request from becoming a whole-application value analysis.
    */
-  private void prepareReturnSummaries(Program program, Function root, TaskMonitor monitor,
+  private void prepareReturnSummaries(Program program, Function root, Set<Address> prepared, TaskMonitor monitor,
       MessageLog log) throws CancelledException {
     var functions = new LinkedHashMap<Address, Function>();
     functions.put(root.getEntryPoint(), root);
@@ -281,7 +288,7 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
       monitor.initialize(functions.size() - 1, "Preparing local call return summaries");
       for (var callee : functions.values()) {
         monitor.checkCancelled();
-        if (callee.equals(root)) continue;
+        if (callee.equals(root) || !prepared.add(callee.getEntryPoint())) continue;
         if (System.nanoTime() - started > 30_000_000_000L) { bounded = true; break; }
         monitor.setMessage("Dart return summary at " + callee.getEntryPoint());
         monitor.increment();
@@ -315,7 +322,11 @@ public final class DartValueAnalyzer extends AbstractAnalyzer {
 
   private boolean analyze(Program program, AddressSetView entries, TaskMonitor monitor,
       MessageLog log, boolean prepareAbi) throws CancelledException {
-    if (prepareAbi && !new DartAbiAnalyzer().added(program, entries, monitor, log)) return false;
+    if (prepareAbi) {
+      var abi = new DartAbiAnalyzer();
+      abi.optionsChanged(DartAnalysisTasks.functionOptions(program), program);
+      if (!abi.added(program, entries, monitor, log)) return false;
+    }
     var objects = DartObjectUses.read(program, monitor);
     var tables = ghidart.snapshot.DartProgramFacts.Index.read(program, monitor);
     var decompiler = new DecompInterface();

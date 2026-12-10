@@ -16,9 +16,6 @@ import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.app.cmd.function.DecompilerParameterIdCmd;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileOptions;
-import ghidra.app.services.AbstractAnalyzer;
-import ghidra.app.services.AnalysisPriority;
-import ghidra.app.services.AnalyzerType;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.options.Options;
 import ghidra.program.model.address.Address;
@@ -45,42 +42,32 @@ import java.util.HashMap;
 import java.util.HashSet;
 
 /** Uses Ghidra's own call-graph recovery, without imported function signatures. */
-public final class DartAbiAnalyzer extends AbstractAnalyzer {
+public final class DartAbiAnalyzer {
   private static final String MEMORY_OPTION = "Infer observed memory shapes";
   private boolean inferMemoryShapes;
 
-  public DartAbiAnalyzer() {
-    super("Dart ABI", "Recover managed arguments and results in the selected call graph.",
-        AnalyzerType.FUNCTION_ANALYZER);
-    setPriority(AnalysisPriority.DATA_TYPE_PROPOGATION.after().after());
-    setSupportsOneTimeAnalysis();
-  }
+  public String getName() { return "Dart ABI"; }
 
-  @Override
   public boolean canAnalyze(Program program) {
     return "AARCH64:LE:64:dart".equals(program.getLanguageID().toString());
   }
 
-  @Override
   public boolean getDefaultEnablement(Program program) {
     // A whole AOT image can contain hundreds of thousands of functions. Keep
     // whole-program decompilation explicit while the ABI is being validated.
     return false;
   }
 
-  @Override
   public void registerOptions(Options options, Program program) {
     options.registerOption(MEMORY_OPTION, false, null,
         "Infer access shapes for recovered parameters used only as memory addresses. "
             + "These are observed offsets, not Dart class layouts.");
   }
 
-  @Override
   public void optionsChanged(Options options, Program program) {
     inferMemoryShapes = options.getBoolean(MEMORY_OPTION, false);
   }
 
-  @Override
   public boolean added(Program program, AddressSetView entries, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
     try (var output = new DartAnalysisLog(program, log)) {

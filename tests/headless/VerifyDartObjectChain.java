@@ -1,0 +1,110 @@
+import ghidart.analysis.DartValueAnalyzer;
+import ghidart.snapshot.DartObjectGraph;
+import ghidra.app.plugin.assembler.Assemblers;
+import ghidra.app.script.GhidraScript;
+import ghidra.program.database.ProgramDB;
+import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.lang.CompilerSpecID;
+import ghidra.program.model.lang.LanguageID;
+import ghidra.program.model.listing.Function;
+import ghidra.program.model.symbol.RefType;
+import ghidra.program.model.symbol.SourceType;
+import java.util.ArrayList;
+import java.util.List;
+
+public class VerifyDartObjectChain extends GhidraScript {
+  ProgramDB p;
+  Address a(long n) {
+    return p.getAddressFactory().getDefaultAddressSpace().getAddress(n);
+  }
+  public void run() throws Exception {
+    var l = getLanguage(new LanguageID("AARCH64:LE:64:dart"));
+    p = new ProgramDB("object-chain", l, l.getCompilerSpecByID(new CompilerSpecID("dart")), this);
+    int tx = p.startTransaction("fixture");
+    try {
+      p.getMemory()
+          .createInitializedBlock("code", a(0x1000), 0x3000, (byte) 0, monitor, false)
+          .setExecute(true);
+      var allocate = fn(0x1000, "allocation", "ret");
+      var lines = new ArrayList<String>(List.of("stp x29,x30,[x15,#-16]!", "mov x29,x15"));
+      for (int i = 0; i < 18; i++) lines.add("nop");
+      lines.addAll(List.of("mov x0,x1", "ldp x29,x30,[x15],#16", "ret"));
+      var forward = fn(0x1100, "framed_identity", lines.toArray(String[] ::new));
+      var getter = fn(0x1200, "member_getter", "ldur x0,[x1,#7]", "ret");
+      var root = fn(0x1300, "forward_then_read", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+          "bl 0x1000", "mov x1,x0", "bl 0x1100", "ldur x0,[x0,#7]", "ldp x29,x30,[x15],#16", "ret");
+      var wrong = fn(0x1400, "getter_not_owner", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+          "bl 0x1000", "mov x1,x0", "bl 0x1200", "ldur x0,[x0,#7]", "ldp x29,x30,[x15],#16", "ret");
+      var stored = fn(0x1500, "store_then_read", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+          "bl 0x1000", "str x0,[x1,#8]", "ldr x2,[x1,#8]", "ldur x0,[x2,#7]",
+          "ldp x29,x30,[x15],#16", "ret");
+      var compressed = fn(0x1600, "compressed_store_read", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+          "bl 0x1000", "str w0,[x1,#8]", "ldr w2,[x1,#8]", "add x2,x2,x28,LSL #32",
+          "ldur x0,[x2,#7]", "ldp x29,x30,[x15],#16", "ret");
+      var noHeap = fn(0x1700, "compressed_not_pointer", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+          "bl 0x1000", "str w0,[x1,#8]", "ldr w2,[x1,#8]", "ldur x0,[x2,#7]",
+          "ldp x29,x30,[x15],#16", "ret");
+      Address record = p.getAddressFactory().getAddressSpace("OTHER").getAddress(0x200000000L);
+      p.getMemory()
+          .createInitializedBlock("DartObjects_isolate", record, 0x100, (byte) 0, monitor, false)
+          .setArtificial(true);
+      var facts = p.getUsrPropertyManager().createStringPropertyMap("ghidart.L2.objects.v1");
+      facts.add(record,
+          "{\"kind\":\"Class\",\"name\":\"Owner\",\"object\":{\"refId\":100,\"classId\":100,"
+          + "\"unboxedFields\":0},\"layout\":{\"word\":8,\"size\":32,\"parentRef\":0}}");
+      facts.add(record.add(8), "{\"kind\":\"Code\",\"object\":{\"refId\":101,\"ownerRef\":100}}");
+      facts.add(record.add(16),
+          "{\"kind\":\"Field\",\"name\":\"child\",\"object\":{\"refId\":102,\"ownerRefId\":100},"
+          + "\"storage\":{\"isStatic\":false,\"offsetOrId\":8}}");
+      DartObjectGraph.link(p, record.add(8), a(0x1000), RefType.DATA);
+      analyze(root);
+      req(DartValueAnalyzer.objectUses(p, root).stream().anyMatch(
+              x -> x.kind().equals("field-read") && x.site().equals("00001314")),
+          "proved layout did not survive framed identity return");
+      analyze(wrong);
+      req(DartValueAnalyzer.objectUses(p, wrong).stream().noneMatch(
+              x -> x.kind().equals("field-read") && x.site().equals("00001414")),
+          "member value borrowed owner's layout");
+      analyze(stored);
+      req(DartValueAnalyzer.objectUses(p, stored).stream().anyMatch(
+              x -> x.kind().equals("field-read") && x.site().equals("00001514")),
+          "stored object layout not recovered");
+      analyze(compressed);
+      req(DartValueAnalyzer.objectUses(p, compressed)
+              .stream()
+              .anyMatch(x -> x.kind().equals("field-read") && x.site().equals("00001618")),
+          "compressed store/read layout not recovered after HBS");
+      analyze(noHeap);
+      req(DartValueAnalyzer.objectUses(p, noHeap).stream().noneMatch(
+              x -> x.kind().equals("field-read") && x.site().equals("00001714")),
+          "compressed bits were treated as full pointer without HBS");
+      println("DART_COMPRESSED_FIELD_PASS low32 store/read preserves compression; requires actual "
+              + "HBS restoration");
+      println("DART_OBJECT_CHAIN_PASS allocation -> framed return summary -> field; store/read "
+              + "layout; reject member-as-owner");
+    } finally {
+      p.endTransaction(tx, false);
+      p.release(this);
+    }
+  }
+  void analyze(Function f) throws Exception {
+    var log = new ghidra.app.util.importer.MessageLog();
+    req(new DartValueAnalyzer().analyzeFunction(p, f, monitor, log), log.toString());
+  }
+  Function fn(long n, String name, String... lines) throws Exception {
+    Assemblers.getAssembler(p).assemble(a(n), lines);
+    var f = p.getFunctionManager().createFunction(
+        name, a(n), new AddressSet(a(n), a(n + 4L * lines.length - 1)), SourceType.ANALYSIS);
+    for (var i : p.getListing().getInstructions(f.getBody(), true))
+      if (i.getFlowType().isCall())
+        for (var target : i.getFlows())
+          p.getReferenceManager().addMemoryReference(
+              i.getAddress(), target, RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    return f;
+  }
+  void req(boolean b, String m) {
+    if (!b)
+      throw new AssertionError(m);
+  }
+}

@@ -1,0 +1,241 @@
+// Real task regressions with independent bytes and metadata fixtures.
+// @category Dart
+import ghidart.analysis.DartValueAnalyzer;
+import ghidart.snapshot.DartObjectGraph;
+import ghidart.snapshot.DartProgramFacts;
+import ghidart.analysis.DartConstantPool;
+import ghidart.importer.B4aFacts;
+import ghidra.app.plugin.assembler.Assemblers;
+import ghidra.app.script.GhidraScript;
+import ghidra.app.util.importer.MessageLog;
+import ghidra.framework.options.ToolOptions;
+import ghidra.program.database.ProgramDB;
+import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.lang.CompilerSpecID;
+import ghidra.program.model.lang.LanguageID;
+import ghidra.program.model.listing.Function;
+import ghidra.program.model.symbol.RefType;
+import ghidra.program.model.symbol.SourceType;
+
+public class VerifyDartTaskFlow extends GhidraScript {
+  private ProgramDB p;
+  private Address a(long n) {
+    return p.getAddressFactory().getDefaultAddressSpace().getAddress(n);
+  }
+  public void run() throws Exception {
+    var language = getLanguage(new LanguageID("AARCH64:LE:64:dart"));
+    p = new ProgramDB(
+        "Dart task flow", language, language.getCompilerSpecByID(new CompilerSpecID("dart")), this);
+    int tx = p.startTransaction("Task fixtures");
+    try {
+      p.getMemory()
+          .createInitializedBlock("code", a(0x1000), 0x3000, (byte) 0, monitor, false)
+          .setExecute(true);
+      require(!ghidart.analysis.DartStartupAnalyzer.hasResults(p), "unexpected initial facts");
+      verifyFallback();
+      var target = fn(0x1800, "real_target", "mov x0,x1", "ret");
+      target.setReturn(ghidra.program.model.data.Undefined8DataType.dataType,
+          new ghidra.program.model.listing.VariableStorage(p, p.getRegister("x0")),
+          SourceType.USER_DEFINED);
+      var caller = fn(0x1000, "dispatch_caller", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+          "sub x16,x21,#7,LSL #12", "sub x16,x16,#0xcc0", "ldr x16,[x16]", "blr x16",
+          "ldp x29,x30,[x15],#16", "ret");
+      var read = fn(0x1100, "read_field", "ldr x9,[x26,#0x78]", "ldr x0,[x9,#0x2018]", "ret");
+      var write = fn(
+          0x1200, "write_field", "ldr x9,[x26,#0x78]", "str x1,[x9,#0x2018]", "mov x0,x22", "ret");
+      var wrong =
+          fn(0x1300, "different_pointer", "ldr x9,[x26,#0x80]", "ldr x0,[x9,#0x2018]", "ret");
+      var dynamic = fn(0x1400, "unknown_index", "ldr x16,[x21,x2,LSL #3]", "blr x16", "ret");
+      var clobber = fn(0x1500, "overwritten_gdt", "mov x21,x1", "ldr x16,[x21]", "blr x16", "ret");
+      var handler = fn(0x1600, "with_handler", "ret", "mov x0,x22", "ret");
+      p.getSymbolTable().createLabel(a(0x1604), "entry_exception_p1", handler, SourceType.ANALYSIS);
+      var indirect = fn(0x1700, "unresolved_jump", "br x3");
+      var typeTest = fn(0x1a00, "type_test", "ret");
+      typeTest.setCallingConvention("__dart_type_test");
+      typeTest.setReturnType(ghidra.program.model.data.VoidDataType.dataType, SourceType.ANALYSIS);
+      var acrossTest = fn(0x1b00, "write_after_type_test", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+          "cbz x1,0x1b10", "bl 0x1a00", "ldr x9,[x26,#0x78]", "str x1,[x9,#0x2018]",
+          "ldp x29,x30,[x15],#16", "ret");
+      var nativeCall = fn(0x1d00, "native_call", "ret");
+      nativeCall.setCallingConvention("__dart_native_entry");
+      nativeCall.setReturnType(
+          ghidra.program.model.data.VoidDataType.dataType, SourceType.ANALYSIS);
+      var dispatchAfterTest = fn(0x1e00, "dispatch_after_type_test", "stp x29,x30,[x15,#-16]!",
+          "mov x29,x15", "cbz x1,0x1e10", "bl 0x1a00", "sub x16,x21,#7,LSL #12",
+          "sub x16,x16,#0xcc0", "ldr x16,[x16]", "blr x16", "ldp x29,x30,[x15],#16", "ret");
+      var acrossUnknown = fn(0x1c00, "write_after_unknown_call", "stp x29,x30,[x15,#-16]!",
+          "mov x29,x15", "bl 0x1d00", "ldr x9,[x26,#0x78]", "str x1,[x9,#0x2018]",
+          "ldp x29,x30,[x15],#16", "ret");
+
+      Address root = p.getAddressFactory().getAddressSpace("OTHER").getAddress(0x200000000L);
+      var block = p.getMemory().createInitializedBlock(
+          "DartObjects_isolate", root, 0x100, (byte) 0, monitor, false);
+      block.setArtificial(true);
+      var facts = p.getUsrPropertyManager().createStringPropertyMap("ghidart.L2.objects.v1");
+      facts.add(root,
+          "{\"kind\":\"DispatchCodeIndex\",\"name\":\"dispatch[104]\",\"value\":1,\"target\":"
+          + "\"00001800\"}");
+      var pool = p.getMemory().createUninitializedBlock("DartSlots_PP", a(0x5000), 16, true);
+      var slotAddress = pool.getStart();
+      var exported = p.getUsrPropertyManager().createStringPropertyMap(B4aFacts.POOL_FACTS);
+      exported.add(slotAddress, "{\"stable\":true,\"string\":\"hello\"}");
+      require("hello".equals(DartConstantPool.evidence(p, slotAddress).value()), "stable literal");
+      for (String text : java.util.List.of("a\\u0000b", "\\ud800")) {
+        exported.add(slotAddress, "{\"stable\":true,\"string\":\"" + text + "\"}");
+        require(!DartConstantPool.evidence(p, slotAddress).liftable(), "lossy native literal");
+      }
+      var index = DartProgramFacts.Index.read(p, monitor);
+      require(a(0x1800).equals(index.dispatchTarget(a(0x1000), 104)), "dispatch origin/index");
+      require(DartProgramFacts.find(p, "DispatchCodeIndex", "dispatch[104]", monitor).size() == 1,
+          "public query");
+      facts.add(root,
+          "{\"kind\":\"DispatchCodeIndex\",\"index\":104,\"name\":\"translated "
+          + "display\",\"target\":\"00001800\"}");
+      require(
+          a(0x1800).equals(DartProgramFacts.Index.read(p, monitor).dispatchTarget(a(0x1000), 104)),
+          "numeric slot must win");
+      require(DartProgramFacts.functionIssues(p, handler)
+                  .stream()
+                  .anyMatch(s -> s.contains("Exception entry")),
+          "hidden catch warning");
+      require(ghidart.analysis.DartAnalysisTasks.analysisStatus(p, handler.getEntryPoint())
+                  .stream()
+                  .anyMatch(line -> line.contains("Exception entry")),
+          "missing exception diagnostic");
+      require(DartProgramFacts.functionIssues(p, indirect)
+                  .stream()
+                  .anyMatch(s -> s.contains("Unresolved indirect jump")),
+          "unknown flow warning");
+      require(DartProgramFacts.functionIssues(p, caller).stream().anyMatch(
+                  s -> s.contains("ABI not prepared")),
+          "unprepared ABI warning");
+      var selected = new AddressSet();
+      for (var f : new Function[] {caller, read, write, wrong, dynamic, clobber, acrossTest,
+               acrossUnknown, dispatchAfterTest})
+        selected.add(f.getEntryPoint());
+      runValues(selected);
+      require(hasRef(0x1014, a(0x1800), RefType.COMPUTED_CALL), "GDT target not linked");
+      require(hasRef(0x1e1c, a(0x1800), RefType.COMPUTED_CALL),
+          "type-test call lost preserved GDT across branch");
+      require(!hasRef(0x1404, a(0x1800), RefType.COMPUTED_CALL), "invented variable-index target");
+      require(!hasRef(0x1508, a(0x1800), RefType.COMPUTED_CALL), "ignored overwritten GDT");
+      var table = p.getMemory().getBlock("DartSlots_THR_78");
+      require(table != null, "no indirect THR model");
+      Address slot = table.getStart().add(0x2018);
+      require(hasRef(0x1104, slot, RefType.READ), "missing field read");
+      require(hasRef(0x1204, slot, RefType.WRITE), "missing field write");
+      require(
+          hasRef(0x1b14, slot, RefType.WRITE), "type-test call lost preserved THR across branch");
+      require(!hasRef(0x1c10, slot, RefType.WRITE), "arbitrary call treated as preserving THR");
+      require(!hasRef(0x1304, slot, RefType.READ), "different THR pointers merged");
+      require(
+          DartProgramFacts.relations(p, slot).stream().anyMatch(r -> r.target().equals(a(0x1104))),
+          "query omits field readers");
+      require(
+          DartProgramFacts.relations(p, slot).stream().anyMatch(r -> r.target().equals(a(0x1204))),
+          "query omits field writers");
+      var reads =
+          DartProgramFacts.relations(p, slot, DartProgramFacts.RelationKind.READ, false, 0, 100);
+      var writes =
+          DartProgramFacts.relations(p, slot, DartProgramFacts.RelationKind.WRITE, false, 0, 100);
+      require(reads.rows().stream().anyMatch(r -> r.target().equals(a(0x1104))), "typed read");
+      require(writes.rows().stream().anyMatch(r -> r.target().equals(a(0x1204))), "typed write");
+      var cancelled = new ghidra.util.task.TaskMonitorAdapter(true);
+      cancelled.cancel();
+      try {
+        new DartValueAnalyzer().added(p, selected, cancelled, new MessageLog());
+        throw new AssertionError("ignored cancellation");
+      } catch (ghidra.util.exception.CancelledException expected) {
+        require(hasRef(0x1104, slot, RefType.READ), "early cancellation lost existing facts");
+      }
+      DartValueAnalyzer.invalidate(p, read);
+      require(!hasRef(0x1104, slot, RefType.READ), "owned link leaked");
+      require(hasRef(0x1204, slot, RefType.WRITE), "unrelated link removed");
+      runValues(new AddressSet(read.getEntryPoint()));
+      require(hasRef(0x1104, slot, RefType.READ), "rerun failed");
+      long refs = p.getReferenceManager().getReferenceCountTo(slot);
+      runValues(selected);
+      require(p.getReferenceManager().getReferenceCountTo(slot) == refs,
+          "duplicate field references on rerun");
+      Address second = root.add(0x100000000L);
+      p.getMemory()
+          .createInitializedBlock("DartObjects_deferred", second, 0x100, (byte) 0, monitor, false)
+          .setArtificial(true);
+      facts.add(second, "{\"kind\":\"Code\"}");
+      DartObjectGraph.link(p, second, a(0x1000), RefType.DATA);
+      require(DartProgramFacts.Index.read(p, monitor).dispatchTarget(a(0x1000), 104) == null,
+          "borrowed a different scope's table when local table is absent");
+      facts.add(second.add(8),
+          "{\"kind\":\"DispatchCodeIndex\",\"name\":\"dispatch[104]\",\"target\":\"00001600\"}");
+      require(
+          a(0x1600).equals(DartProgramFacts.Index.read(p, monitor).dispatchTarget(a(0x1000), 104)),
+          "local scope table not selected");
+      facts.add(root.add(8), "{\"kind\":\"Code\"}");
+      DartObjectGraph.link(p, root.add(8), a(0x1000), RefType.DATA);
+      require(DartProgramFacts.Index.read(p, monitor).dispatchTarget(a(0x1000), 104) == null,
+          "ambiguous scopes accepted");
+      DartObjectGraph.unlink(p, root.add(8), a(0x1000), RefType.DATA);
+      DartObjectGraph.unlink(p, second, a(0x1000), RefType.DATA);
+      facts.remove(second);
+      facts.remove(second.add(8));
+      facts.remove(root.add(8));
+      facts.remove(root);
+      runValues(new AddressSet(caller.getEntryPoint()));
+      require(!hasRef(0x1014, a(0x1800), RefType.COMPUTED_CALL),
+          "stale GDT reference survived evidence removal");
+      require(target.getReturn().getVariableStorage().equals(
+                  new ghidra.program.model.listing.VariableStorage(p, p.getRegister("x0"))),
+          "user return changed");
+      println("DART_TASK_FLOW_PASS: dispatch, unknown/clobbered rejection, field readers/writers, "
+              + "query, warnings, rerun/revocation");
+    } finally {
+      p.endTransaction(tx, false);
+      p.release(this);
+    }
+  }
+
+  // Only a bounded instruction image is available. Its header and adjacent
+  // native code must stay outside the machine-code recovery pass.
+  private void verifyFallback() throws Exception {
+    var header = a(0x3000);
+    p.getMemory().setLong(header, 0x80);
+    p.getSymbolTable().createLabel(header, "kDartIsolateSnapshotInstructions", SourceType.IMPORTED);
+    for (long start : new long[] {0x3020, 0x3080}) {
+      Assemblers.getAssembler(p).assemble(a(start), "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+          "mov x0,x1", "ldp x29,x30,[x15],#16", "ret");
+    }
+    p.getListing().clearCodeUnits(header, a(0x30ff), false, monitor);
+    var log = new MessageLog();
+    require(ghidart.analysis.DartStartupAnalyzer.analyzeProgram(p, monitor, log), log.toString());
+    require("L1".equals(ghidart.analysis.DartStartupAnalyzer.status(p)), "missing L1 status");
+    require(p.getFunctionManager().getFunctionAt(a(0x3020)) != null, "missing managed entry");
+    require(p.getListing().getInstructionAt(a(0x3080)) == null, "crossed image end");
+  }
+
+  private Function fn(long offset, String name, String... lines) throws Exception {
+    Assemblers.getAssembler(p).assemble(a(offset), lines);
+    return p.getFunctionManager().createFunction(name, a(offset),
+        new AddressSet(a(offset), a(offset + lines.length * 4 - 1)), SourceType.ANALYSIS);
+  }
+  private void runValues(AddressSet selected) throws Exception {
+    var analyzer = new DartValueAnalyzer();
+    var options = new ToolOptions("task");
+    analyzer.registerOptions(options, p);
+    options.setBoolean("Recover ABI before value analysis", false);
+    analyzer.optionsChanged(options, p);
+    var log = new MessageLog();
+    require(analyzer.added(p, selected, monitor, log), log.toString());
+    println(log.toString());
+  }
+  private boolean hasRef(long from, Address to, RefType type) {
+    for (var ref : p.getReferenceManager().getReferencesFrom(a(from)))
+      if (ref.getToAddress().equals(to) && ref.getReferenceType().equals(type))
+        return true;
+    return false;
+  }
+  private void require(boolean result, String message) {
+    if (!result)
+      throw new AssertionError(message);
+  }
+}

@@ -16,7 +16,14 @@
 
 # Local application fixtures and analysis exports; carry them when migrating.
 /samples/
-/tests/
+/tests/*
+!/tests/headless/
+!/tests/unit/
+!/tests/fixtures/
+/tests/fixtures/*
+!/tests/fixtures/main.dart
+!/tests/run.py
+!/tests/TESTING.md
 
 # Local research notes and validation material.
 /local/

@@ -145,9 +145,13 @@ macOS Dart 3.11.5 的一次验收在 `00f61e44` 发现字面量和 XREF 的行�
 
 仓库还保留 Ghidra 模板的[帮助目录](../src/main/help/help/TOC_Source.xml)和[占位主题](../src/main/help/help/topics/ghidart/help.html)。[插件描述模板](../src/main/resources/META-INF/plugin.xml)、[模板图标](../src/main/resources/META-INF/pluginIcon.svg)和[图片占位说明](../src/main/resources/images/README.txt)被构建排除。当前菜单和字段的运行入口在上面的 `DartViewsPlugin`。 [语言资源目录说明](../data/README.txt) · [测试目录占位说明](../src/test/java/README.test.txt)
 
+回归用例从[测试说明](../tests/TESTING.md)进入。改动导入条件时，先用 [CodeIndexTest](../tests/unit/CodeIndexTest.java) 检查地址范围和文件身份。要判断问题出在机器码分析还是快照解析，可以用 [VerifyDartTaskFlow](../tests/headless/VerifyDartTaskFlow.java) 和 [VerifyDartObjectChain](../tests/headless/VerifyDartObjectChain.java) 直接构造 ARM64 函数及最少的对象记录。这样即使手头没有原应用，也可以复现字段、调用和失效处理的问题。
+
+同一个函数在两种导入顺序下结果不同，再用 [Dart 样例](../tests/fixtures/main.dart) 和 [VerifyExportObjects](../tests/headless/VerifyExportObjects.java) 对照。只在打开文件时出错，则查 [VerifyDartStartup](../tests/headless/VerifyDartStartup.java) 读到的发布状态。它们都由 [run.py](../tests/run.py) 启动，日志在 `build/headless/`。如果脚本没有执行到末尾，即便 Ghidra 进程返回成功，测试也会失败。
+
 | 操作 | 先看哪里 |
 | --- | --- |
-| 编译、打包或发布 ZIP | [release.yml](../.github/workflows/release.yml) 按发布基线选择 Ghidra 发行版，PR 和主分支构建做编译及打包检查，符合规则的 tag push 发布 ZIP。手动运行可选 `latest` 或指定 Ghidra tag。打包成功只说明这个构建通过；要比较分析结果，走本地语义验收。 |
+| 编译、打包或发布 ZIP | [release.yml](../.github/workflows/release.yml) 按发布基线选择 Ghidra 发行版，PR 和主分支构建运行 `check` 并检查发布包，符合规则的 tag push 发布 ZIP。手动运行可选 `latest` 或指定 Ghidra tag。公开测试只依赖合成输入。检查真实快照和导出时使用本地回归。 |
 | 确认下一个 Dart stable | [upstream-watch.yml](../.github/workflows/upstream-watch.yml) 定时或手动执行 [watch-dart.cjs](../.github/scripts/watch-dart.cjs)，查询官方稳定版元数据并维护一个跟踪 Issue。验证了新版本后才更新 [compatibility.json](../.github/compatibility.json)，同时记录样本证据和范围。这个基线驱动监控和默认构建，真实覆盖要看各类验收。工作流不下载 SDK、不处理 beta/dev，也不调用付费 Agent。 |
 | 排查 Issue 为什么被提醒或标记 | 先读 [Bug 表单](../.github/ISSUE_TEMPLATE/bug.yml) 或[二进制分析支持表单](../.github/ISSUE_TEMPLATE/analysis-support.yml)，再看 [issue-check.yml](../.github/workflows/issue-check.yml) 怎样取最新正文，[check-issue.cjs](../.github/scripts/check-issue.cjs) 怎样检查复现资料。[功能建议表单](../.github/ISSUE_TEMPLATE/feature.yml)和一般问题不要求提交样本；[表单配置](../.github/ISSUE_TEMPLATE/config.yml)也允许空白 Issue。缺资料只提醒并作临时标记，补齐后复查。[labels.yml](../.github/workflows/labels.yml) 仅创建缺失标签。 |
 | 维护 GitHub Actions 依赖 | [dependabot.yml](../.github/dependabot.yml) 将 Actions 更新合并提交，便于一起查构建和发布行为。 |

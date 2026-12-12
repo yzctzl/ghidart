@@ -172,3 +172,33 @@ tasks.register('installExtension') {
         logger.lifecycle('Installed ghidart. Restart an existing Ghidra session to load this version.')
     }
 }
+
+// Run the packaged extension in an isolated headless profile. Only the synthetic
+// suite belongs to check. Real binaries and their exports stay outside Git.
+['integrationTest', 'regressionTest', 'compatibilityTest'].each { suite ->
+    tasks.register(suite, Exec) {
+        group = 'verification'
+        dependsOn tasks.named('buildExtension')
+        doFirst {
+            commandLine 'python3', 'tests/run.py', ghidraInstallDir,
+                tasks.named('buildExtension').get().archiveFile.get().asFile, suite
+            if (suite != 'integrationTest') {
+                def manifest = file(findProperty(suite + 'Inputs') ?: "local/${suite}.json")
+                def inputs = new groovy.json.JsonSlurper().parse(manifest)
+                if (!inputs) throw new GradleException("No test inputs in ${manifest}")
+                args inputs
+            }
+        }
+    }
+}
+
+tasks.named('check') { dependsOn 'integrationTest' }
+
+// Java source launcher, using the same Gson as Ghidra. No test framework download.
+tasks.register('testCodeIndex', JavaExec) {
+    group = 'verification'
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = file('tests/unit/CodeIndexTest.java').absolutePath
+}
+tasks.named('test') { dependsOn 'testCodeIndex' }

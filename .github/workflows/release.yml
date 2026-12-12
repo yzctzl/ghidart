@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'src/**'
+      - 'tests/**'
       - 'data/**'
       - '*.gradle'
       - 'gradle/**'
@@ -115,8 +116,8 @@ jobs:
         run: |
           node --check .github/scripts/watch-dart.cjs
           node --check .github/scripts/check-issue.cjs
-      - name: Build extension
-        run: '"$GRADLE_BINARY" --no-daemon buildExtension'
+      - name: Build and test extension
+        run: '"$GRADLE_BINARY" --no-daemon check buildExtension'
       - name: Verify extension archive
         run: |
           python3 - <<'PYTHON'

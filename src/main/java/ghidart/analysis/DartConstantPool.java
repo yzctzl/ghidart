@@ -89,14 +89,8 @@ public final class DartConstantPool extends ConstantPool {
       if (!(data.getValue() instanceof String text)) {
         return new Evidence(slot, null, "The character data has no decodable String value.");
       }
-      // Native CPOOL prints NUL-terminated UTF-8. Preserve explicit-length data
-      // for embedded NULs and unpaired UTF-16 units instead of silently truncating.
-      if (text.indexOf(0) >= 0) return new Evidence(slot, null,
-          "Embedded NUL: kept as explicit-length data; native String literals would truncate it.");
-      if (!java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(text)) {
-        return new Evidence(slot, null,
-            "Unpaired UTF-16 units: kept as raw character data to preserve the exact value.");
-      }
+      var problem = literalProblem(text);
+      if (problem != null) return new Evidence(slot, null, problem);
       value = text;
     }
     return new Evidence(slot, value, value == null
@@ -108,11 +102,22 @@ public final class DartConstantPool extends ConstantPool {
     // Only recognize a stable String from the typed export. Its value can be
     // known even when no unique position for the characters exists in the file.
     String value = ghidart.importer.B4aFacts.exportedString(program, slot, true);
-    if (value == null || value.indexOf(0) >= 0
-        || !java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(value)) {
-      return new Evidence(slot, null, "No stable native String literal can be substituted for this slot.");
+    if (value == null) return new Evidence(slot, null, "No stable exported String for this slot.");
+    var problem = literalProblem(value);
+    return problem == null
+        ? new Evidence(slot, value, "Stable tagged String from the matching b4a export.")
+        : new Evidence(slot, null, problem);
+  }
+
+  // Native CPOOL prints NUL-terminated UTF-8, regardless of the source of the text.
+  private static String literalProblem(String text) {
+    if (text.indexOf(0) >= 0) {
+      return "Embedded NUL: kept as explicit-length data; native String literals would truncate it.";
     }
-    return new Evidence(slot, value, "Stable tagged String from the matching b4a export.");
+    if (!java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(text)) {
+      return "Unpaired UTF-16 units: kept as raw character data to preserve the exact value.";
+    }
+    return null;
   }
 
   @Override

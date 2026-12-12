@@ -6,7 +6,6 @@ import com.google.gson.JsonParser;
 import docking.ActionContext;
 import docking.action.DockingAction;
 import docking.action.MenuData;
-import ghidart.analysis.DartStartupAnalyzer;
 import ghidart.analysis.DartAnalysisTasks;
 import ghidart.analysis.DartAnalysisTasks.Task;
 import ghidart.analysis.DartValueAnalyzer;
@@ -183,52 +182,8 @@ public final class DartViewsPlugin extends ProgramPlugin {
 
   /** Report persisted evidence, not an inferred percentage of analysis completion. */
   private void showStatus() {
-    for (String line : analysisStatus(currentProgram,
+    for (String line : DartAnalysisTasks.analysisStatus(currentProgram,
         currentLocation == null ? null : currentLocation.getAddress())) print(line);
-  }
-
-  static java.util.List<String> analysisStatus(Program program, Address location) {
-    var lines = new java.util.ArrayList<String>();
-    var properties = program.getUsrPropertyManager();
-    lines.add("Dart analysis — " + program.getDomainFile().getPathname());
-    lines.add("Language: " + program.getLanguageID() + " " + program.getLanguage().getVersion()
-        + "." + program.getLanguage().getMinorVersion() + "; compiler: " + program.getCompilerSpec().getCompilerSpecID());
-    for (String[] entry : new String[][] {
-        {"L1 boundary records", "ghidart.L1.functions"},
-        {"L2 object/slot records", ghidart.snapshot.DartObjectGraph.FACTS},
-        {"b4a retained records", B4aFacts.FACTS},
-        {"b4a Code owner records", B4aFacts.CODE_FACTS},
-        {"Function records (including summaries)", DartValueAnalyzer.PROPERTY}}) {
-      var map = properties.getStringPropertyMap(entry[1]);
-      lines.add(entry[0] + ": " + (map == null ? "not present" : map.getSize()));
-    }
-    String startup = DartStartupAnalyzer.status(program);
-    if (!startup.isEmpty()) lines.add("Automatic boundary source: " + startup);
-    String status = program.getOptions("ghidart.L2").getString("L2.status", "not run");
-    lines.add("Latest L2 attempt: " + status + ". Existing records may predate this attempt.");
-    var function = location == null ? null
-        : program.getFunctionManager().getFunctionContaining(location);
-    if (function != null) {
-      lines.add("Current function: " + function.getName(true) + " @ " + function.getEntryPoint());
-      String scope = DartNamespaces.scopeDescription(function);
-      if (!scope.isEmpty()) lines.add(scope);
-      lines.addAll(ghidart.snapshot.DartProgramFacts.functionIssues(program, function));
-      lines.add("Physical prototype (" + function.getSignatureSource() + "): " + function.getPrototypeString(false, false));
-      lines.add(DartValueAnalyzer.savedValues(program, function).status().description);
-      if (function.getTags().stream().anyMatch(tag -> tag.getName().equals("Dart: incomplete CFG"))) {
-        lines.add("Incomplete CFG: resolve the unknown flow before relying on inferred parameters.");
-      }
-    }
-    if (B4aFacts.isImported(program)) {
-      lines.add("b4a supplies imported semantics; Analyze Program also attempts the complementary snapshot graph.");
-    } else if (properties.getStringPropertyMap(ghidart.snapshot.DartObjectGraph.FACTS) == null) {
-      lines.add("Next: Dart > Analyze Program to import matching b4a information and read a supported snapshot.");
-    }
-    lines.add("Open the Decompiler on a function. For deeper ABI and type recovery, "
-        + "use Dart > Analyze Functions; an empty selection means the current function, not the whole App.");
-    lines.add("Browse: Namespaces for declarations; Library > PP / THR for instruction uses; "
-        + "Defined Strings for characters; Dart > Browse Dart Records for relationships.");
-    return java.util.List.copyOf(lines);
   }
 
   private LinkedHashSet<Address> locations() {

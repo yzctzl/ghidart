@@ -94,17 +94,46 @@ public final class DartSnapshotAnalyzer {
     }
   }
 
-  /** Run as the snapshot stage of startup, using the coordinator's log. */
+  /** Keep the standalone stage usable without the startup coordinator. */
   public boolean analyze(Program program, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
+    var result = publishSnapshot(program, monitor, log);
+    result.recoverMissing(program, monitor, log);
+    return result.accepted();
+  }
+
+  /** Return only the uncovered range. Do not retain decoded clusters while importing b4a. */
+  public record Publication(boolean accepted, AddressSetView missing) {
+    public void recoverMissing(Program program, TaskMonitor monitor, MessageLog log)
+        throws CancelledException {
+      if (missing.isEmpty()) return;
+      if (ghidart.importer.B4aFacts.isImported(program)) {
+        log.appendMsg("Dart AOT Objects", "Preserved imported b4a boundaries.");
+        return;
+      }
+      log.appendMsg("Dart AOT Objects", "Running bounded L1 in the unpublished instruction image.");
+      int tx = program.startTransaction("Recover missing Dart boundaries");
+      boolean commit = false;
+      try {
+        DartFunctionAnalyzer.recover(program, new AddressSet(), missing, true, monitor, log);
+        monitor.checkCancelled();
+        commit = true;
+      } finally {
+        program.endTransaction(tx, commit);
+      }
+    }
+  }
+
+  public Publication publishSnapshot(Program program, TaskMonitor monitor, MessageLog log)
+      throws CancelledException {
+    var missing = new AddressSet();
     try {
       Recovery recovery = DartLoadingUnits.isUnit(program, parentFile)
           ? new Recovery(DartLoadingUnits.read(program, parentFile, monitor), "")
           : readForPublication(program, monitor);
       List<Snapshot> snapshots = recovery.snapshots();
       if (snapshots.isEmpty()) {
-        recoverL1(program, "UNAVAILABLE", "No mapped AOT snapshot symbols", monitor, log);
-        return true;
+        return unavailable(program, "UNAVAILABLE", "No mapped AOT snapshot symbols", monitor, log);
       }
       // Cluster decoding, reference bounds and image ranges are checked before the
       // transaction. No weak caches or partial Results escape this pass.
@@ -129,7 +158,7 @@ public final class DartSnapshotAnalyzer {
           options.removeOption("L2.recovery.error");
         } else {
           options.setString("L2.recovery.error", recovery.failure());
-          logRecovery(program, snapshots, recovery.failure(), monitor, log);
+          missing = unpublishedRange(program, snapshots, recovery.failure(), log);
         }
         graph.flush();
         monitor.checkCancelled();
@@ -137,11 +166,10 @@ public final class DartSnapshotAnalyzer {
       } finally {
         program.endTransaction(transaction, commit);
       }
-      return true;
+      return new Publication(true, missing);
     } catch (IOException | IllegalArgumentException | MemoryAccessException e) {
       monitor.checkCancelled();
-      recoverL1(program, "REJECTED", "L2 rejected: " + e.getMessage(), monitor, log);
-      return false;
+      return unavailable(program, "REJECTED", "L2 rejected: " + e.getMessage(), monitor, log);
     }
   }
 
@@ -149,7 +177,7 @@ public final class DartSnapshotAnalyzer {
    * Own the transaction as well as the publication path: direct scripts and
    * independent ProgramDB callers need not already have an analysis transaction.
    */
-  private static void recoverL1(Program program, String status, String reason,
+  private static Publication unavailable(Program program, String status, String reason,
       TaskMonitor monitor, MessageLog log) throws CancelledException {
     int transaction = program.startTransaction("Coordinate Dart L1 recovery");
     boolean commit = false;
@@ -157,18 +185,11 @@ public final class DartSnapshotAnalyzer {
       program.getOptions(OWNER).setString("L2.status", status);
       boolean published = java.util.Arrays.stream(program.getMemory().getBlocks())
           .anyMatch(block -> block.getName().startsWith("DartObjects_"));
-      var managed = findManagedExecutableRange(program);
-      if (published || ghidart.importer.B4aFacts.isImported(program)) {
-        log.appendMsg("Dart AOT Objects", reason
-            + "; existing imported generation preserved; automatic boundary recovery was not run.");
-      } else if (!managed.isEmpty()) {
-        log.appendMsg("Dart AOT Objects", reason + "; running L1 recovery in bounded instruction image.");
-        DartFunctionAnalyzer.recover(program, new AddressSet(), managed, true, monitor, log);
-      } else {
-        log.appendMsg("Dart AOT Objects", reason + "; select managed code region for L1 recovery.");
-      }
+      var missing = published ? new AddressSet() : findManagedExecutableRange(program);
+      log.appendMsg("Dart AOT Objects", reason + (published ? "; existing snapshot preserved." : ""));
       monitor.checkCancelled();
       commit = true;
+      return new Publication(!status.equals("REJECTED"), missing);
     } finally {
       program.endTransaction(transaction, commit);
     }
@@ -243,15 +264,14 @@ public final class DartSnapshotAnalyzer {
   }
 
   /** L1 may cover the rejected scope, never replace the retained L2 scope. */
-  private static void logRecovery(Program program, List<Snapshot> retained, String reason,
-      TaskMonitor monitor, MessageLog log)
-      throws CancelledException {
+  private static AddressSet unpublishedRange(Program program, List<Snapshot> retained,
+      String reason, MessageLog log) {
     log.appendMsg("Dart AOT Objects", "L2 partial: independent VM facts retained; " + reason);
     if (program.getMemory().getBlock("DartObjects_isolate") != null
         && program.getOptions(OWNER).contains(OWNER + ".isolate")) {
       log.appendMsg("Dart AOT Objects",
           "Existing isolate generation preserved; automatic L1 recovery was not run.");
-      return;
+      return new AddressSet();
     }
     var remaining = findManagedExecutableRange(program);
     for (var snapshot : retained) {
@@ -259,10 +279,7 @@ public final class DartSnapshotAnalyzer {
           .mapToLong(range -> range.pcOffset + range.size).max().orElse(0);
       if (end > 0) remaining.delete(snapshot.instructions(), snapshot.instructions().add(end - 1));
     }
-    if (!remaining.isEmpty()) {
-      log.appendMsg("Dart AOT Objects", "Running bounded L1 only in the unpublished instruction image.");
-      DartFunctionAnalyzer.recover(program, new AddressSet(), remaining, true, monitor, log);
-    }
+    return remaining;
   }
 
   static List<Snapshot> read(Program program, TaskMonitor monitor)

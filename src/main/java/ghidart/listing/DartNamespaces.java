@@ -55,7 +55,7 @@ public final class DartNamespaces {
   }
 
   /** Explain missing ownership separately from a retained library with no URI. */
-  static String scopeDescription(ghidra.program.model.listing.Function function) {
+  public static String scopeDescription(ghidra.program.model.listing.Function function) {
     if (function == null) return "";
     Namespace owner = function.getParentNamespace();
     if (unresolvedScope(owner, owner.getName())) {

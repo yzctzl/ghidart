@@ -22,7 +22,7 @@ public final class DartStartupAnalyzer extends AbstractAnalyzer {
   private static final int PIPELINE_VERSION = 1;
 
   public DartStartupAnalyzer() {
-    super(NAME, "Import matching b4a information, complement it with snapshot objects, and recover missing boundaries.",
+    super(NAME, "Read snapshot objects, add matching b4a information and recover missing boundaries.",
         AnalyzerType.BYTE_ANALYZER);
     setPriority(AnalysisPriority.DISASSEMBLY.before().before().before().before());
     setDefaultEnablement(true);
@@ -46,11 +46,19 @@ public final class DartStartupAnalyzer extends AbstractAnalyzer {
   }
 
   public static boolean hasResults(Program program) {
+    return !sources(program).isEmpty();
+  }
+
+  /** Recompute after manual stages too. An empty property map proves nothing. */
+  public static String sources(Program program) {
     var properties = program.getUsrPropertyManager();
+    var objects = properties.getStringPropertyMap(ghidart.snapshot.DartObjectGraph.FACTS);
     var l1 = properties.getStringPropertyMap("ghidart.L1.functions");
-    return B4aFacts.isImported(program)
-        || properties.getStringPropertyMap(ghidart.snapshot.DartObjectGraph.FACTS) != null
-        || l1 != null && l1.getSize() != 0;
+    var sources = new java.util.ArrayList<String>();
+    if (objects != null && objects.getSize() > 0) sources.add("L2");
+    if (B4aFacts.isImported(program)) sources.add("L3");
+    if (l1 != null && l1.getSize() > 0) sources.add("L1");
+    return String.join(" + ", sources);
   }
 
   public static String status(Program program) {
@@ -75,22 +83,18 @@ public final class DartStartupAnalyzer extends AbstractAnalyzer {
     b4a.optionsChanged(options, program);
     try (var output = new DartAnalysisLog(program, log)) {
       var messages = output.messages();
-      boolean imported = b4a.importSidecar(program, monitor, messages, false);
-      var transaction = program.getCurrentTransactionInfo();
-      if (program.hasTerminatedTransaction() || transaction != null
-          && transaction.getStatus() == TransactionInfo.Status.NOT_DONE_BUT_ABORTED) {
-        messages.appendMsg(NAME, "Publication rolled back; no further stages were run. Retry Analyze Program.");
-        return false;
-      }
       var snapshot = new DartSnapshotAnalyzer();
       snapshot.optionsChanged(options, program);
       monitor.setMessage("Reading Dart AOT snapshot");
-      snapshot.analyze(program, monitor, messages);
+      var result = snapshot.publishSnapshot(program, monitor, messages);
+      if (aborted(program, messages)) return false;
       monitor.checkCancelled();
-      var properties = program.getUsrPropertyManager();
-      boolean objects = properties.getStringPropertyMap(ghidart.snapshot.DartObjectGraph.FACTS) != null;
-      String source = imported || B4aFacts.isImported(program)
-          ? (objects ? "L3 + L2" : "L3") : objects ? "L2" : hasResults(program) ? "L1" : "";
+      b4a.importSidecar(program, monitor, messages, false);
+      if (aborted(program, messages)) return false;
+      monitor.checkCancelled();
+      result.recoverMissing(program, monitor, messages);
+      monitor.checkCancelled();
+      String source = sources(program);
       if (source.isEmpty()) {
         messages.appendMsg(NAME, "No Dart function ranges recovered. Use Advanced > Recover Functions from Machine Code with a confirmed code region.");
         return false;
@@ -101,5 +105,13 @@ public final class DartStartupAnalyzer extends AbstractAnalyzer {
       messages.appendMsg(NAME, "Program materials available: " + source + ". Function analysis remains on demand.");
       return true;
     }
+  }
+
+  private static boolean aborted(Program program, MessageLog log) {
+    var tx = program.getCurrentTransactionInfo();
+    if (!program.hasTerminatedTransaction() && (tx == null
+        || tx.getStatus() != TransactionInfo.Status.NOT_DONE_BUT_ABORTED)) return false;
+    log.appendMsg(NAME, "Publication rolled back. Retry Analyze Program.");
+    return true;
   }
 }

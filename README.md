@@ -31,9 +31,9 @@ Install the ZIP from `dist/`, or run `./gradlew --no-daemon installExtension` an
    base. For ELF with modified snapshot markers, select the Dart language manually
    in the standard ELF loader.
 2. Open the program in CodeBrowser and accept Ghidra's analysis prompt. Keep
-   **Dart Program Analysis** enabled. It imports a matching `b4a.json`, complements
-   it with snapshot objects, and uses bounded machine-code recovery when reliable
-   boundaries are unavailable. **Dart Native Stack** and **Dart Native References**
+   **Dart Program Analysis** enabled. It reads snapshot objects and boundaries first.
+   A matching `b4a.json` adds names and layouts and can supply boundaries even
+   if decoding fails. Without either source it scans only a known Dart code range. **Dart Native Stack** and **Dart Native References**
    handle native functions separately. Check **Dart → Analysis Status** and Console.
 3. Open the Decompiler on a function. Use **Dart → Analyze Functions…** for deeper
    ABI and value recovery. Without a selection it targets the current function;

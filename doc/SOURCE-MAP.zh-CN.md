@@ -38,7 +38,7 @@ Ghidra 里的函数名、调用参数和字符串可以出现在同一段伪代�
 
 ## 2. 没找到函数，或者入口落在另一个函数中
 
-打开后没有看到函数，先在 Console 和 **Dart → Analysis Status** 查实际走了哪条路径。[DartStartupAnalyzer](../src/main/java/ghidart/analysis/DartStartupAnalyzer.java) 是唯一的 Dart 程序级自动分析器，由 Ghidra 的分析开关控制；它先导入匹配的 b4a，再读取快照补充对象，缺少边界时协调 L1。[DartViewsPlugin](../src/main/java/ghidart/listing/DartViewsPlugin.java) 负责菜单和 Listing 字段，不再在激活程序时另行排队。Dart 菜单使用 [DartAnalysisDialog](../src/main/java/ghidart/listing/DartAnalysisDialog.java) 及 [DartAnalysisTasks](../src/main/java/ghidart/analysis/DartAnalysisTasks.java)：对话框收集设置和范围，插件把任务交给 Ghidra 后台线程，`DartAnalysisTasks.run` 负责执行。要核对设置有没有生效，先到 [DartOptions](../src/main/java/ghidart/analysis/DartOptions.java) 查选项名、函数配置和旧设置的迁移，再到具体分析器的 `optionsChanged` 看它读到了什么。手动程序任务检查并补齐阶段，自动调度则复用本轮已建立的结果。
+打开后没有看到函数，先在 Console 和 **Dart → Analysis Status** 查实际走了哪条路径。[DartStartupAnalyzer](../src/main/java/ghidart/analysis/DartStartupAnalyzer.java) 是唯一的 Dart 程序级自动分析器，由 Ghidra 的分析开关控制；它先调用 `publishSnapshot` 确认对象和范围，再尝试导入匹配的 b4a。只有两边都没有提供相应边界时，才调用 `recoverMissing` 对已确认的指令映像运行 L1。菜单和脚本都能用 `DartAnalysisTasks.analysisStatus(program, address)` 查询当前记录。手动导入可能改变当前记录，`DartStartupAnalyzer.status` 则保留上次程序任务成功时的来源。[DartViewsPlugin](../src/main/java/ghidart/listing/DartViewsPlugin.java) 负责菜单和 Listing 字段，不再在激活程序时另行排队。Dart 菜单使用 [DartAnalysisDialog](../src/main/java/ghidart/listing/DartAnalysisDialog.java) 及 [DartAnalysisTasks](../src/main/java/ghidart/analysis/DartAnalysisTasks.java)：对话框收集设置和范围，插件把任务交给 Ghidra 后台线程，`DartAnalysisTasks.run` 负责执行。要核对设置有没有生效，先到 [DartOptions](../src/main/java/ghidart/analysis/DartOptions.java) 查选项名、函数配置和旧设置的迁移，再到具体分析器的 `optionsChanged` 看它读到了什么。手动程序任务检查并补齐阶段，自动调度则复用本轮已建立的结果。
 
 | 眼下的情况 | 沿哪条路查 |
 | --- | --- |

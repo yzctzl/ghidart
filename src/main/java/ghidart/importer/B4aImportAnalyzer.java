@@ -1,4 +1,3 @@
-/** Prefer matching b4a data, enriched by L2 objects and independent L1 ABI analysis. */
 package ghidart.importer;
 
 import ghidart.analysis.DartAnalysisLog;
@@ -9,14 +8,13 @@ import ghidra.program.model.listing.Program;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 
-/** Imports a sidecar on request or as the first stage of Dart startup analysis. */
+/** Imports a sidecar on request or after snapshot publication. */
 public final class B4aImportAnalyzer {
   private final DartAotAnalyzer source = new DartAotAnalyzer();
 
   public String getName() { return "Dart b4a Import"; }
 
   public boolean getDefaultEnablement(Program program) {
-    // The startup analyzer chooses between L3 and L2.
     return false;
   }
 

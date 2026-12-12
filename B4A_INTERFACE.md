@@ -169,7 +169,7 @@ Ghidart reads `b4a.json` directly through **Dart b4a Import** (L3). It verifies
 original image identity and loaded RVA checks, applies Code boundaries, then streams
 semantic records into hierarchical library/class namespaces, raw layouts and Listing-only
 annotations. Full declarations and aliases are retained at real code addresses in
-`ghidart.b4a` properties; **Dart → Show Dart Records** displays them. L2/L3 share
+`ghidart.b4a` properties; **Dart → Browse Dart Records** displays them. L2/L3 share
 `Packages / SDK / App → URI path → class`; unresolved library origins use
 `Packages → UnknownSource`. Runtime helpers and unresolved ownership have separate roots.
 Serialized identities and pool relationships use a private bidirectional index, not
@@ -181,11 +181,11 @@ L2 reuses that global pool model when its identity is available. Model overlays 
 non-loaded and uninitialized; their coordinates are not runtime addresses. Native
 XREFs may target these named models, but not arbitrary serialized object identities.
 Descriptions appear in a Listing-only field, not in a synthetic text/zero memory image.
-L3 supplies preferred names and boundaries. A current export links proved global PP
+Startup reads L2 first. L3 adds names and missing boundaries. A current export links proved global PP
 accesses to structured values and exact file-backed character locations. Its class
 layouts and Code owner facts also feed **Dart Value Uses** for native decompilation.
-Optional L2 analysis decodes the serialized object graph and scoped identities,
-retaining L3 names and avoiding duplicate boundaries.
+The export can also stand alone when snapshot decoding is unavailable. Manual
+imports in either order preserve user edits and reuse existing function bodies.
 
 IL rows currently contain only `[start, end, kind, text]`, not structured operands
 or complete machine effects. Future semantic consumers need explicit inputs/outputs,

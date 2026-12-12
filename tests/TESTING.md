@@ -51,7 +51,12 @@ For `./gradlew compatibilityTest`, put a JSON array of standalone ARM64 binary
 paths in `local/compatibilityTest.json`. Use directories without sidecars.
 Include an early format, an obfuscated image, a current unknown-hash image and
 Mach-O. Each import must publish the isolate without partial recovery.
-This checks format acceptance, not equivalence of all recovered semantics.
+For Shorebird, keep two merged snapshots in the local matrix. One should
+have the SDK stub count and one a different count. Both observed 3.13.7
+variants end with a single 0x80 after dispatch. The startup check reads the
+API handles and global pool back from the database. Check the MERGED_ROOTS
+line for indexed stubs on the changed layout. This verifies alignment and
+publication, not the identity of individual stubs or deployed patch support.
 
 Run `./gradlew check regressionTest compatibilityTest` for a local release check.
 Open CodeBrowser separately to check menu placement, navigation and responsiveness.

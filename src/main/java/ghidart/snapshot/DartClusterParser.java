@@ -1361,10 +1361,15 @@ public final class DartClusterParser {
     }
     var refs = new java.util.LinkedHashMap<String, Integer>();
     var baseIdentities = new java.util.LinkedHashMap<String, Integer>();
-    for (var name : names) {
-      int ref = (int) s.readRef(profile.fillRefUnsigned);
-      if (ref == 0) throw new IOException("root references illegal snapshot identity 0");
-      refs.put(name.getAsString(), ref);
+    boolean merged = !header.isVm
+        && profile.codeFormat() == DartVersionProfile.CodeFormat.MERGED_TABLE;
+    for (int i = 0; i < names.size(); i++) {
+      String name = names.get(i).getAsString();
+      if (merged && name.startsWith("stub.")) {
+        i = readMergedStubs(s, names, i, clusters, profile, refs) - 1;
+        continue;
+      }
+      refs.put(name, (int) s.readRef(profile.fillRefUnsigned));
     }
     if (header.isVm) {
       // VM roots end with the stub Code table. SDKs can add stubs without
@@ -1484,12 +1489,48 @@ public final class DartClusterParser {
         }
       }
     }
+    // Both Shorebird 3.13.7 layouts append a single encoded zero after
+    // dispatch. Its purpose is unknown. Never skip arbitrary trailing data.
+    if (merged && dispatch.length > 0 && s.remaining() == 1 && data[s.position()] == (byte) 0x80) {
+      s.skip(1);
+    }
     int end = s.position();
     // Snapshot::SetupFromBuffer reports the serialized stream size, excluding
     // the separate aligned data image. No unread root bytes may be accepted.
     if (s.remaining() != 0) throw new IOException("unconsumed root data: " + s.remaining()
         + " bytes after " + profile.dartVersion + (header.isVm ? " VM" : " program"));
     return new RootData(refs, fields, shared, firstCode, dispatch, end, null, baseIdentities);
+  }
+
+  // ProgramSerializationRoots writes stub handles immediately before API
+  // handles. Forks can insert stubs anywhere, shifting every later root.
+  private static int readMergedStubs(DartStream s, com.google.gson.JsonArray names, int start,
+      List<ClusterMeta> clusters, DartVersionProfile profile, Map<String, Integer> refs)
+      throws IOException {
+    int end = start;
+    while (end < names.size() && names.get(end).getAsString().startsWith("stub.")) end++;
+    var code = clusters.stream().filter(c -> c.cid == profile.cids.code).findFirst()
+        .orElseThrow(() -> new IOException("missing stub Code cluster"));
+    var stubs = new ArrayList<Integer>();
+    int next = s.position();
+    int ref = (int) s.readRef(profile.fillRefUnsigned);
+    while (ref >= code.startRef && ref < code.stopRef) {
+      stubs.add(ref);
+      next = s.position();
+      ref = (int) s.readRef(profile.fillRefUnsigned);
+    }
+    if (stubs.isEmpty() || ref != refs.get("true_obj")
+        || s.readRef(profile.fillRefUnsigned) != refs.get("false_obj")
+        || s.readRef(profile.fillRefUnsigned) != refs.get("null_obj")) {
+      throw new IOException("invalid API handles after merged stub roots");
+    }
+    s.setPosition(next);
+    boolean knownCount = stubs.size() == end - start;
+    for (int i = 0; i < stubs.size(); i++) {
+      String key = knownCount ? names.get(start + i).getAsString() : "stub[" + i + "]";
+      refs.put(key, stubs.get(i));
+    }
+    return end;
   }
 
   /** SDK UnitDeserializationRoots: patch parent Code entries and global pool slots. */

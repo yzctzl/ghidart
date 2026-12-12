@@ -7,10 +7,12 @@ import docking.ActionContext;
 import docking.action.DockingAction;
 import docking.action.MenuData;
 import ghidart.analysis.DartStartupAnalyzer;
+import ghidart.analysis.DartAnalysisTasks;
+import ghidart.analysis.DartAnalysisTasks.Task;
 import ghidart.analysis.DartValueAnalyzer;
 import ghidart.datatype.DartLatin1DataType;
 import ghidart.datatype.DartUtf16DataType;
-import ghidart.importer.B4aImporter;
+import ghidart.importer.B4aFacts;
 import ghidra.app.CorePluginPackage;
 import ghidra.app.plugin.ProgramPlugin;
 import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
@@ -31,22 +33,22 @@ public final class DartViewsPlugin extends ProgramPlugin {
   public DartViewsPlugin(PluginTool tool) {
     super(tool);
     objects = new DartObjectProvider(tool, getName());
-    objects.setAnalyzeAction((program, address) -> openTask(DartAnalysisDialog.Task.FUNCTIONS,
+    objects.setAnalyzeAction((program, address) -> openTask(Task.FUNCTIONS,
         program, address, new ghidra.program.model.address.AddressSet()));
-    taskAction("Analyze Program...", DartAnalysisDialog.Task.PROGRAM);
-    taskAction("Analyze Functions...", DartAnalysisDialog.Task.FUNCTIONS);
+    taskAction("Analyze Program...", Task.PROGRAM);
+    taskAction("Analyze Functions...", Task.FUNCTIONS);
     action("Browse Dart Records", false, () -> {
       Address address = currentLocation == null ? currentProgram.getImageBase() : currentLocation.getAddress();
       objects.show(currentProgram, address);
     });
     action("Analysis Status", false, this::showStatus);
-    action("Settings...", false, () -> openTask(DartAnalysisDialog.Task.SETTINGS));
-    advanced("Import b4a Boundaries Only...", false, () -> openTask(DartAnalysisDialog.Task.BOUNDARIES));
-    advanced("Recover Functions from Machine Code...", true, () -> openTask(DartAnalysisDialog.Task.MACHINE));
+    action("Settings...", false, () -> openTask(Task.SETTINGS));
+    advanced("Import b4a Boundaries Only...", false, () -> openTask(Task.BOUNDARIES));
+    advanced("Recover Functions from Machine Code...", true, () -> openTask(Task.MACHINE));
     addAction("Import b4a Information...", new String[] {"Dart", "Advanced", "Program Stages", "Import b4a Information..."},
-        false, false, () -> openTask(DartAnalysisDialog.Task.B4A));
+        false, false, () -> openTask(Task.B4A));
     addAction("Refresh Snapshot Objects...", new String[] {"Dart", "Advanced", "Program Stages", "Refresh Snapshot Objects..."},
-        false, false, () -> openTask(DartAnalysisDialog.Task.SNAPSHOT));
+        false, false, () -> openTask(Task.SNAPSHOT));
     advanced("Print Diagnostics...", true, this::printDiagnostics);
   }
 
@@ -81,7 +83,7 @@ public final class DartViewsPlugin extends ProgramPlugin {
 
   private final java.util.Set<Program> running = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
-  private void taskAction(String name, DartAnalysisDialog.Task task) {
+  private void taskAction(String name, Task task) {
     action(name, false, () -> openTask(task));
   }
 
@@ -122,7 +124,7 @@ public final class DartViewsPlugin extends ProgramPlugin {
     tool.addAction(action);
   }
 
-  private void openTask(DartAnalysisDialog.Task task) {
+  private void openTask(Task task) {
     Program program = currentProgram;
     if (program == null) return;
     Address location = currentLocation == null ? null : currentLocation.getAddress();
@@ -131,7 +133,7 @@ public final class DartViewsPlugin extends ProgramPlugin {
     openTask(task, program, location, selection);
   }
 
-  private void openTask(DartAnalysisDialog.Task task, Program program, Address location,
+  private void openTask(Task task, Program program, Address location,
       ghidra.program.model.address.AddressSet selection) {
     if (running.contains(program)
         || AutoAnalysisManager.getAnalysisManager(program).isAnalyzing()) {
@@ -143,56 +145,29 @@ public final class DartViewsPlugin extends ProgramPlugin {
   }
 
   /** Execute an explicit task outside Swing's event thread. */
-  private void runTask(Program program, DartAnalysisDialog.Task task,
+  private void runTask(Program program, Task task,
       ghidra.program.model.address.AddressSet entries) {
     if (!running.add(program)) { print("Dart: this program already has a queued task."); return; }
-    print("Dart: queued " + DartAnalysisDialog.title(task) + (task == DartAnalysisDialog.Task.FUNCTIONS
+    print("Dart: queued " + task.title + (task == Task.FUNCTIONS
         ? " for " + entries.getNumAddresses() + " functions." : "."));
     tool.executeBackgroundCommand(new ghidra.framework.cmd.BackgroundCommand<Program>(
-        DartAnalysisDialog.title(task), true, true, false) {
+        task.title, true, true, false) {
       @Override public boolean applyTo(Program target, ghidra.util.task.TaskMonitor monitor) {
         var log = new ghidra.app.util.importer.MessageLog();
         try {
-          boolean ok;
-          switch (task) {
-            case PROGRAM -> ok = DartStartupAnalyzer.analyzeProgram(target, monitor, log);
-            case FUNCTIONS -> ok = ghidart.analysis.DartAnalysisTasks.analyzeFunctions(target, entries, monitor, log);
-            case B4A -> {
-              var importer = new ghidart.importer.B4aImportAnalyzer();
-              importer.optionsChanged(ghidart.analysis.DartAnalysisTasks.programOptions(target), target);
-              ok = importer.added(target, target.getMemory(), monitor, log);
-            }
-            case SNAPSHOT -> {
-              var snapshot = new ghidart.snapshot.DartSnapshotAnalyzer();
-              snapshot.optionsChanged(ghidart.analysis.DartAnalysisTasks.programOptions(target), target);
-              ok = snapshot.added(target, target.getMemory(), monitor, log);
-            }
-            case BOUNDARIES -> {
-              var boundaries = new ghidart.importer.DartAotAnalyzer();
-              boundaries.optionsChanged(ghidart.analysis.DartAnalysisTasks.programOptions(target), target);
-              ok = boundaries.added(target, target.getMemory(), monitor, log);
-            }
-            case MACHINE -> {
-              if (entries.isEmpty()) { print("Dart: select a confirmed executable code region first."); return false; }
-              var functions = new ghidart.analysis.DartFunctionAnalyzer();
-              functions.optionsChanged(target.getOptions(Program.ANALYSIS_PROPERTIES)
-                  .getOptions(functions.getName()), target);
-              ok = functions.added(target, entries, monitor, log);
-            }
-            default -> throw new IllegalStateException("Settings are not an analysis task");
-          }
+          boolean ok = DartAnalysisTasks.run(task, target, entries, monitor, log);
           if (log.hasMessages()) print(log.toString());
-          print("Dart: " + DartAnalysisDialog.title(task) + (ok ? " completed. See stage messages for reused, partial or skipped results."
+          print("Dart: " + task.title + (ok ? " completed. See stage messages for reused, partial or skipped results."
               : " did not complete; inspect the preceding messages."));
           ghidra.util.Swing.runLater(() -> {
             objects.refresh(target);
           });
           return ok;
         } catch (ghidra.util.exception.CancelledException e) {
-          print("Dart: " + DartAnalysisDialog.title(task) + " cancelled. Inspect Analysis Status before relying on partial results.");
+          print("Dart: " + task.title + " cancelled. Inspect Analysis Status before relying on partial results.");
           return false;
         } catch (RuntimeException e) {
-          print("Dart: " + DartAnalysisDialog.title(task) + " failed: " + e.getMessage());
+          print("Dart: " + task.title + " failed: " + e.getMessage());
           Msg.error(this, "Dart task failed", e);
           return false;
         } finally { running.remove(target); }
@@ -220,10 +195,10 @@ public final class DartViewsPlugin extends ProgramPlugin {
         + "." + program.getLanguage().getMinorVersion() + "; compiler: " + program.getCompilerSpec().getCompilerSpecID());
     for (String[] entry : new String[][] {
         {"L1 boundary records", "ghidart.L1.functions"},
-        {"L2 object/slot records", "ghidart.L2.objects.v1"},
-        {"b4a retained records", B4aImporter.FACTS},
-        {"b4a Code owner records", B4aImporter.CODE_FACTS},
-        {"Value-use function records", "ghidart.machineValueUses.v1"}}) {
+        {"L2 object/slot records", ghidart.snapshot.DartObjectGraph.FACTS},
+        {"b4a retained records", B4aFacts.FACTS},
+        {"b4a Code owner records", B4aFacts.CODE_FACTS},
+        {"Function records (including summaries)", DartValueAnalyzer.PROPERTY}}) {
       var map = properties.getStringPropertyMap(entry[1]);
       lines.add(entry[0] + ": " + (map == null ? "not present" : map.getSize()));
     }
@@ -239,15 +214,14 @@ public final class DartViewsPlugin extends ProgramPlugin {
       if (!scope.isEmpty()) lines.add(scope);
       lines.addAll(ghidart.snapshot.DartProgramFacts.functionIssues(program, function));
       lines.add("Physical prototype (" + function.getSignatureSource() + "): " + function.getPrototypeString(false, false));
-      var uses = properties.getStringPropertyMap("ghidart.machineValueUses.v1");
-      lines.add("Saved value analysis here: " + (uses != null && uses.hasProperty(function.getEntryPoint()) ? "present" : "not present"));
+      lines.add(DartValueAnalyzer.savedValues(program, function).status().description);
       if (function.getTags().stream().anyMatch(tag -> tag.getName().equals("Dart: incomplete CFG"))) {
         lines.add("Incomplete CFG: resolve the unknown flow before relying on inferred parameters.");
       }
     }
-    if (B4aImporter.isImported(program)) {
+    if (B4aFacts.isImported(program)) {
       lines.add("b4a supplies imported semantics; Analyze Program also attempts the complementary snapshot graph.");
-    } else if (properties.getStringPropertyMap("ghidart.L2.objects.v1") == null) {
+    } else if (properties.getStringPropertyMap(ghidart.snapshot.DartObjectGraph.FACTS) == null) {
       lines.add("Next: Dart > Analyze Program to import matching b4a information and read a supported snapshot.");
     }
     lines.add("Open the Decompiler on a function. For deeper ABI and type recovery, "
@@ -290,12 +264,12 @@ public final class DartViewsPlugin extends ProgramPlugin {
 
   private void showRecords() {
     boolean found = false;
-    var notes = currentProgram.getUsrPropertyManager().getStringPropertyMap(B4aImporter.ANNOTATIONS);
+    var notes = currentProgram.getUsrPropertyManager().getStringPropertyMap(B4aFacts.ANNOTATIONS);
     String note = notes == null ? null : notes.getString(currentLocation.getAddress());
     if (note != null) { print(note); found = true; }
     var json = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
     var addresses = locations();
-    for (String source : new String[] {"ghidart.L2.objects.v1", B4aImporter.FACTS}) {
+    for (String source : new String[] {ghidart.snapshot.DartObjectGraph.FACTS, B4aFacts.FACTS}) {
       var facts = currentProgram.getUsrPropertyManager().getStringPropertyMap(source);
       if (facts == null) continue;
       for (Address address : addresses) {
@@ -328,11 +302,12 @@ public final class DartViewsPlugin extends ProgramPlugin {
       print("Place the cursor inside a Dart function.");
       return;
     }
-    var uses = DartValueAnalyzer.uses(currentProgram, function);
+    var saved = DartValueAnalyzer.savedValues(currentProgram, function);
+    var uses = saved.uses();
     var objects = DartValueAnalyzer.objectUses(currentProgram, function);
-    var flows = DartValueAnalyzer.flows(currentProgram, function);
-    var calls = DartValueAnalyzer.callInputs(currentProgram, function);
-    var returns = DartValueAnalyzer.returnValues(currentProgram, function);
+    var flows = saved.flows();
+    var calls = saved.calls();
+    var returns = saved.returns();
     if (uses.isEmpty() && objects.isEmpty() && flows.isEmpty() && calls.isEmpty() && returns.isEmpty())
       print("No saved uses. Run Dart > Analyze Functions on this function.");
     for (var use : uses) {

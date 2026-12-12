@@ -13,6 +13,8 @@
 package ghidart.analysis;
 
 import com.google.gson.Gson;
+import ghidart.analysis.DartFunctionFacts.Link;
+import ghidart.snapshot.DartProgramFacts.Index;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.options.Options;
@@ -24,17 +26,11 @@ import ghidra.program.model.address.AddressOverflowException;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.listing.Function;
-import ghidra.program.model.listing.LocalVariableImpl;
 import ghidra.program.model.listing.Program;
-import ghidra.program.model.listing.VariableStorage;
 import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.pcode.Varnode;
-import ghidra.program.model.symbol.RefType;
-import ghidra.program.model.symbol.SourceType;
 import ghidra.util.exception.CancelledException;
-import ghidra.util.exception.DuplicateNameException;
-import ghidra.util.exception.InvalidInputException;
 import ghidra.util.task.TaskMonitor;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -47,17 +43,12 @@ import java.util.Set;
 
 /** Selected-function SSA uses, concrete references and validated Dart declaration uses. */
 public final class DartValueAnalyzer {
-  private static final String PROPERTY = "ghidart.machineValueUses.v1";
+  public static final String PROPERTY = DartFunctionFacts.PROPERTY;
   private static final Gson JSON = new Gson();
   private static final int ALTERNATIVES = 8;
-  private static final String HEAP_NAMES = "Name heap-base expressions";
-  private static final String POOL_NAMES = "Name L2 pool values";
   private boolean namePoolValues = true;
-  private static final String THREAD_NAMES = "Name THR values";
   private boolean nameThreadValues = true;
-  private static final String ABI_FIRST = "Recover ABI before value analysis";
   private boolean recoverAbi = true;
-  private static final String TIMEOUT = "Decompiler timeout (seconds)";
   private boolean nameHeapBases;
   private int timeoutSeconds = 20;
 
@@ -75,12 +66,25 @@ public final class DartValueAnalyzer {
    * input index when kind is call-argument, not a Dart logical parameter index.
    */
   public record ObjectUse(String site, String kind, String declaration, String value) {}
-  private static final String OBJECT_USES = "ghidart.L2.valueSemantics.v1";
 
   public static List<ObjectUse> objectUses(Program program, Function function) {
-    var property = program.getUsrPropertyManager().getStringPropertyMap(OBJECT_USES);
-    String json = property == null ? null : property.getString(function.getEntryPoint());
-    return json == null ? List.of() : List.of(JSON.fromJson(json, ObjectUse[].class));
+    return DartFunctionFacts.objectUses(program, function);
+  }
+
+  public enum ValueStatus {
+    NONE("No saved value evidence"), SUMMARY("Only call and return summaries"),
+    FULL("Full function analysis saved");
+
+    public final String description;
+    ValueStatus(String description) { this.description = description; }
+  }
+
+  /** Read all saved SSA values in one operation, without exposing ownership metadata. */
+  public record SavedValues(List<Use> uses, List<ValueFlow> flows, List<CallInput> calls,
+      List<ReturnValue> returns, ValueStatus status) {}
+
+  public static SavedValues savedValues(Program program, Function function) {
+    return DartFunctionFacts.values(program, function);
   }
 
   /** A stronger boundary invalidates prior SSA, not just its displayed count.
@@ -90,12 +94,8 @@ public final class DartValueAnalyzer {
   public static void invalidate(Program program, Function function) {
     DartTypeContracts.restore(function);
     clear(program, function);
-    var objects = program.getUsrPropertyManager().getStringPropertyMap(OBJECT_USES);
-    if (objects != null) objects.remove(function.getEntryPoint());
   }
 
-  private record Link(String from, String to, String kind) {}
-  private record Named(long symbol, String name, long type, long hash, int firstUse, String storage) {}
   /** A physical write and its SSA sources. Offsets are bytes from a proved
    * parameter, SSA local or THR table, not an inferred class layout. Width is
    * physical; sources describe value provenance, including truncation. GC may
@@ -108,8 +108,7 @@ public final class DartValueAnalyzer {
       List<ValueSource> sources) {}
 
   public static List<ValueFlow> flows(Program program, Function function) {
-    var facts = read(program, function);
-    return facts == null ? List.of() : facts.flows();
+    return savedValues(program, function).flows();
   }
 
   /** Physical SSA arguments, not inferred source-level Dart parameters.
@@ -124,8 +123,7 @@ public final class DartValueAnalyzer {
   }
 
   public static List<CallInput> callInputs(Program program, Function function) {
-    var facts = read(program, function);
-    return facts == null ? List.of() : facts.calls();
+    return savedValues(program, function).calls();
   }
 
   /** Physical returned SSA values, including branch alternatives. These are
@@ -162,11 +160,10 @@ public final class DartValueAnalyzer {
   }
 
   public static List<ReturnValue> returnValues(Program program, Function function) {
-    var facts = read(program, function);
-    return facts == null ? List.of() : facts.returns();
+    return savedValues(program, function).returns();
   }
 
-  private record Facts(List<Use> uses, List<Link> links, List<Named> names,
+  private record Facts(List<Use> uses, List<Link> links,
       List<ValueFlow> flows, List<CallInput> calls, List<ReturnValue> returns) {}
   private record Term(String origin, long value) {}
 
@@ -181,43 +178,30 @@ public final class DartValueAnalyzer {
   }
 
   public void registerOptions(Options options, Program program) {
-    options.registerOption(ABI_FIRST, true, null,
-        "Recover physical ABI first, then apply proved object types in call-graph order.");
-    options.registerOption(TIMEOUT, 20, null,
-        "Maximum native decompiler time per function (1–300 seconds). "
-            + "Timed-out functions are reported without inferred facts.");
-    options.registerOption(POOL_NAMES, true, null,
-        "Name unambiguous local pool loads using validated L2 slot references; does not fold snapshot values.");
-    options.registerOption(THREAD_NAMES, true, null,
-        "Name unambiguous THR loads from proved field references; no runtime values are assumed.");
-    options.registerOption(HEAP_NAMES, false, null,
-        "Name exact HBS << 32 expressions using native local symbols; no P-code replacement.");
+    DartOptions.registerValues(options);
   }
 
   public void optionsChanged(Options options, Program program) {
-    recoverAbi = options.getBoolean(ABI_FIRST, true);
-    nameHeapBases = options.getBoolean(HEAP_NAMES, false);
-    namePoolValues = options.getBoolean(POOL_NAMES, true);
-    nameThreadValues = options.getBoolean(THREAD_NAMES, true);
-    timeoutSeconds = Math.max(1, Math.min(300, options.getInt(TIMEOUT, 20)));
+    recoverAbi = options.getBoolean(DartOptions.ABI_FIRST, true);
+    nameHeapBases = options.getBoolean(DartOptions.HEAP_NAMES, false);
+    namePoolValues = options.getBoolean(DartOptions.POOL_NAMES, true);
+    nameThreadValues = options.getBoolean(DartOptions.THREAD_NAMES, true);
+    timeoutSeconds = DartOptions.timeout(options);
   }
 
   /** Read the saved use index; this does not trigger analysis or read a snapshot. */
   public static List<Use> uses(Program program, Function function) {
-    var facts = read(program, function);
-    return facts == null ? List.of() : List.copyOf(facts.uses());
+    return savedValues(program, function).uses();
   }
 
   public boolean added(Program program, AddressSetView entries, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
     try (var output = new DartAnalysisLog(program, log)) {
-      return analyze(program, entries, monitor, output.messages(), recoverAbi);
+      return analyze(program, entries, List.of(), monitor, output.messages());
     }
   }
 
-  /** Interactive preparation includes unprepared callees, while value analysis
-   * stays on the requested function. One Shot keeps its explicit selection.
-   */
+  /** Prepare nearby callees but only publish full analysis for the requested function. */
   public boolean analyzeFunction(Program program, Function function, TaskMonitor monitor,
       MessageLog log) throws CancelledException {
     return analyzeFunctions(program, new AddressSet(function.getEntryPoint()), monitor, log);
@@ -230,6 +214,7 @@ public final class DartValueAnalyzer {
       var messages = output.messages();
       var roots = new ArrayList<Function>();
       for (var address : selected.getAddresses(true)) {
+        monitor.checkCancelled();
         var function = program.getFunctionManager().getFunctionAt(address);
         if (function != null && !function.isExternal() && !function.isThunk()) roots.add(function);
       }
@@ -238,25 +223,61 @@ public final class DartValueAnalyzer {
         return false;
       }
       messages.appendMsg(getName(), "Requested functions: " + roots.size());
-      if (recoverAbi) {
-        var entries = new AddressSet();
-        for (var root : roots) entries.add(DartAbiAnalyzer.localCallGraph(program, root, monitor, messages));
-        var abi = new DartAbiAnalyzer();
-        abi.optionsChanged(DartAnalysisTasks.functionOptions(program), program);
-        if (!abi.added(program, entries, monitor, messages)) return false;
-      }
-      var prepared = new HashSet<Address>();
-      for (var root : roots) prepareReturnSummaries(program, root, prepared, monitor, messages);
-      return analyze(program, selected, monitor, messages, false);
+      return analyze(program, selected, roots, monitor, messages);
     }
+  }
+
+  // Script calls through added() request only the supplied entries. Interactive
+  // requests also prepare the bounded neighbourhood of each root. Both paths
+  // take a single snapshot of dispatch targets after ABI recovery.
+  private boolean analyze(Program program, AddressSetView entries, List<Function> roots,
+      TaskMonitor monitor, MessageLog log) throws CancelledException {
+    if (recoverAbi) {
+      var scope = roots.isEmpty() ? new AddressSet(entries) : new AddressSet();
+      for (var root : roots) {
+        scope.add(DartAbiAnalyzer.localCallGraph(program, root, monitor, log));
+      }
+      var abi = new DartAbiAnalyzer();
+      abi.optionsChanged(DartOptions.functionOptions(program), program);
+      if (!abi.added(program, scope, monitor, log)) return false;
+    }
+    var tables = Index.read(program, monitor);
+    if (!roots.isEmpty()) prepareReturnSummaries(program, roots, tables, monitor, log);
+    return analyzeSelected(program, entries, tables, monitor, log);
+  }
+
+  private static DecompInterface ssaDecompiler() {
+    var decompiler = new DecompInterface();
+    decompiler.toggleCCode(false);
+    decompiler.toggleSyntaxTree(true);
+    return decompiler;
   }
 
   /** Summaries share the fact store but do not create names, types or XREFs in
    * callees. Two levels/128 entries and a 30-second scheduling budget prevent
    * one interactive request from becoming a whole-application value analysis.
    */
-  private void prepareReturnSummaries(Program program, Function root, Set<Address> prepared, TaskMonitor monitor,
-      MessageLog log) throws CancelledException {
+  private void prepareReturnSummaries(Program program, List<Function> roots, Index tables,
+      TaskMonitor monitor, MessageLog log) throws CancelledException {
+    var prepared = new HashSet<Address>();
+    var decompiler = ssaDecompiler();
+    try {
+      if (!decompiler.openProgram(program)) {
+        log.appendMsg(getName(), "Return summaries unavailable: " + decompiler.getLastMessage());
+        return;
+      }
+      for (var root : roots) {
+        monitor.checkCancelled();
+        prepareRoot(program, root, prepared, decompiler, tables, monitor, log);
+      }
+    } finally {
+      decompiler.dispose();
+    }
+  }
+
+  private void prepareRoot(Program program, Function root, Set<Address> prepared,
+      DecompInterface decompiler, Index tables, TaskMonitor monitor, MessageLog log)
+      throws CancelledException {
     var functions = new LinkedHashMap<Address, Function>();
     functions.put(root.getEntryPoint(), root);
     var frontier = List.of(root);
@@ -273,26 +294,18 @@ public final class DartValueAnalyzer {
       }
       frontier = next;
     }
-    var tables = ghidart.snapshot.DartProgramFacts.Index.read(program, monitor);
-    var decompiler = new DecompInterface();
-    decompiler.toggleCCode(false);
-    decompiler.toggleSyntaxTree(true);
     int recovered = 0;
     int failed = 0;
     long started = System.nanoTime();
     try {
-      if (!decompiler.openProgram(program)) {
-        log.appendMsg(getName(), "Return summaries unavailable: " + decompiler.getLastMessage());
-        return;
-      }
       monitor.initialize(functions.size() - 1, "Preparing local call return summaries");
       for (var callee : functions.values()) {
         monitor.checkCancelled();
-        if (callee.equals(root) || !prepared.add(callee.getEntryPoint())) continue;
+        if (callee.equals(root) || prepared.contains(callee.getEntryPoint())) continue;
         if (System.nanoTime() - started > 30_000_000_000L) { bounded = true; break; }
+        prepared.add(callee.getEntryPoint());
         monitor.setMessage("Dart return summary at " + callee.getEntryPoint());
         monitor.increment();
-        var old = read(program, callee);
         var calls = List.<CallInput>of();
         var returns = List.<ReturnValue>of();
         if (!callee.getTags().stream().anyMatch(tag -> tag.getName().equals(DartFunctionAnalyzer.INCOMPLETE_TAG))) {
@@ -306,30 +319,19 @@ public final class DartValueAnalyzer {
           } else failed++;
         } else failed++;
         // A failed refresh must not leave the previous return proof available.
-        var property = program.getUsrPropertyManager().getStringPropertyMap(PROPERTY);
-        if (property == null) {
-          try { property = program.getUsrPropertyManager().createStringPropertyMap(PROPERTY); }
-          catch (DuplicateNameException e) { throw new IllegalStateException(e); }
-        }
-        property.add(callee.getEntryPoint(), JSON.toJson(old == null
-            ? new Facts(List.of(), List.of(), List.of(), List.of(), calls, returns)
-            : new Facts(old.uses(), old.links(), old.names(), old.flows(), calls, returns)));
+        DartFunctionFacts.saveSummary(program, callee, calls, returns);
       }
-    } finally { decompiler.dispose(); }
+    } finally {
+      decompiler.flushCache();
+    }
     log.appendMsg(getName(), recovered + " local return summaries prepared; " + failed
         + " unavailable." + (bounded ? " Scope/time limit reached; deeper returns remain unknown." : ""));
   }
 
-  private boolean analyze(Program program, AddressSetView entries, TaskMonitor monitor,
-      MessageLog log, boolean prepareAbi) throws CancelledException {
-    if (prepareAbi) {
-      var abi = new DartAbiAnalyzer();
-      abi.optionsChanged(DartAnalysisTasks.functionOptions(program), program);
-      if (!abi.added(program, entries, monitor, log)) return false;
-    }
-    var objects = DartObjectUses.read(program, monitor);
-    var tables = ghidart.snapshot.DartProgramFacts.Index.read(program, monitor);
-    var decompiler = new DecompInterface();
+  private boolean analyzeSelected(Program program, AddressSetView entries, Index tables,
+      TaskMonitor monitor, MessageLog log) throws CancelledException {
+    var objects = new DartObjectUses(program, DartObjectIndex.read(program, monitor));
+    var decompiler = ssaDecompiler();
     int functions = 0;
     int uses = 0;
     int links = 0;
@@ -340,10 +342,6 @@ public final class DartValueAnalyzer {
     int failed = 0;
     int timedOut = 0;
     long started = System.nanoTime();
-    // This analysis consumes HighFunction only. C token generation adds work
-    // and output transfer but contributes no value-use evidence.
-    decompiler.toggleCCode(false);
-    decompiler.toggleSyntaxTree(true);
     try {
       monitor.setMessage(getName() + ": counting selected functions");
       long total = 0;
@@ -380,8 +378,7 @@ public final class DartValueAnalyzer {
           }
           // Revoke old facts even if the new body cannot be decompiled. Never
           // delete a pre-existing or subsequently user-owned reference.
-          DartTypeContracts.restore(function);
-          clear(program, function);
+          invalidate(program, function);
           if (function.getTags().stream().anyMatch(t ->
               t.getName().equals(DartFunctionAnalyzer.INCOMPLETE_TAG))) {
             skipped++;
@@ -418,22 +415,21 @@ public final class DartValueAnalyzer {
               throw new IllegalStateException("Cannot publish indirect THR access", e);
             }
           }
-          links += save(program, function, new Facts(facts.uses(), semanticLinks, List.of(), facts.flows(), facts.calls(), facts.returns()));
-          var property = program.getUsrPropertyManager().getStringPropertyMap(OBJECT_USES);
-          if (property == null) {
-            try { property = program.getUsrPropertyManager().createStringPropertyMap(OBJECT_USES); }
-            catch (DuplicateNameException e) { throw new IllegalStateException(e); }
+          var high = result.getHighFunction();
+          try (var writer = new DartFunctionFacts(program, function)) {
+            links += writer.link(semanticLinks);
+            for (var name : semantics.names().entrySet()) {
+              writer.name(name.getKey(), name.getValue(), semantics.types().get(name.getKey()));
+            }
+            nativeTypes += DartTypeContracts.apply(function, high, semantics.types());
+            objectUses += semantics.uses().size();
+            if (nameHeapBases) nameHeapBases(program, function, high, writer, monitor);
+            if (namePoolValues || nameThreadValues) {
+              valueNames += DartPoolReferences.nameValues(program, function, high,
+                  namePoolValues, nameThreadValues, (value, name) -> writer.name(value, name, null), monitor);
+            }
+            writer.publish(facts.uses(), facts.flows(), facts.calls(), facts.returns(), semantics.uses());
           }
-          property.add(function.getEntryPoint(), JSON.toJson(semantics.uses()));
-          for (var name : semantics.names().entrySet()) {
-            nameExpression(program, function, result.getHighFunction(), name.getKey(),
-                name.getValue(), semantics.types().get(name.getKey()));
-          }
-          nativeTypes += DartTypeContracts.apply(function, result.getHighFunction(), semantics.types());
-          objectUses += semantics.uses().size();
-          if (nameHeapBases) nameHeapBases(program, function, result.getHighFunction(), monitor);
-          if (namePoolValues || nameThreadValues) valueNames += DartPoolReferences.nameValues(
-              program, function, result.getHighFunction(), namePoolValues, nameThreadValues, monitor);
           functions++;
           uses += facts.uses().size();
         } finally {
@@ -457,7 +453,7 @@ public final class DartValueAnalyzer {
   }
 
   private static Facts collect(Program program, Function function, HighFunction high,
-      TaskMonitor monitor, ghidart.snapshot.DartProgramFacts.Index tables) throws CancelledException {
+      TaskMonitor monitor, Index tables) throws CancelledException {
     var values = new Values(program, function, monitor, tables);
     var uses = new LinkedHashSet<Use>();
     var links = new LinkedHashSet<Link>();
@@ -537,7 +533,7 @@ public final class DartValueAnalyzer {
         }
       }
     }
-    return new Facts(List.copyOf(uses), List.copyOf(links), List.of(), List.copyOf(flows), List.copyOf(calls), List.copyOf(returns));
+    return new Facts(List.copyOf(uses), List.copyOf(links), List.copyOf(flows), List.copyOf(calls), List.copyOf(returns));
   }
 
   /** Follow definitions, not textual proximity. Unknown branches stay explicit;
@@ -792,7 +788,7 @@ public final class DartValueAnalyzer {
    * unique temporaries stay inline. Ambiguous or occupied storage is skipped.
    */
   private static void nameHeapBases(Program program, Function function, HighFunction high,
-      TaskMonitor monitor) throws CancelledException {
+      DartFunctionFacts writer, TaskMonitor monitor) throws CancelledException {
     var operations = high.getPcodeOps();
     while (operations.hasNext()) {
       monitor.checkCancelled();
@@ -806,79 +802,7 @@ public final class DartValueAnalyzer {
           || op.getInput(0).getSize() != 8
           || !op.getInput(0).getAddress().equals(program.getRegister("x28").getAddress())
           || !function.getBody().contains(op.getSeqnum().getTarget())) continue;
-      nameExpression(program, function, high, op.getOutput(), "heap_base");
-    }
-  }
-
-  /** An owned native display name; neither a value substitution nor a type claim. */
-  static boolean nameExpression(Program program, Function function, HighFunction high,
-      Varnode value, String preferred) {
-    return nameExpression(program, function, high, value, preferred, null);
-  }
-
-  /** An optional proved type is applied only when creating a new owned local. */
-  private static boolean nameExpression(Program program, Function function, HighFunction high,
-      Varnode value, String preferred, ghidra.program.model.data.DataType provedType) {
-    if (value == null || value.isInput() || (value.getSize() != 1 && value.getSize() != 2 && value.getSize() != 4 && value.getSize() != 8)
-        || value.getHigh() instanceof ghidra.program.model.pcode.HighParam
-        || value.getHigh() instanceof ghidra.program.model.pcode.HighGlobal) return false;
-    var facts = read(program, function);
-    if (facts == null) return false;
-    try {
-      var variable = value.getHigh();
-      if (variable == null) return false;
-      // Merged locals need a whole-variable type proof from DartObjectUses.
-      // A single load-site name alone must never name unrelated SSA definitions.
-      if (variable.getInstances().length != 1
-          && (provedType == null || variable.getSymbol() == null)) return false;
-      // Respect Ghidra's native storage. A register-backed implied expression
-      // (HighOther) can be made explicit at its defining instruction. Unique
-      // temporaries without a symbol are deliberately left inline: fabricating
-      // a hash local for them can save a name that never appears in the C view.
-      var symbol = variable.getSymbol();
-      VariableStorage storage;
-      ghidra.program.model.address.Address defined;
-      if (symbol != null) {
-        symbol.resolveStorage();
-        storage = symbol.getStorage();
-        defined = symbol.getPCAddress();
-      } else {
-        if (!value.isRegister() || value.getDef() == null) return false;
-        storage = new VariableStorage(program, value.getAddress(), value.getSize());
-        defined = value.getDef().getSeqnum().getTarget();
-      }
-      if (storage.isUnassignedStorage() || storage.size() != value.getSize()) return false;
-      for (var local : function.getLocalVariables()) {
-        if (local.getVariableStorage().equals(storage)) return false;
-      }
-      String name = preferred;
-      for (int suffix = 1; program.getSymbolTable().getVariableSymbol(name, function) != null;
-          suffix++) name = preferred + "_" + suffix;
-      int firstUse = defined == null ? 0 : (int) defined.subtract(function.getEntryPoint());
-      var type = provedType != null ? provedType
-          : value.getHigh() == null ? null : value.getHigh().getDataType();
-      if (type == null || type.getLength() != value.getSize()) {
-        type = ghidra.program.model.data.Undefined.getUndefinedDataType(value.getSize());
-      }
-      // Undefined locals remain implied expressions in native C even when a
-      // database name exists. For a named word load, expose its physical bits;
-      // signed operations still introduce their own casts. This is not an
-      // inferred Dart object type or a runtime value substitution.
-      if (value.getSize() == 8 && ghidra.program.model.data.Undefined.isUndefined(type)) {
-        type = ghidra.program.model.data.UnsignedLongLongDataType.dataType;
-      }
-      var local = function.addLocalVariable(new LocalVariableImpl(name, firstUse,
-          type, storage, program), SourceType.ANALYSIS);
-      var names = new ArrayList<Named>(facts.names());
-      names.add(new Named(local.getSymbol().getID(), name,
-          program.getDataTypeManager().getID(local.getDataType()),
-          storage.isHashStorage() ? storage.getFirstVarnode().getOffset() : 0, firstUse,
-          storage.getSerializationString()));
-      program.getUsrPropertyManager().getStringPropertyMap(PROPERTY).add(function.getEntryPoint(),
-          JSON.toJson(new Facts(facts.uses(), facts.links(), names, facts.flows(), facts.calls(), facts.returns())));
-      return true;
-    } catch (InvalidInputException | DuplicateNameException e) {
-      return false;
+      writer.name(op.getOutput(), "heap_base", null);
     }
   }
 
@@ -988,16 +912,6 @@ public final class DartValueAnalyzer {
     links.addAll(candidates);
   }
 
-  private static RefType referenceType(Link link) {
-    return switch (link.kind()) {
-      case "call" -> RefType.COMPUTED_CALL;
-      case "read" -> RefType.READ;
-      case "write" -> RefType.WRITE;
-      case "declaration" -> RefType.DATA;
-      default -> throw new IllegalStateException("Invalid machine-value reference kind");
-    };
-  }
-
   private static boolean knownFunctions(Program program, Set<Term> targets) {
     if (targets.isEmpty()) return false;
     for (var target : targets) {
@@ -1010,107 +924,8 @@ public final class DartValueAnalyzer {
     return true;
   }
 
-  private static Facts read(Program program, Function function) {
-    var property = program.getUsrPropertyManager().getStringPropertyMap(PROPERTY);
-    if (property == null || property.getString(function.getEntryPoint()) == null) return null;
-    var facts = JSON.fromJson(property.getString(function.getEntryPoint()), Facts.class);
-    if (facts == null || facts.uses() == null || facts.links() == null) {
-      throw new IllegalStateException("Invalid machine-value ownership at " + function.getEntryPoint());
-    }
-    var flows = facts.flows() == null ? List.<ValueFlow>of() : facts.flows();
-    var calls = facts.calls() == null ? List.<CallInput>of() : facts.calls();
-    if (facts.returns() == null) {
-      // Old records predate branch-alternative tracking. Do not silently give
-      // their sources the stronger meaning of a freshly analysed SSA value.
-      flows = flows.stream().map(flow -> new ValueFlow(flow.site(), flow.base(),
-          flow.offset(), flow.width(), possibleSources(flow.sources()))).toList();
-      calls = calls.stream().map(call -> new CallInput(call.site(), call.input(),
-          call.width(), call.expression(), possibleSources(call.sources()))).toList();
-    }
-    return new Facts(facts.uses(), facts.links(), facts.names() == null ? List.of() : facts.names(),
-        flows, calls, facts.returns() == null ? List.of() : facts.returns());
-  }
-
-  private static List<ValueSource> possibleSources(List<ValueSource> sources) {
-    return sources.stream().map(source -> new ValueSource(source.kind(), source.site(),
-        source.detail(), true)).toList();
-  }
-
   static void clear(Program program, Function function) {
-    var semantics = program.getUsrPropertyManager().getStringPropertyMap(OBJECT_USES);
-    if (semantics != null) semantics.remove(function.getEntryPoint());
-    var facts = read(program, function);
-    if (facts == null) return;
-    for (var owned : facts.names()) {
-      for (var local : function.getLocalVariables()) {
-        if (local.getSymbol().getID() == owned.symbol()
-            && local.getSymbol().getSource() == SourceType.ANALYSIS
-            && local.getName().equals(owned.name())
-            && program.getDataTypeManager().getID(local.getDataType()) == owned.type()
-            && local.getFirstUseOffset() == owned.firstUse()
-            && (owned.storage() != null
-                ? owned.storage().equals(local.getVariableStorage().getSerializationString())
-                : local.getVariableStorage().isHashStorage()
-                    && local.getFirstStorageVarnode().getOffset() == owned.hash())) {
-          function.removeVariable(local);
-        }
-      }
-    }
-    var addresses = program.getAddressFactory();
-    var references = program.getReferenceManager();
-    for (var link : facts.links()) {
-      Address from = addresses.getAddress(link.from());
-      Address to = addresses.getAddress(link.to());
-      if (ghidart.snapshot.DartObjectGraph.isIdentity(program, to)) {
-        ghidart.snapshot.DartObjectGraph.unlink(program, from, to, referenceType(link));
-      }
-      var reference = references.getReference(addresses.getAddress(link.from()),
-          addresses.getAddress(link.to()), -1);
-      if (reference != null && reference.getSource() == SourceType.ANALYSIS
-          && reference.getReferenceType().equals(referenceType(link))) {
-        references.delete(reference);
-      }
-    }
-    program.getUsrPropertyManager().getStringPropertyMap(PROPERTY).remove(function.getEntryPoint());
-  }
-
-  private static int save(Program program, Function function, Facts facts) {
-    var manager = program.getUsrPropertyManager();
-    var property = manager.getStringPropertyMap(PROPERTY);
-    if (property == null) {
-      try {
-        property = manager.createStringPropertyMap(PROPERTY);
-      } catch (DuplicateNameException e) {
-        throw new IllegalStateException(e);
-      }
-    }
-    var owned = new ArrayList<Link>();
-    property.add(function.getEntryPoint(), JSON.toJson(new Facts(facts.uses(), owned, List.of(), facts.flows(), facts.calls(), facts.returns())));
-    var references = program.getReferenceManager();
-    for (var link : facts.links()) {
-      Address from = program.getAddressFactory().getAddress(link.from());
-      Address to = program.getAddressFactory().getAddress(link.to());
-      if (ghidart.snapshot.DartObjectGraph.isIdentity(program, to)) {
-        boolean exists = ghidart.snapshot.DartObjectGraph.from(program, from).stream()
-            .anyMatch(edge -> edge.getToAddress().equals(to) && edge.getReferenceType() == referenceType(link));
-        if (!exists) {
-          ghidart.snapshot.DartObjectGraph.link(program, from, to, referenceType(link));
-          owned.add(link);
-          property.add(function.getEntryPoint(), JSON.toJson(new Facts(facts.uses(), owned, List.of(), facts.flows(), facts.calls(), facts.returns())));
-        }
-        continue;
-      }
-      boolean existing = false;
-      for (var reference : references.getReferencesFrom(from)) {
-        existing |= reference.getToAddress().equals(to);
-      }
-      if (existing) continue;
-      references.addMemoryReference(from, to, referenceType(link), SourceType.ANALYSIS, -1);
-      owned.add(link);
-      // Publish ownership after each change, including a partially cancelled run.
-      property.add(function.getEntryPoint(), JSON.toJson(new Facts(facts.uses(), owned, List.of(), facts.flows(), facts.calls(), facts.returns())));
-    }
-    return owned.size();
+    DartFunctionFacts.clear(program, function);
   }
 
   /** Evaluate the existing SSA graph, not instruction encodings or object layouts. */
@@ -1121,14 +936,14 @@ public final class DartValueAnalyzer {
     private final Map<Varnode, Set<Term>> cache = new HashMap<>();
     private final Set<Varnode> pending = new HashSet<>();
 
-    private final ghidart.snapshot.DartProgramFacts.Index tables;
+    private final Index tables;
 
     Values(Program program, Function function, TaskMonitor monitor) {
       this(program, function, monitor, null);
     }
 
     Values(Program program, Function function, TaskMonitor monitor,
-        ghidart.snapshot.DartProgramFacts.Index tables) {
+        Index tables) {
       this.program = program;
       this.function = function;
       this.monitor = monitor;

@@ -2,7 +2,7 @@ package ghidart.snapshot;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import ghidart.importer.B4aImporter;
+import ghidart.importer.B4aFacts;
 import ghidart.listing.DartSlotViews;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Program;
@@ -28,8 +28,24 @@ public final class DartProgramFacts {
   /** Resolve semantic labels only for displayed rows. A shared object can have
    * hundreds of thousands of users; listing its edges must not decode each one.
    */
-  public record Relation(String role, Address target, DartObjectGraph.Link edge) {
-    public Relation(String role, Address target) { this(role, target, null); }
+  public record Relation(String role, Address target, DartObjectGraph.Link edge,
+      RelationKind kind, boolean alsoWrites) {
+    public Relation(String role, Address target) {
+      this(role, target, null, RelationKind.OBJECT, false);
+    }
+
+    public Relation(String role, Address target, DartObjectGraph.Link edge) {
+      this(role, target, edge, edge == null ? null : edge.getReferenceType());
+    }
+
+    private Relation(String role, Address target, DartObjectGraph.Link edge,
+        ghidra.program.model.symbol.RefType type) {
+      this(role, target, edge, category(type), type != null && type.isRead() && type.isWrite());
+    }
+
+    private Relation(RelationKind kind, String role, Address target) {
+      this(role, target, null, kind, false);
+    }
 
     public String description(Program program) {
       return edge == null ? role : role + ": " + DartObjectGraph.relation(program, edge);
@@ -44,13 +60,13 @@ public final class DartProgramFacts {
       Function function) {
     var issues = new ArrayList<String>();
     if (function.getSignatureSource() == SourceType.DEFAULT) {
-      issues.add("ABI not prepared: Dart > Analyze Current Function recovers arguments and returns.");
+      issues.add("ABI not prepared: Dart > Analyze Functions... recovers arguments and returns.");
     }
     for (var entry : entries(program, function)) {
       if (!entry.roles().contains("exception") && !entry.roles().contains("catch")) continue;
       issues.add("Exception entry " + entry.address()
           + ": VM exception dispatch; F5 from the primary entry can omit this path. "
-          + "Dart > Browse Function Entries opens its navigation links.");
+          + "Dart > Browse Dart Records opens its navigation links.");
     }
     for (var it = program.getListing().getInstructions(function.getBody(), true); it.hasNext();) {
       var instruction = it.next();
@@ -89,7 +105,7 @@ public final class DartProgramFacts {
 
   public static List<Record> records(Program program, Address address) {
     var records = new ArrayList<Record>();
-    for (String source : List.of("ghidart.L2.objects.v1", B4aImporter.FACTS)) {
+    for (String source : List.of(DartObjectGraph.FACTS, B4aFacts.FACTS)) {
       var map = program.getUsrPropertyManager().getStringPropertyMap(source);
       String raw = map == null ? null : map.getString(address);
       if (raw != null) records.add(new Record(address, source,
@@ -112,7 +128,7 @@ public final class DartProgramFacts {
       if (ref.getReferenceType().isRead()) slots.add(ref.getToAddress());
     }
     for (var at : List.copyOf(slots)) {
-      Address record = DartSlotViews.forRecord(program, at);
+      Address record = DartObjectGraph.slotPeer(program, at);
       if (record != null) slots.add(record);
     }
     var values = new LinkedHashMap<String, Record>();
@@ -162,11 +178,12 @@ public final class DartProgramFacts {
     var issues = new com.google.gson.JsonArray();
     if (function != null) functionIssues(program, function).forEach(issues::add);
     result.add("functionIssues", issues);
+    var saved = function == null ? null : ghidart.analysis.DartValueAnalyzer.savedValues(program, function);
     var uses = new com.google.gson.JsonArray();
     var objectUses = new com.google.gson.JsonArray();
     var gson = new com.google.gson.Gson();
     if (function != null) {
-      for (var use : ghidart.analysis.DartValueAnalyzer.uses(program, function)) {
+      for (var use : saved.uses()) {
         if (use.site().equals(address.toString())) uses.add(gson.toJsonTree(use));
       }
       for (var use : ghidart.analysis.DartValueAnalyzer.objectUses(program, function)) {
@@ -180,7 +197,7 @@ public final class DartProgramFacts {
     var calls = new com.google.gson.JsonArray();
     var flows = new com.google.gson.JsonArray();
     if (function != null) {
-      for (var call : ghidart.analysis.DartValueAnalyzer.callInputs(program, function)) {
+      for (var call : saved.calls()) {
         if (!call.site().equals(address.toString())) continue;
         var context = gson.toJsonTree(call).getAsJsonObject();
         var origins = new com.google.gson.JsonArray();
@@ -200,7 +217,7 @@ public final class DartProgramFacts {
         context.add("valueExpression", valueExpression(program, function, call.tree()));
         calls.add(context);
       }
-      for (var flow : ghidart.analysis.DartValueAnalyzer.flows(program, function)) {
+      for (var flow : saved.flows()) {
         if (!flow.site().equals(address.toString())) continue;
         var value = gson.toJsonTree(flow).getAsJsonObject();
         value.add("sourceFacts", valueSources(program, flow.sources()));
@@ -211,7 +228,7 @@ public final class DartProgramFacts {
     result.add("callTargets", callTargets(program, address));
     var returns = new com.google.gson.JsonArray();
     if (function != null) {
-      for (var returned : ghidart.analysis.DartValueAnalyzer.returnValues(program, function)) {
+      for (var returned : saved.returns()) {
         if (!returned.site().equals(address.toString()) && !address.equals(function.getEntryPoint())) continue;
         var value = gson.toJsonTree(returned).getAsJsonObject();
         value.add("sourceFacts", valueSources(program, returned.sources()));
@@ -483,7 +500,7 @@ public final class DartProgramFacts {
     }
     if (function != null && function.getEntryPoint().equals(address)) {
       for (var entry : entries(program, function)) {
-        result.add(new Relation("entry " + String.join(", ", new java.util.TreeSet<>(entry.roles())), entry.address()));
+        result.add(new Relation(RelationKind.ENTRY, "entry " + String.join(", ", new java.util.TreeSet<>(entry.roles())), entry.address()));
       }
     }
     for (var edge : DartObjectGraph.from(program, address)) {
@@ -493,48 +510,50 @@ public final class DartProgramFacts {
       result.add(new Relation("used by", edge.getFromAddress(), edge));
     }
     for (var ref : program.getReferenceManager().getReferencesFrom(address)) {
-      if (ref.isMemoryReference()) result.add(new Relation("XREF " + ref.getReferenceType(), ref.getToAddress()));
+      if (ref.isMemoryReference()) result.add(new Relation("XREF " + ref.getReferenceType(), ref.getToAddress(), null, ref.getReferenceType()));
     }
     for (var ref : program.getReferenceManager().getReferencesTo(address)) {
-      if (ref.isMemoryReference()) result.add(new Relation("XREF from " + ref.getReferenceType(), ref.getFromAddress()));
-    }
-    for (var flow : valueFlows(program, address)) {
-      Address site = program.getAddressFactory().getAddress(flow.site());
-      if (!site.equals(address)) result.add(new Relation("WRITE " + flow.base()
-          + " + 0x" + Long.toHexString(flow.offset()) + " (" + flow.width() + " bytes)", site));
-      else for (var source : flow.sources()) {
-        if (source.site().isEmpty() || source.site().equals(flow.site())) continue;
-        Address from = program.getAddressFactory().getAddress(source.site());
-        result.add(new Relation((source.conditional() ? "possible value source: " : "value source: ") + source.kind(), from));
-      }
+      if (ref.isMemoryReference()) result.add(new Relation("XREF from " + ref.getReferenceType(), ref.getFromAddress(), null, ref.getReferenceType()));
     }
     if (function != null) {
-      for (var call : ghidart.analysis.DartValueAnalyzer.callInputs(program, function)) {
+      var saved = ghidart.analysis.DartValueAnalyzer.savedValues(program, function);
+      for (var flow : saved.flows()) {
+        if (!function.getEntryPoint().equals(address) && !flow.site().equals(address.toString())) continue;
+        Address site = program.getAddressFactory().getAddress(flow.site());
+        if (!site.equals(address)) result.add(new Relation(RelationKind.WRITE, "WRITE " + flow.base()
+            + " + 0x" + Long.toHexString(flow.offset()) + " (" + flow.width() + " bytes)", site));
+        else for (var source : flow.sources()) {
+          if (source.site().isEmpty() || source.site().equals(flow.site())) continue;
+          Address from = program.getAddressFactory().getAddress(source.site());
+          result.add(new Relation((source.conditional() ? "possible value source: " : "value source: ") + source.kind(), from));
+        }
+      }
+      for (var call : saved.calls()) {
         Address site = program.getAddressFactory().getAddress(call.site());
         if (function.getEntryPoint().equals(address) && !site.equals(address))
-          result.add(new Relation("CALL inputs", site));
-        if (site.equals(address)) sourceRelations(program, result, address,
+          result.add(new Relation(RelationKind.CALL, "CALL inputs", site));
+        if (site.equals(address)) sourceRelations(program, result, address, RelationKind.CALL,
             call.input() < 0 ? "CALL target" : "CALL input " + call.input(), call.sources());
       }
-      for (var returned : ghidart.analysis.DartValueAnalyzer.returnValues(program, function)) {
+      for (var returned : saved.returns()) {
         Address site = program.getAddressFactory().getAddress(returned.site());
         if (function.getEntryPoint().equals(address) && !site.equals(address))
           result.add(new Relation("returned value", site));
-        if (site.equals(address)) sourceRelations(program, result, address, "return", returned.sources());
+        if (site.equals(address)) sourceRelations(program, result, address, RelationKind.OBJECT, "return", returned.sources());
       }
     }
-    Address slot = DartSlotViews.forRecord(program, address);
+    Address slot = DartObjectGraph.slotPeer(program, address);
     if (slot != null) result.add(new Relation("pool slot record", slot));
     return List.copyOf(result);
   }
 
   private static void sourceRelations(Program program, java.util.Set<Relation> result,
-      Address selected, String role, List<ghidart.analysis.DartValueAnalyzer.ValueSource> sources) {
+      Address selected, RelationKind kind, String role, List<ghidart.analysis.DartValueAnalyzer.ValueSource> sources) {
     for (var source : sources) {
       if (source.site().isEmpty()) continue;
       Address from = program.getAddressFactory().getAddress(source.site());
       if (from != null && !from.equals(selected))
-        result.add(new Relation((source.conditional() ? "possible " : "")
+        result.add(new Relation(kind, (source.conditional() ? "possible " : "")
             + role + " source: " + source.kind(), from));
     }
   }
@@ -560,18 +579,17 @@ public final class DartProgramFacts {
     if (offset < 0 || limit < 1 || limit > 1000) throw new IllegalArgumentException("Invalid relation page");
     var all = relations(program, address);
     var counts = new LinkedHashMap<String, Integer>();
-    var selected = new LinkedHashMap<String, Relation>();
-    var repeats = new LinkedHashMap<String, Integer>();
+    record Group(String role, Address address) {}
+    var selected = new LinkedHashMap<Group, Relation>();
+    var repeats = new LinkedHashMap<Group, Integer>();
     for (var row : all) {
-      RelationKind category = category(row);
+      RelationKind category = row.kind();
       counts.merge(category.name(), 1, Integer::sum);
-      boolean alsoWrites = category == RelationKind.READ && (row.edge() != null
-          && row.edge().getReferenceType().isWrite() || row.role().contains("WRITE"));
-      if (alsoWrites) counts.merge(RelationKind.WRITE.name(), 1, Integer::sum);
-      if (kind != RelationKind.ALL && category != kind && !(kind == RelationKind.WRITE && alsoWrites)) continue;
+      if (row.alsoWrites()) counts.merge(RelationKind.WRITE.name(), 1, Integer::sum);
+      if (kind != RelationKind.ALL && category != kind && !(kind == RelationKind.WRITE && row.alsoWrites())) continue;
       var function = byFunction && category != RelationKind.ENTRY
           ? program.getFunctionManager().getFunctionContaining(row.target()) : null;
-      String key = row.role() + ":" + (function == null ? row.target() : function.getEntryPoint());
+      var key = new Group(row.role(), function == null ? row.target() : function.getEntryPoint());
       selected.putIfAbsent(key, row);
       repeats.merge(key, 1, Integer::sum);
     }
@@ -581,17 +599,17 @@ public final class DartProgramFacts {
       if (index++ < offset || rows.size() >= limit) continue;
       var row = entry.getValue();
       int n = repeats.get(entry.getKey());
-      rows.add(n == 1 ? row : new Relation(row.role() + " (" + n + " sites in function)", row.target(), row.edge()));
+      rows.add(n == 1 ? row : new Relation(row.role() + " (" + n + " sites in function)", row.target(),
+          row.edge(), row.kind(), row.alsoWrites()));
     }
     return new RelationPage(List.copyOf(rows), all.size(), selected.size(), Map.copyOf(counts));
   }
 
-  private static RelationKind category(Relation row) {
-    if (row.role().startsWith("entry ")) return RelationKind.ENTRY;
-    var type = row.edge() == null ? null : row.edge().getReferenceType();
-    if (type != null && type.isRead() || row.role().contains("READ")) return RelationKind.READ;
-    if (type != null && type.isWrite() || row.role().contains("WRITE")) return RelationKind.WRITE;
-    if (type != null && type.isCall() || row.role().contains("CALL")) return RelationKind.CALL;
+  private static RelationKind category(ghidra.program.model.symbol.RefType type) {
+    if (type == null) return RelationKind.OBJECT;
+    if (type.isRead()) return RelationKind.READ;
+    if (type.isWrite()) return RelationKind.WRITE;
+    if (type.isCall()) return RelationKind.CALL;
     return RelationKind.OBJECT;
   }
 
@@ -601,7 +619,7 @@ public final class DartProgramFacts {
   public static List<Record> find(Program program, String kind, String name,
       TaskMonitor monitor) throws CancelledException {
     var result = new ArrayList<Record>();
-    var map = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
+    var map = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
     if (map == null) return List.of();
     for (var it = map.getPropertyIterator(); it.hasNext();) {
       monitor.checkCancelled();
@@ -611,7 +629,7 @@ public final class DartProgramFacts {
       var value = JsonParser.parseString(raw).getAsJsonObject();
       if (kind != null && (!value.has("kind") || !kind.equals(value.get("kind").getAsString()))) continue;
       if (name != null && (!value.has("name") || !name.equals(value.get("name").getAsString()))) continue;
-      result.add(new Record(at, "ghidart.L2.objects.v1", value));
+      result.add(new Record(at, DartObjectGraph.FACTS, value));
     }
     return List.copyOf(result);
   }
@@ -629,16 +647,30 @@ public final class DartProgramFacts {
 
     public static Index read(Program program, TaskMonitor monitor) throws CancelledException {
       var index = new Index(program);
-      for (var record : find(program, "DispatchCodeIndex", null, monitor)) {
-        var value = record.value();
-        String name = value.get("name").getAsString();
-        if (!name.startsWith("dispatch[") || !name.endsWith("]")) continue;
+      var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+      if (facts == null) return index;
+      monitor.setMessage("Indexing Dart dispatch targets");
+      for (var it = facts.getPropertyIterator(); it.hasNext();) {
+        monitor.checkCancelled();
+        Address address = it.next();
+        String raw = facts.getString(address);
+        if (!raw.contains("\"DispatchCodeIndex\"")) continue;
+        var value = JsonParser.parseString(raw).getAsJsonObject();
+        if (!value.has("kind") || !"DispatchCodeIndex".equals(value.get("kind").getAsString())) continue;
+        long slot;
+        if (value.has("index")) {
+          slot = value.get("index").getAsLong();
+        } else {
+          // Older databases stored the table position only in the display label.
+          String name = value.get("name").getAsString();
+          if (!name.startsWith("dispatch[") || !name.endsWith("]")) continue;
+          slot = Long.parseLong(name.substring(9, name.length() - 1));
+        }
         Address target = value.has("target")
             ? program.getAddressFactory().getAddress(value.get("target").getAsString()) : null;
-        var block = program.getMemory().getBlock(record.address());
-        Address scope = block == null ? record.address().getNewAddress(record.address().getOffset() & ~0xffffffffL)
+        var block = program.getMemory().getBlock(address);
+        Address scope = block == null ? address.getNewAddress(address.getOffset() & ~0xffffffffL)
             : block.getStart();
-        long slot = Long.parseLong(name.substring(9, name.length() - 1));
         var table = index.dispatch.computeIfAbsent(scope, key -> new LinkedHashMap<>());
         var rejected = index.conflicts.computeIfAbsent(scope, key -> new java.util.HashSet<>());
         if (rejected.contains(slot)) continue;

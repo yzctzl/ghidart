@@ -2,11 +2,14 @@ package ghidart.analysis;
 
 import ghidart.importer.B4aImportAnalyzer;
 import ghidart.snapshot.DartSnapshotAnalyzer;
+import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.options.Options;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.listing.Program;
+import ghidra.util.exception.CancelledException;
+import ghidra.util.task.TaskMonitor;
 import java.util.List;
 
 /** Shared configuration and explicit scopes for menu tasks and scripts.
@@ -14,47 +17,79 @@ import java.util.List;
  * analysis checklist or subscribe to automatic function-created events.
  */
 public final class DartAnalysisTasks {
-  public static final String FUNCTIONS = "ghidart.Function Analysis";
-  public static final String ABI_ONLY = "Only recover ABI";
+  public static final String FUNCTIONS = DartOptions.FUNCTIONS;
+  public static final String ABI_ONLY = DartOptions.ABI_ONLY;
+
+  public enum Task {
+    PROGRAM("Analyze Dart Program"),
+    FUNCTIONS("Analyze Dart Functions"),
+    SETTINGS("Dart Analysis Settings"),
+    BOUNDARIES("Import b4a Boundaries Only"),
+    MACHINE("Recover Functions from Machine Code"),
+    B4A("Import b4a Information"),
+    SNAPSHOT("Refresh Snapshot Objects");
+
+    public final String title;
+    Task(String title) { this.title = title; }
+  }
 
   private DartAnalysisTasks() {}
+
+  public static Options machineOptions(Program program) {
+    return program.getOptions(Program.ANALYSIS_PROPERTIES).getOptions(DartFunctionAnalyzer.NAME);
+  }
+
+  /** Run within the caller's transaction. Menu and headless callers share
+   * option migration, selection boundaries and the same analysis stages.
+   */
+  public static boolean run(Task task, Program program, AddressSetView entries,
+      TaskMonitor monitor, MessageLog log) throws CancelledException {
+    return switch (task) {
+      case PROGRAM -> DartStartupAnalyzer.analyzeProgram(program, monitor, log);
+      case FUNCTIONS -> analyzeFunctions(program, entries, monitor, log);
+      case B4A -> {
+        var importer = new B4aImportAnalyzer();
+        importer.optionsChanged(programOptions(program), program);
+        yield importer.added(program, program.getMemory(), monitor, log);
+      }
+      case SNAPSHOT -> {
+        var snapshot = new DartSnapshotAnalyzer();
+        snapshot.optionsChanged(programOptions(program), program);
+        yield snapshot.added(program, program.getMemory(), monitor, log);
+      }
+      case BOUNDARIES -> {
+        var boundaries = new ghidart.importer.DartAotAnalyzer();
+        boundaries.optionsChanged(programOptions(program), program);
+        yield boundaries.added(program, program.getMemory(), monitor, log);
+      }
+      case MACHINE -> {
+        if (entries.isEmpty()) {
+          log.appendMsg(task.title, "Select a confirmed executable code region first.");
+          yield false;
+        }
+        var functions = new DartFunctionAnalyzer();
+        functions.optionsChanged(machineOptions(program), program);
+        yield functions.added(program, entries, monitor, log);
+      }
+      case SETTINGS -> throw new IllegalArgumentException("Settings are not an analysis task");
+    };
+  }
 
   public static Options programOptions(Program program) {
     var analysis = program.getOptions(Program.ANALYSIS_PROPERTIES);
     var options = analysis.getOptions(DartStartupAnalyzer.NAME);
     new DartStartupAnalyzer().registerOptions(options, program);
-    copy(program, analysis.getOptions(new B4aImportAnalyzer().getName()), options, List.of("b4a.json path"));
-    copy(program, analysis.getOptions(new DartSnapshotAnalyzer().getName()), options, List.of("Parent AOT file"));
+    DartOptions.copy(program, analysis.getOptions(new B4aImportAnalyzer().getName()), options, List.of(DartOptions.METADATA_OPTION));
+    DartOptions.copy(program, analysis.getOptions(new DartSnapshotAnalyzer().getName()), options, List.of(DartOptions.PARENT_FILE));
     return options;
   }
 
   public static Options functionOptions(Program program) {
-    var options = program.getOptions(FUNCTIONS);
-    new DartValueAnalyzer().registerOptions(options, program);
-    new DartAbiAnalyzer().registerOptions(options, program);
-    options.registerOption(ABI_ONLY, false, null, "Recover only physical parameters, results and helper contracts.");
-    var analysis = program.getOptions(Program.ANALYSIS_PROPERTIES);
-    copy(program, analysis.getOptions("Dart Value Uses"), options, List.of("Recover ABI before value analysis",
-        "Decompiler timeout (seconds)", "Name L2 pool values", "Name THR values", "Name heap-base expressions"));
-    copy(program, analysis.getOptions("Dart ABI"), options, List.of("Infer observed memory shapes"));
-    return options;
-  }
-
-  private static void copy(Program program, Options old, Options target, List<String> names) {
-    // Read old settings once, before the user saves the consolidated controls.
-    var metadata = program.getOptions("ghidart");
-    String marker = "settingsMigration." + target.getName() + "." + old.getName();
-    if (metadata.getBoolean(marker, false)) return;
-    for (String name : names) if (old.contains(name)) {
-      Object value = old.getObject(name, null);
-      if (value != null) target.putObject(name, value);
-    }
-    metadata.setBoolean(marker, true);
+    return DartOptions.functionOptions(program);
   }
 
   public static boolean analyzeFunctions(Program program, AddressSetView entries,
-      ghidra.util.task.TaskMonitor monitor, ghidra.app.util.importer.MessageLog log)
-      throws ghidra.util.exception.CancelledException {
+      TaskMonitor monitor, MessageLog log) throws CancelledException {
     if (entries.isEmpty()) {
       log.appendMsg("Dart Function Analysis", "No functions selected; no analysis was run.");
       return false;

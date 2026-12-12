@@ -38,13 +38,13 @@ Ghidra 里的函数名、调用参数和字符串可以出现在同一段伪代�
 
 ## 2. 没找到函数，或者入口落在另一个函数中
 
-打开后没有看到函数，先在 Console 和 **Dart → Analysis Status** 查实际走了哪条路径。[DartStartupAnalyzer](../src/main/java/ghidart/analysis/DartStartupAnalyzer.java) 是唯一的 Dart 程序级自动分析器，由 Ghidra 的分析开关控制；它先导入匹配的 b4a，再读取快照补充对象，缺少边界时协调 L1。[DartViewsPlugin](../src/main/java/ghidart/listing/DartViewsPlugin.java) 负责菜单和 Listing 字段，不再在激活程序时另行排队。Dart 菜单使用 [DartAnalysisDialog](../src/main/java/ghidart/listing/DartAnalysisDialog.java) 及 [DartAnalysisTasks](../src/main/java/ghidart/analysis/DartAnalysisTasks.java)：前者展示范围、保存设置并启动后台任务，后者迁移旧配置、解析函数范围并协调函数分析。手动程序任务检查并补齐阶段，自动调度则复用本轮已建立的结果。
+打开后没有看到函数，先在 Console 和 **Dart → Analysis Status** 查实际走了哪条路径。[DartStartupAnalyzer](../src/main/java/ghidart/analysis/DartStartupAnalyzer.java) 是唯一的 Dart 程序级自动分析器，由 Ghidra 的分析开关控制；它先导入匹配的 b4a，再读取快照补充对象，缺少边界时协调 L1。[DartViewsPlugin](../src/main/java/ghidart/listing/DartViewsPlugin.java) 负责菜单和 Listing 字段，不再在激活程序时另行排队。Dart 菜单使用 [DartAnalysisDialog](../src/main/java/ghidart/listing/DartAnalysisDialog.java) 及 [DartAnalysisTasks](../src/main/java/ghidart/analysis/DartAnalysisTasks.java)：对话框收集设置和范围，插件把任务交给 Ghidra 后台线程，`DartAnalysisTasks.run` 负责执行。要核对设置有没有生效，先到 [DartOptions](../src/main/java/ghidart/analysis/DartOptions.java) 查选项名、函数配置和旧设置的迁移，再到具体分析器的 `optionsChanged` 看它读到了什么。手动程序任务检查并补齐阶段，自动调度则复用本轮已建立的结果。
 
 | 眼下的情况 | 沿哪条路查 |
 | --- | --- |
 | 从 Advanced 运行机器码函数恢复 | 从 [DartFunctionAnalyzer](../src/main/java/ghidart/analysis/DartFunctionAnalyzer.java) 的 `recover` 追入口来源、选定的托管区和分支。先确认入口为何成为候选，再查它为何与已有函数冲突，或在哪条分支失去可证明的后继。 |
 | 程序任务进入快照解析阶段 | 从 [DartSnapshotAnalyzer](../src/main/java/ghidart/snapshot/DartSnapshotAnalyzer.java) 的 `added` 追快照映像、候选及事务。查 [DartInstructionsTable](../src/main/java/ghidart/snapshot/DartInstructionsTable.java) 和分析器中的范围换算，核对相邻 Code、最后一个范围的结束位置与备用入口。 |
-| 程序任务进入 b4a 导入阶段，或运行高级仅边界导入 | [B4aImportAnalyzer](../src/main/java/ghidart/importer/B4aImportAnalyzer.java) 是完整导入的入口，负责取路径和反馈错误；[DartCodeIndex](../src/main/java/ghidart/importer/DartCodeIndex.java) 读取导出的目标、映像、范围和入口角色。[B4aImporter](../src/main/java/ghidart/importer/B4aImporter.java) 的 `importFile` 先调用 `DartAotAnalyzer.verifyIdentity` 核对文件身份和已加载字节，然后预读记录，最后在事务中发布名称、类、池和注释。两个 JSON 入口都需要做身份校验，因为两者都能在程序里建函数。旧导出缺少的记录要在这一步确认，避免把导出缺项误认为后续传播失败。 |
+| 程序任务进入 b4a 导入阶段，或运行高级仅边界导入 | [B4aImportAnalyzer](../src/main/java/ghidart/importer/B4aImportAnalyzer.java) 是完整导入的入口，负责取路径和反馈错误；[DartCodeIndex](../src/main/java/ghidart/importer/DartCodeIndex.java) 读取导出的目标、映像、范围和入口角色。[B4aImporter](../src/main/java/ghidart/importer/B4aImporter.java) 的 `importFile` 先调用 `DartAotAnalyzer.verifyIdentity` 核对文件身份和已加载字节，然后预读记录，最后在事务中发布名称、类、池和注释。两个 JSON 入口都需要做身份校验，因为两者都能在程序里建函数。旧导出缺少的记录要在这一步确认。如果两边单独导入都有数据，合起来却少了字段名或槽位说明，就查 [B4aFacts](../src/main/java/ghidart/importer/B4aFacts.java)。它用已保存的类编号和访问指令关联两边的记录，所以先读取快照和先导入 JSON 都能补上对应关系。 |
 | 范围和入口已经算对，Listing 里的函数仍不对 | L2、L3 都走 [DartAotAnalyzer.applyBoundaries](../src/main/java/ghidart/importer/DartAotAnalyzer.java)。核对主入口、备用入口标签、重叠范围与用户编辑保护。这个类也是高级菜单中仅从 JSON 发布边界的内部实现，因此两种 JSON 用法共用同一套函数发布规则。 |
 
 这些分析器的消息可从 [DartAnalysisLog](../src/main/java/ghidart/analysis/DartAnalysisLog.java) 追到当前工具的 Console。没有活动工具时沿用调用方的日志；这样 GUI 和 headless 都能收到同一阶段的诊断。
@@ -100,8 +100,8 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 1. 从 [DartAbiAnalyzer](../src/main/java/ghidart/analysis/DartAbiAnalyzer.java) 的 `added` 查看 Ghidra 传进来的地址，再到 `analyze` 查函数能否参与恢复。若标签是 `Dart: incomplete CFG`，应回到边界发现；若有用户或导入原型，先核对它的来源。自动 ABI 分析先用 [DartThreadCalls](../src/main/java/ghidart/analysis/DartThreadCalls.java) 和 RuntimeEntry 识别器补辅助调用的局部约定，再调用 Ghidra 的 `DecompilerParameterIdCmd`，最后补证据充分的托管返回位置。检查一条调用时要带着**调用指令地址和被调用函数入口**，因为它们可能分别有局部原型和函数默认原型。
 2. 在 [DartRuntimeCalls.recover](../src/main/java/ghidart/analysis/DartRuntimeCalls.java) 核对用于证明从托管代码进入运行时所需的 Thread 访问、参数准备和栈对象。如果函数配置了 runtime callfixup（Ghidra 展开调用行为时使用的修正），但当前调用点没有专门的原生调用约定，[DartPcodeInjectLibrary](../src/main/java/ghidart/analysis/DartPcodeInjectLibrary.java) 的 `RuntimeStub.getPcode` 会返回普通调用。知道常见辅助例程的保存规则，也可能仍不知道 THR 槽在当前进程里指向的目标地址。
-3. ABI 已经给出正确寄存器或栈槽时，到 [DartValueAnalyzer.analyze](../src/main/java/ghidart/analysis/DartValueAnalyzer.java) 检查这次选择中包含哪些函数、反编译是否返回 `HighFunction`。再看 [DartObjectUses.read](../src/main/java/ghidart/analysis/DartObjectUses.java) 读取了哪些作用域。当前只有数据库未发布 `DartObjects_isolate` 时才进入 `readExport`，可补 b4a 类、Code 所属和池事实；VM-only 的 L2 还可以和这一路并存。已发布 isolate 时，从该快照的类与声明追主体类型。到 `receiverStorage` 核对接收者，再沿 `collect` 跟具体值。多个分支里的对象如果能证明是同一类，可以保留类信息；类或存储有歧义时，不能给整个变量套类型。
-4. 有类型证据仍没呈现，就查 [DartTypeContracts.apply](../src/main/java/ghidart/analysis/DartTypeContracts.java) 是否实际改到合适的参数或返回原型，以及 Ghidra 下一次反编译读到什么。重跑前的 `restore` 和 `DartValueAnalyzer.clear` 负责撤销旧的自动类型、引用或名称。否则一次已经失效的类型可能又成为下一次分析的输入。用户修改过的原型和生成结果有各自的归属规则。
+3. ABI 已经给出正确寄存器或栈槽时，到 [DartValueAnalyzer.analyze](../src/main/java/ghidart/analysis/DartValueAnalyzer.java) 检查这次选择中包含哪些函数、反编译是否返回 `HighFunction`。再看 [DartObjectIndex.read](../src/main/java/ghidart/analysis/DartObjectIndex.java) 读取了哪些作用域。当前只有数据库未发布 `DartObjects_isolate` 时才进入 `readExport`，可补 b4a 类、Code 所属和池事实；VM-only 的 L2 还可以和这一路并存。已发布 isolate 时，从该快照的类与声明追主体类型。到 [DartObjectUses.receiverStorage](../src/main/java/ghidart/analysis/DartObjectUses.java) 核对接收者，再沿 `collect` 跟具体值。多个分支里的对象如果能证明是同一类，可以保留类信息；类或存储有歧义时，不能给整个变量套类型。
+4. 有类型证据仍没呈现，就查 [DartTypeContracts.apply](../src/main/java/ghidart/analysis/DartTypeContracts.java) 是否实际改到合适的参数或返回原型，以及 Ghidra 下一次反编译读到什么。重跑前，`restore` 负责还原自动应用的类型，[DartFunctionFacts.clear](../src/main/java/ghidart/analysis/DartFunctionFacts.java) 根据上次保存的记录撤销仍归插件管理的引用和名称。否则一次已经失效的类型可能又成为下一次分析的输入。用户修改过的原型和生成结果有各自的归属规则。
 
 手里只有机器码时，还能用 [DartMemoryShapes](../src/main/java/ghidart/analysis/DartMemoryShapes.java) 查看某个参数上已观察到的字节偏移。先确认 ABI 已恢复该参数，再查为什么访问被接纳或拒绝。这里生成的结构用于阅读这些内存访问，无法由偏移推回原始类名。
 
@@ -110,7 +110,7 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 从同一条指令开始。首先在 [DartPoolReferences](../src/main/java/ghidart/analysis/DartPoolReferences.java) 的 `scan` 和相应发布路径核对池来源、偏移、读取宽度与目标。读 THR 时从 `DartSlotViews.publishThreadAccesses` 跟，先检查指令是否已建立，再查它如何从 P-code 识别相对于 x26 的访问。Thread 字段名的来源可以是 b4a 提供的结构；指令访问的证据和运行时保存的值是另外两件事。随后按你想查的结果往下走。
 
 - **能不能点到槽或字符。** [DartSlotViews](../src/main/java/ghidart/listing/DartSlotViews.java) 管理 PP/THR 的偏移模型、实际指令引用和槽值描述；[DartSlotDataType](../src/main/java/ghidart/datatype/DartSlotDataType.java) 把描述放到占一字节的导航锚点上，原始字节可以仍是未知。这让用户可以回到引用处，同时保留“这是偏移模型”的含义。
-- **Defined Strings 显示了哪些字符。** 从 [DartSnapshotAnalyzer.defineString](../src/main/java/ghidart/snapshot/DartSnapshotAnalyzer.java) 查字符起始地址与长度，再看 [DartLatin1DataType](../src/main/java/ghidart/datatype/DartLatin1DataType.java) 或 [DartUtf16DataType](../src/main/java/ghidart/datatype/DartUtf16DataType.java) 如何按显式长度显示。保留原始 UTF-16 码元很重要，否则遇到孤立代理码元时，显示的替代字符会掩盖文件中的实际内容。
+- **Defined Strings 显示了哪些字符。** 从 [DartStrings.defineString](../src/main/java/ghidart/datatype/DartStrings.java) 查字符起始地址与长度，再看 [DartLatin1DataType](../src/main/java/ghidart/datatype/DartLatin1DataType.java) 或 [DartUtf16DataType](../src/main/java/ghidart/datatype/DartUtf16DataType.java) 如何按显式长度显示。保留原始 UTF-16 码元很重要，否则遇到孤立代理码元时，显示的替代字符会掩盖文件中的实际内容。
 - **Listing 找不到附加信息。** [DartViewsPlugin](../src/main/java/ghidart/listing/DartViewsPlugin.java) 在 Dart 程序激活后安装字段，并注册 Dart 菜单。[B4aAnnotationFieldFactory](../src/main/java/ghidart/listing/B4aAnnotationFieldFactory.java) 在 **Dart Analysis** 合并槽位说明和导入注释，字段文本留在 Listing，避免当成普通注释混入伪代码。[DartOperandFieldFactory](../src/main/java/ghidart/listing/DartOperandFieldFactory.java) 以旧字段名提供标准操作数，目的是打开已保存的旧 Listing 布局。
 - **XREF 正常，伪代码还在读取。** 对照 `DartConstantPool.evidence` 与 **Dart → Explain Pool Value**。XREF 可以指向槽的初始内容；伪代码若要改为字面量，还要确认值稳定、来源明确且字符能忠实显示。满足条件时，在 `DartPcodeInjectLibrary.PoolValue.getPcode` 中把标记转成 Ghidra 的常量池操作，模拟执行中的同一个标记则由 `DartPcodeUseropLibraryFactory` 直接传回实际加载的值。这样静态展示可以更清楚，原始读取在模拟时仍然成立。 [DartConstantPool](../src/main/java/ghidart/analysis/DartConstantPool.java) · [DartPcodeUseropLibraryFactory](../src/main/java/ghidart/analysis/DartPcodeUseropLibraryFactory.java)
 
@@ -118,18 +118,22 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 macOS Dart 3.11.5 的一次验收在 `00f61e44` 发现字面量和 XREF 的行为不同。L2 与独立 L3 都把这一读取绑定到偏移 `0xa51d8`、字符地址 `0274ba20`。两个结果都指向同一段可核对的文件字节，因此这次差异应从字符表示和反编译开始查。字符包含孤立的 UTF-16 码元，问题在于字面量能否忠实表达，下一步应该检查 `DartConstantPool.evidence` 和 `PoolValue.getPcode`。修正后的验收条件是两个：字符地址仍能回跳，伪代码保留真实读取。
 
-如果在另一份样本上只有池槽说明，却缺引用，先在 `DartPoolReferences.scan` 查基址是否仍为全局 PP、读取宽度是否为机器字、范围内是否改写了 PP。然后到 `DartPoolReferences.publish` 或 `B4aImporter.publishPool` 查同一偏移能否对应槽及字符。这个专用扫描只绑定它能证实的全局池访问。单函数 `DartValueAnalyzer` 还能记录 SSA 中观察到的 PP 来源和偏移，条件不同，不能把一次 `Show Value Uses` 的观测直接当成已绑定的槽位 XREF。
+只想查一个槽能否当作常量时，可以跳过符号命名。先在 `DartSnapshotAnalyzer.publishPoolFacts` 查槽的属性位和初始目标，再看 `DartObjectGraph.stableTagged` 怎样使用当前快照格式给出的判据。即使某个类名与已有符号冲突，池槽仍能保留这些信息。对可修改的槽，能跳到初始字符串也不代表运行时每次读取都会得到这个字符串。
+
+如果在另一份样本上只有池槽说明，却缺引用，先在 `DartPoolReferences.scan` 查基址是否仍为全局 PP、读取宽度是否为机器字、范围内是否改写了 PP。然后到 `DartPoolReferences.publish` 或 `B4aImporter.publishPool` 查同一偏移能否对应槽及字符。这个专用扫描只绑定它能证实的全局池访问。单函数 `DartValueAnalyzer` 还能记录 SSA 中观察到的 PP 来源和偏移，条件不同，不能把一次函数值分析的观测直接当成已绑定的槽位 XREF。
 
 ### 数据库里查哪一份结果
 
 | 想核对的结果 | 写入处与读取处 |
 | --- | --- |
 | 主入口、备用入口和函数体 | `DartAotAnalyzer` / `DartFunctionAnalyzer` 写入 Ghidra 的函数和符号表。看 **Functions** 和 **Listing** 时用对应的 Ghidra 地址。 |
-| 已读对象和声明 | L2 使用 `ghidart.L2.objects.v1`。L3 的 `FACTS`、`CODE_FACTS` 与 `POOL_FACTS` 分别保留导入记录、Code 所属和池值。**Show Dart Records** 可查看关联地址上的 L2 记录和 b4a 声明；Code 所属与池值则查相应的属性表。 |
+| 已读对象和声明 | L2 使用 `ghidart.L2.objects.v1`。L3 的 `FACTS`、`CODE_FACTS` 与 `POOL_FACTS` 分别保留导入记录、Code 所属和池值。**Browse Dart Records** 可查看关联地址上的 L2 记录和 b4a 声明；Code 所属与池值则查相应的属性表。 |
 | 对象之间的关系 | `DartObjectGraph` 维护双向索引，由 **Browse Dart Records** 读取。要找指令的普通 XREF，另外查 Ghidra 的引用表。 |
-| 某一函数中记录的用法 | `DartValueAnalyzer` 按函数主入口保存记录，**Show Value Uses** 从光标所在函数取出。该记录随函数和原型变化，需要重跑相关函数。 |
+| 某一函数中记录的用法 | `DartFunctionFacts` 按函数主入口保存记录，**Dart → Advanced → Print Diagnostics… → Function value uses** 从光标所在函数取出。该记录随函数和原型变化，需要重跑相关函数。 |
 
-有记录却看不到结果时，先查使用该记录的代码。L2 与 L3 同时存在时，从 `DartSlotViews.publishPools` 与 `B4aImporter.restoreModelReferences` 查全局池模型和引用是否已经合并。**Dart Analysis** 中的 b4a 文本 IL 由 Listing 字段读取，P-code 仍来自指令解码和相应的注入逻辑。
+排查某个函数为什么没有字段用法时，先看 `DartValueAnalyzer.savedValues` 返回的状态。分析调用者时，插件可能只需要被调用函数的参数和返回值。这时被调用函数只有摘要（`SUMMARY`），要查它内部的字段读写，得把它本身选为分析目标。`FULL` 表示已经保存过整函数分析结果，字段列表仍可能为空。`NONE` 表示没有可用的分析结果，单凭这个状态无法判断函数是否访问了字段。
+
+有记录却看不到结果时，先查使用该记录的代码。L2 与 L3 同时存在时，从 `DartSlotViews.publishPools` 与 `B4aFacts.restoreModelReferences` 查全局池模型和引用是否已经合并。**Dart Analysis** 中的 b4a 文本 IL 由 Listing 字段读取，P-code 仍来自指令解码和相应的注入逻辑。
 
 ## 6. 构建、安装和发布的入口
 

@@ -43,7 +43,6 @@ import java.util.HashSet;
 
 /** Uses Ghidra's own call-graph recovery, without imported function signatures. */
 public final class DartAbiAnalyzer {
-  private static final String MEMORY_OPTION = "Infer observed memory shapes";
   private boolean inferMemoryShapes;
 
   public String getName() { return "Dart ABI"; }
@@ -59,13 +58,11 @@ public final class DartAbiAnalyzer {
   }
 
   public void registerOptions(Options options, Program program) {
-    options.registerOption(MEMORY_OPTION, false, null,
-        "Infer access shapes for recovered parameters used only as memory addresses. "
-            + "These are observed offsets, not Dart class layouts.");
+    DartOptions.registerAbi(options);
   }
 
   public void optionsChanged(Options options, Program program) {
-    inferMemoryShapes = options.getBoolean(MEMORY_OPTION, false);
+    inferMemoryShapes = options.getBoolean(DartOptions.MEMORY_OPTION, false);
   }
 
   public boolean added(Program program, AddressSetView entries, TaskMonitor monitor, MessageLog log)

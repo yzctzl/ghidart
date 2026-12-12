@@ -540,7 +540,7 @@ final class DartThreadCalls {
       if (receiver && descriptor) break;
     }
     if (!receiver || !descriptor) return null;
-    var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
+    var facts = program.getUsrPropertyManager().getStringPropertyMap(ghidart.snapshot.DartObjectGraph.FACTS);
     if (facts == null) return null;
     for (var edge : ghidart.snapshot.DartObjectGraph.from(program, pair.getAddress())) {
       if (edge.getReferenceType() != ghidra.program.model.symbol.RefType.READ) continue;

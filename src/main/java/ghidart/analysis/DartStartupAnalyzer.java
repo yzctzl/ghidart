@@ -1,7 +1,7 @@
 package ghidart.analysis;
 
 import ghidart.importer.B4aImportAnalyzer;
-import ghidart.importer.B4aImporter;
+import ghidart.importer.B4aFacts;
 import ghidart.snapshot.DartSnapshotAnalyzer;
 import ghidra.app.services.AbstractAnalyzer;
 import ghidra.app.services.AnalysisPriority;
@@ -48,8 +48,8 @@ public final class DartStartupAnalyzer extends AbstractAnalyzer {
   public static boolean hasResults(Program program) {
     var properties = program.getUsrPropertyManager();
     var l1 = properties.getStringPropertyMap("ghidart.L1.functions");
-    return B4aImporter.isImported(program)
-        || properties.getStringPropertyMap("ghidart.L2.objects.v1") != null
+    return B4aFacts.isImported(program)
+        || properties.getStringPropertyMap(ghidart.snapshot.DartObjectGraph.FACTS) != null
         || l1 != null && l1.getSize() != 0;
   }
 
@@ -88,8 +88,8 @@ public final class DartStartupAnalyzer extends AbstractAnalyzer {
       snapshot.analyze(program, monitor, messages);
       monitor.checkCancelled();
       var properties = program.getUsrPropertyManager();
-      boolean objects = properties.getStringPropertyMap("ghidart.L2.objects.v1") != null;
-      String source = imported || B4aImporter.isImported(program)
+      boolean objects = properties.getStringPropertyMap(ghidart.snapshot.DartObjectGraph.FACTS) != null;
+      String source = imported || B4aFacts.isImported(program)
           ? (objects ? "L3 + L2" : "L3") : objects ? "L2" : hasResults(program) ? "L1" : "";
       if (source.isEmpty()) {
         messages.appendMsg(NAME, "No Dart function ranges recovered. Use Advanced > Recover Functions from Machine Code with a confirmed code region.");

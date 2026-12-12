@@ -10,7 +10,6 @@ import ghidra.program.model.listing.CircularDependencyException;
 import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.symbol.Namespace;
-import ghidra.program.model.symbol.RefType;
 import ghidra.program.model.symbol.SourceType;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.exception.DuplicateNameException;
@@ -252,16 +251,10 @@ final class DartSnapshotSymbols {
         if (value != null) text += " String " + preview(value);
         String numeric = objects.numericValue(entry.refId);
         if (numeric != null) text += " " + numeric;
-        Address target = destinations.get(entry.refId);
-        if (target != null) reference(address, target, RefType.DATA);
       } else if (entry.kind == DartClusterParser.PoolEntryKind.IMMEDIATE) {
         text += " = 0x" + Long.toHexString(entry.imm);
       }
       text += "; snapshot value" + (entry.isPatchable(objects.profile) ? ", patchable slot" : "");
-      var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
-      var slotFacts = com.google.gson.JsonParser.parseString(facts.getString(address)).getAsJsonObject();
-      slotFacts.addProperty("stableTaggedBits", entry.stableTaggedBits(objects.profile));
-      facts.add(address, slotFacts.toString());
       comment(address, text);
     }
     log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + classes + " class records organized, "
@@ -413,9 +406,5 @@ final class DartSnapshotSymbols {
   private void comment(Address address, String text) {
     String old = program.getListing().getComment(CommentType.EOL, address);
     if (old == null || old.equals(text)) program.getListing().setComment(address, CommentType.EOL, text);
-  }
-
-  private void reference(Address from, Address to, RefType type) {
-    DartObjectGraph.link(program, from, to, type);
   }
 }

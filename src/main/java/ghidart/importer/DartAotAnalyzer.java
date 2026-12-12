@@ -36,7 +36,6 @@ import java.util.Optional;
 
 /** Discovers Dart AOT functions from validated Code payload boundaries. */
 public final class DartAotAnalyzer {
-  private static final String METADATA_OPTION = "b4a.json path";
   private static final String PROGRAM_OPTIONS = "ghidart";
   private static final String IMPORTED_IDENTITY = "codeIndexSha256";
 
@@ -54,14 +53,14 @@ public final class DartAotAnalyzer {
 
   public void registerOptions(Options options, Program program) {
     options.registerOption(
-        METADATA_OPTION,
+        ghidart.analysis.DartOptions.METADATA_OPTION,
         "",
         null,
         "Optional b4a.json path. If empty, ghidart looks next to the input binary.");
   }
 
   public void optionsChanged(Options options, Program program) {
-    configuredMetadataPath = options.getString(METADATA_OPTION, "").trim();
+    configuredMetadataPath = options.getString(ghidart.analysis.DartOptions.METADATA_OPTION, "").trim();
   }
 
   public boolean added(
@@ -75,7 +74,7 @@ public final class DartAotAnalyzer {
   private boolean analyze(
       Program program, AddressSetView set, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
-    if (B4aImporter.isImported(program)) {
+    if (B4aFacts.isImported(program)) {
       log.appendMsg(getName(), "Skipped: full b4a import already owns these boundaries.");
       return true;
     }

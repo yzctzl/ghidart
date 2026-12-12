@@ -2,6 +2,8 @@ package ghidart.listing;
 
 import docking.DialogComponentProvider;
 import ghidart.analysis.DartAnalysisTasks;
+import ghidart.analysis.DartOptions;
+import ghidart.analysis.DartAnalysisTasks.Task;
 import ghidart.analysis.DartStartupAnalyzer;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
@@ -17,7 +19,6 @@ import javax.swing.*;
  * captured from the invoking program, not from a later cursor or tab change.
  */
 final class DartAnalysisDialog extends DialogComponentProvider {
-  enum Task { PROGRAM, FUNCTIONS, SETTINGS, BOUNDARIES, MACHINE, B4A, SNAPSHOT }
   private final Program program;
   private final Task task;
   private final Address location;
@@ -41,7 +42,7 @@ final class DartAnalysisDialog extends DialogComponentProvider {
 
   DartAnalysisDialog(Program program, Task task, Address location, AddressSetView selection,
       Consumer<AddressSet> start) {
-    super(title(task), true);
+    super(task.title, true);
     this.program = program;
     this.task = task;
     this.location = location;
@@ -50,21 +51,21 @@ final class DartAnalysisDialog extends DialogComponentProvider {
     int transaction = program.startTransaction("Load Dart analysis settings");
     try {
       var p = DartAnalysisTasks.programOptions(program);
-      b4a.setText(p.getString("b4a.json path", ""));
-      parent.setText(p.getString("Parent AOT file", ""));
+      b4a.setText(p.getString(DartOptions.METADATA_OPTION, ""));
+      parent.setText(p.getString(DartOptions.PARENT_FILE, ""));
       automatic.setSelected(program.getOptions(Program.ANALYSIS_PROPERTIES)
           .getBoolean(DartStartupAnalyzer.NAME, new DartStartupAnalyzer().getDefaultEnablement(program)));
-      var f = DartAnalysisTasks.functionOptions(program);
-      abiOnly.setSelected(f.getBoolean(DartAnalysisTasks.ABI_ONLY, false));
-      recoverAbi.setSelected(f.getBoolean("Recover ABI before value analysis", true));
-      poolNames.setSelected(f.getBoolean("Name L2 pool values", true));
-      threadNames.setSelected(f.getBoolean("Name THR values", true));
-      heapNames.setSelected(f.getBoolean("Name heap-base expressions", false));
-      shapes.setSelected(f.getBoolean("Infer observed memory shapes", false));
-      timeout.setValue(Math.max(1, Math.min(300, f.getInt("Decompiler timeout (seconds)", 20))));
-      var m = program.getOptions(Program.ANALYSIS_PROPERTIES).getOptions("Dart Machine Code Functions");
-      seeds.setText(m.getString("Confirmed entry addresses", ""));
-      scan.setSelected(m.getBoolean("Scan unreferenced entries", true));
+      var f = DartOptions.functionOptions(program);
+      abiOnly.setSelected(f.getBoolean(DartOptions.ABI_ONLY, false));
+      recoverAbi.setSelected(f.getBoolean(DartOptions.ABI_FIRST, true));
+      poolNames.setSelected(f.getBoolean(DartOptions.POOL_NAMES, true));
+      threadNames.setSelected(f.getBoolean(DartOptions.THREAD_NAMES, true));
+      heapNames.setSelected(f.getBoolean(DartOptions.HEAP_NAMES, false));
+      shapes.setSelected(f.getBoolean(DartOptions.MEMORY_OPTION, false));
+      timeout.setValue(DartOptions.timeout(f));
+      var m = DartAnalysisTasks.machineOptions(program);
+      seeds.setText(m.getString(DartOptions.ENTRY_OPTION, ""));
+      scan.setSelected(m.getBoolean(DartOptions.SCAN_OPTION, true));
     } finally { program.endTransaction(transaction, true); }
     var body = new JPanel(new BorderLayout(8, 8));
     body.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
@@ -94,18 +95,6 @@ final class DartAnalysisDialog extends DialogComponentProvider {
     recoverAbi.addActionListener(event -> updateControls());
     updateControls();
     updateScope();
-  }
-
-  static String title(Task task) {
-    return switch (task) {
-      case PROGRAM -> "Analyze Dart Program";
-      case FUNCTIONS -> "Analyze Dart Functions";
-      case SETTINGS -> "Dart Analysis Settings";
-      case BOUNDARIES -> "Import b4a Boundaries Only";
-      case MACHINE -> "Recover Functions from Machine Code";
-      case B4A -> "Import b4a Information";
-      case SNAPSHOT -> "Refresh Snapshot Objects";
-    };
   }
 
   private static JPanel fields() { return new JPanel(new GridLayout(0, 1, 4, 5)); }
@@ -198,24 +187,24 @@ final class DartAnalysisDialog extends DialogComponentProvider {
     try {
       if (task != Task.FUNCTIONS && task != Task.MACHINE) {
         var p = DartAnalysisTasks.programOptions(program);
-        p.setString("b4a.json path", b4a.getText().trim());
-        p.setString("Parent AOT file", parent.getText().trim());
+        p.setString(DartOptions.METADATA_OPTION, b4a.getText().trim());
+        p.setString(DartOptions.PARENT_FILE, parent.getText().trim());
         program.getOptions(Program.ANALYSIS_PROPERTIES).setBoolean(DartStartupAnalyzer.NAME, automatic.isSelected());
       }
       if (task == Task.FUNCTIONS || task == Task.SETTINGS) {
-        var f = DartAnalysisTasks.functionOptions(program);
-        f.setBoolean(DartAnalysisTasks.ABI_ONLY, abiOnly.isSelected());
-        f.setBoolean("Recover ABI before value analysis", recoverAbi.isSelected());
-        f.setInt("Decompiler timeout (seconds)", (Integer) timeout.getValue());
-        f.setBoolean("Name L2 pool values", poolNames.isSelected());
-        f.setBoolean("Name THR values", threadNames.isSelected());
-        f.setBoolean("Name heap-base expressions", heapNames.isSelected());
-        f.setBoolean("Infer observed memory shapes", shapes.isSelected());
+        var f = DartOptions.functionOptions(program);
+        f.setBoolean(DartOptions.ABI_ONLY, abiOnly.isSelected());
+        f.setBoolean(DartOptions.ABI_FIRST, recoverAbi.isSelected());
+        f.setInt(DartOptions.TIMEOUT, (Integer) timeout.getValue());
+        f.setBoolean(DartOptions.POOL_NAMES, poolNames.isSelected());
+        f.setBoolean(DartOptions.THREAD_NAMES, threadNames.isSelected());
+        f.setBoolean(DartOptions.HEAP_NAMES, heapNames.isSelected());
+        f.setBoolean(DartOptions.MEMORY_OPTION, shapes.isSelected());
       }
       if (task == Task.MACHINE) {
-        var m = program.getOptions(Program.ANALYSIS_PROPERTIES).getOptions("Dart Machine Code Functions");
-        m.setString("Confirmed entry addresses", seeds.getText().trim());
-        m.setBoolean("Scan unreferenced entries", scan.isSelected());
+        var m = DartAnalysisTasks.machineOptions(program);
+        m.setString(DartOptions.ENTRY_OPTION, seeds.getText().trim());
+        m.setBoolean(DartOptions.SCAN_OPTION, scan.isSelected());
       }
     } finally { program.endTransaction(transaction, true); }
     var target = task == Task.FUNCTIONS ? entries() : new AddressSet(selection);

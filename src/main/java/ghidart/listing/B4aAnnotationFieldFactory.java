@@ -5,7 +5,7 @@ import docking.widgets.fieldpanel.field.AttributedString;
 import docking.widgets.fieldpanel.field.FieldElement;
 import docking.widgets.fieldpanel.field.TextFieldElement;
 import docking.widgets.fieldpanel.support.FieldLocation;
-import ghidart.importer.B4aImporter;
+import ghidart.importer.B4aFacts;
 import ghidra.app.util.ListingHighlightProvider;
 import ghidra.app.util.viewer.field.FieldFactory;
 import ghidra.app.util.viewer.field.ListingColors;
@@ -32,13 +32,13 @@ public final class B4aAnnotationFieldFactory extends FieldFactory {
   @Override
   public ListingField getField(ProxyObj<?> proxy, int varWidth) {
     if (!enabled || !(proxy.getObject() instanceof CodeUnit unit)) return null;
-    var map = unit.getProgram().getUsrPropertyManager().getStringPropertyMap(B4aImporter.ANNOTATIONS);
+    var map = unit.getProgram().getUsrPropertyManager().getStringPropertyMap(B4aFacts.ANNOTATIONS);
     String text = map == null ? null : map.getString(unit.getMinAddress());
     var descriptions = new java.util.LinkedHashSet<String>();
     if (unit instanceof ghidra.program.model.listing.Instruction) {
       var function = unit.getProgram().getFunctionManager().getFunctionAt(unit.getMinAddress());
       if (function != null && function.getSignatureSource() == ghidra.program.model.symbol.SourceType.DEFAULT) {
-        descriptions.add("ABI not prepared — Dart > Analyze Current Function");
+        descriptions.add("ABI not prepared — Dart > Analyze Functions...");
       }
       descriptions.addAll(DartSlotViews.at(unit.getProgram(), unit.getMinAddress()));
     }
@@ -48,7 +48,7 @@ public final class B4aAnnotationFieldFactory extends FieldFactory {
     var lines = new ArrayList<FieldElement>();
     String[] parts = text.split("\n", 9);
     for (int i = 0; i < parts.length; i++) {
-      String line = i == 8 ? "… Dart → Show Dart Records for full details" : parts[i];
+      String line = i == 8 ? "… Dart → Browse Dart Records for full details" : parts[i];
       var attributed = new AttributedString(line, ListingColors.CommentColors.EOL, getMetrics());
       lines.add(new TextFieldElement(attributed, i, 0));
     }

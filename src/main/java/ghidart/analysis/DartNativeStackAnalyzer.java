@@ -1,6 +1,6 @@
 package ghidart.analysis;
 
-import ghidart.importer.B4aImporter;
+import ghidart.importer.B4aFacts;
 import ghidra.app.plugin.core.function.StackVariableAnalyzer;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.program.model.address.AddressSet;
@@ -48,7 +48,7 @@ public final class DartNativeStackAnalyzer extends ghidra.app.services.AbstractA
     var properties = program.getUsrPropertyManager();
     var l1 = properties.getStringPropertyMap("ghidart.L1.functions");
     var entries = properties.getStringPropertyMap("ghidart.codeEntries");
-    var exported = properties.getStringPropertyMap(B4aImporter.CODE_FACTS);
+    var exported = properties.getStringPropertyMap(B4aFacts.CODE_FACTS);
     var functions = program.getFunctionManager().getFunctionsOverlapping(selection);
     while (functions.hasNext()) {
       var function = functions.next();

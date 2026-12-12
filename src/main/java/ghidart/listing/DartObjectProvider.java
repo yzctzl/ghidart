@@ -2,7 +2,7 @@ package ghidart.listing;
 
 import com.google.gson.GsonBuilder;
 import ghidra.framework.plugintool.ComponentProviderAdapter;
-import ghidart.importer.B4aImporter;
+import ghidart.importer.B4aFacts;
 import ghidart.snapshot.DartObjectGraph;
 import ghidart.snapshot.DartProgramFacts;
 import ghidra.app.services.GoToService;
@@ -245,25 +245,24 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     var function = program.getFunctionManager().getFunctionContaining(selected);
     analyzeFunction.setEnabled(function != null && analyze != null);
     if (function != null) {
-      var saved = program.getUsrPropertyManager().getStringPropertyMap("ghidart.machineValueUses.v1");
-      if (saved == null || !saved.hasProperty(function.getEntryPoint())) text.append(
-          "No saved function value analysis. Analyze Function prepares ABI and value sources.\n");
-      for (var call : ghidart.analysis.DartValueAnalyzer.callInputs(program, function)) {
+      var saved = ghidart.analysis.DartValueAnalyzer.savedValues(program, function);
+      if (saved.status() != ghidart.analysis.DartValueAnalyzer.ValueStatus.FULL) {
+        text.append(saved.status().description).append(". Dart > Analyze Functions... prepares value sources.\n");
+      }
+      for (var call : saved.calls()) {
         if (view.getSelectedIndex() != 2 && !call.site().equals(selected.toString())) continue;
         text.append(call.site()).append("  ").append(call.input() < 0 ? "Call target: " : "Physical input " + call.input() + ": ")
             .append(call.expression()).append('\n');
         appendSources(text, program, call.sources());
         text.append("  Value: ").append(DartProgramFacts.valueExpression(program, function, call.tree()).get("display").getAsString()).append('\n');
       }
-    }
-    if (function != null) {
-      for (var flow : ghidart.analysis.DartValueAnalyzer.flows(program, function)) {
+      for (var flow : saved.flows()) {
         if (view.getSelectedIndex() != 2 && !flow.site().equals(selected.toString())) continue;
         text.append("Write ").append(flow.width()).append(" bytes at ")
-            .append(flow.base()).append(" + ").append(flow.offset()).append('\n');
+            .append(flow.base()).append(" + 0x").append(Long.toHexString(flow.offset())).append('\n');
         appendSources(text, program, flow.sources());
       }
-      for (var returned : ghidart.analysis.DartValueAnalyzer.returnValues(program, function)) {
+      for (var returned : saved.returns()) {
         if (view.getSelectedIndex() != 2 && !returned.site().equals(selected.toString()) && !selected.equals(function.getEntryPoint())) continue;
         text.append("Return at ").append(returned.site()).append(": ")
             .append(returned.expression()).append('\n');
@@ -304,7 +303,7 @@ final class DartObjectProvider extends ComponentProviderAdapter {
           if (characters != null && characters.getLength() == expected) appendCharacters(text, characters, view.getSelectedIndex() == 4);
         }
       }
-      text.append('\n').append(source.equals(B4aImporter.FACTS) ? "b4a export" : "Decoded AOT").append('\n');
+      text.append('\n').append(source.equals(B4aFacts.FACTS) ? "b4a export" : "Decoded AOT").append('\n');
       if (rawRecords) text.append(json.toJson(node)).append('\n');
       else {
         appendSummary(text, node, "");
@@ -324,13 +323,6 @@ final class DartObjectProvider extends ComponentProviderAdapter {
     }
     if (text.toString().indexOf("\n") == text.length() - 1) {
       text.append("Follow a relationship below for its decoded object or declaration.\n");
-    }
-    for (var flow : DartProgramFacts.valueFlows(program, selected)) {
-      if (!flow.site().equals(selected.toString())) continue;
-      text.append("\nWrite ").append(flow.width()).append(" bytes to ").append(flow.base())
-          .append(" + 0x").append(Long.toHexString(flow.offset())).append('\n');
-      for (var source : flow.sources()) text.append(source.conditional() ? "Possible " : "").append(source.kind()).append(" at ")
-          .append(source.site()).append(": ").append(source.detail()).append('\n');
     }
     classLayout.setEnabled(selectedLayout != null
         && tool.getService(ghidra.app.services.DataTypeManagerService.class) != null);

@@ -34,8 +34,8 @@ public final class DartConstantPool extends ConstantPool {
   }
 
   public static Evidence evidence(Program program, Address site) {
-    var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
-    Address modelRecord = ghidart.listing.DartSlotViews.forRecord(program, site);
+    var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    Address modelRecord = DartObjectGraph.slotPeer(program, site);
     if (facts != null && modelRecord != null && facts.hasProperty(modelRecord)) site = modelRecord;
     String raw = facts == null ? null : facts.getString(site);
     if (raw != null && raw.contains("\"poolRef\"")) return string(program, site);
@@ -52,7 +52,7 @@ public final class DartConstantPool extends ConstantPool {
       if (model.contains(site)) return exportedString(program, site);
       for (var ref : program.getReferenceManager().getReferencesFrom(site)) {
         if (ref.getReferenceType() != RefType.READ || !model.contains(ref.getToAddress())
-            || ghidart.listing.DartSlotViews.forRecord(program, ref.getToAddress()) != null) continue;
+            || DartObjectGraph.slotPeer(program, ref.getToAddress()) != null) continue;
         if (slot != null) return new Evidence(null, null, "Several exported pool slots are read here.");
         slot = ref.getToAddress();
       }
@@ -62,7 +62,7 @@ public final class DartConstantPool extends ConstantPool {
   }
 
   private static Evidence string(Program program, Address slot) {
-    var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
+    var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
     String raw = facts == null ? null : facts.getString(slot);
     if (raw == null) return new Evidence(slot, null, "The read target has no validated L2 slot record.");
     var entry = JsonParser.parseString(raw).getAsJsonObject();
@@ -73,8 +73,7 @@ public final class DartConstantPool extends ConstantPool {
       return new Evidence(slot, null, "This slot contains " + entry.get("kind").getAsString()
           + "; native String substitution does not apply.");
     }
-    if (!entry.has("stableTaggedBits") || !entry.has("bits")
-        || entry.get("bits").getAsInt() != entry.get("stableTaggedBits").getAsInt()) {
+    if (!DartObjectGraph.stableTagged(entry)) {
       return new Evidence(slot, null,
           "The initial object is recorded, but slot traits do not prove an immutable tagged value.");
     }
@@ -108,7 +107,7 @@ public final class DartConstantPool extends ConstantPool {
   private static Evidence exportedString(Program program, Address slot) {
     // Only recognize a stable String from the typed export. Its value can be
     // known even when no unique position for the characters exists in the file.
-    String value = ghidart.listing.DartSlotViews.exportedString(program, slot, true);
+    String value = ghidart.importer.B4aFacts.exportedString(program, slot, true);
     if (value == null || value.indexOf(0) >= 0
         || !java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(value)) {
       return new Evidence(slot, null, "No stable native String literal can be substituted for this slot.");

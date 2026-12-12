@@ -4,8 +4,7 @@ import com.google.gson.Gson;
 import ghidart.analysis.DartAnalysisLog;
 import ghidart.analysis.DartFunctionAnalyzer;
 import ghidart.analysis.DartPoolReferences;
-import ghidart.datatype.DartLatin1DataType;
-import ghidart.datatype.DartUtf16DataType;
+import ghidart.datatype.DartStrings;
 import ghidart.importer.DartAotAnalyzer;
 import ghidart.importer.DartCodeIndex;
 import ghidra.app.util.importer.MessageLog;
@@ -45,16 +44,26 @@ import java.util.Set;
  * Functions use the same bounded publisher as b4a; this class owns no CFG engine.
  */
 public final class DartSnapshotAnalyzer {
-  private static final String FACTS = "ghidart.L2.objects.v1";
   private static final String OWNER = "ghidart.L2";
   private static final int FACT_GENERATION = 10;
   private static final Gson JSON = new Gson();
-  private static final String PARENT_FILE = "Parent AOT file";
   private String parentFile = "";
 
   public record Snapshot(String scope, Address data, Address instructions, byte[] bytes,
       DartClusterParser.Result objects, DartInstructionsTable table,
-      List<DartCodeIndex.CodeUnit> units, boolean vmReferences, String identity) {}
+      List<DartCodeIndex.CodeUnit> units, boolean vmReferences, String identity)
+      implements DartPoolReferences.Source {
+    @Override public List<DartPoolReferences.Range> ranges() {
+      return table.uniqueRanges.stream().map(payload -> {
+        Address start = instructions.add(payload.pcOffset);
+        return new DartPoolReferences.Range(start, start.add(payload.size - 1));
+      }).toList();
+    }
+
+    @Override public Map<Integer, Address> fileTargets(Program program) throws IOException {
+      return DartSnapshotAnalyzer.fileTargets(program, this);
+    }
+  }
 
   /** Only complete, unambiguous scopes may survive another scope's rejection. */
   private record Recovery(List<Snapshot> snapshots, String failure) {}
@@ -70,12 +79,12 @@ public final class DartSnapshotAnalyzer {
   }
 
   public void registerOptions(Options options, Program program) {
-    options.registerOption(PARENT_FILE, "", null,
+    options.registerOption(ghidart.analysis.DartOptions.PARENT_FILE, "", null,
         "Parent AOT binary for a non-root loading unit. Empty uses the standard sibling filename.");
   }
 
   public void optionsChanged(Options options, Program program) {
-    parentFile = options.getString(PARENT_FILE, "");
+    parentFile = options.getString(ghidart.analysis.DartOptions.PARENT_FILE, "");
   }
 
   public boolean added(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log)
@@ -109,7 +118,7 @@ public final class DartSnapshotAnalyzer {
         boolean slotDisplay = enhance(program, OWNER + ".slotDisplay", 1, "slot display", () -> {
           ghidart.listing.DartSlotViews.upgradeAnchors(program, monitor);
         }, monitor, log);
-        ghidart.importer.B4aImporter.restoreModelReferences(program, monitor);
+        ghidart.importer.B4aFacts.restoreModelReferences(program, monitor);
         monitor.checkCancelled();
         boolean partial = !recovery.failure().isEmpty() || !slotDisplay
             || snapshots.stream().anyMatch(snapshot -> program.getOptions(OWNER)
@@ -149,7 +158,7 @@ public final class DartSnapshotAnalyzer {
       boolean published = java.util.Arrays.stream(program.getMemory().getBlocks())
           .anyMatch(block -> block.getName().startsWith("DartObjects_"));
       var managed = findManagedExecutableRange(program);
-      if (published || ghidart.importer.B4aImporter.isImported(program)) {
+      if (published || ghidart.importer.B4aFacts.isImported(program)) {
         log.appendMsg("Dart AOT Objects", reason
             + "; existing imported generation preserved; automatic boundary recovery was not run.");
       } else if (!managed.isEmpty()) {
@@ -736,7 +745,7 @@ public final class DartSnapshotAnalyzer {
       Address slot = anchor.add((references + objects.imagePoolEntries().size()) * 8);
       monitor.initialize(rootSlots, "Publishing Dart roots and dispatch table");
       for (var root : roots.references().entrySet()) {
-        rootSlot(program, facts, slot, anchor, root.getKey(), root.getValue(), true);
+        rootSlot(program, facts, slot, anchor, root.getKey(), root.getValue(), null);
         slot = slot.add(8);
         monitor.checkCancelled();
         monitor.increment();
@@ -745,7 +754,7 @@ public final class DartSnapshotAnalyzer {
       for (int table = 0; table < fieldTables.length; table++) {
         String name = table == 0 ? "static_fields" : "shared_static_fields";
         for (int index = 0; index < fieldTables[table].length; index++) {
-          rootSlot(program, facts, slot, anchor, name + "[" + index + "]", fieldTables[table][index], true);
+          rootSlot(program, facts, slot, anchor, name + "[" + index + "]", fieldTables[table][index], null);
           slot = slot.add(8);
           monitor.checkCancelled();
           monitor.increment();
@@ -755,7 +764,7 @@ public final class DartSnapshotAnalyzer {
       Map<Long, Address> targets = dispatchTargets(snapshot);
       for (int index = 0; index < dispatch.length; index++) {
         // These are Code indices, not snapshot reference IDs or addresses.
-        rootSlot(program, facts, slot, anchor, "dispatch[" + index + "]", dispatch[index], false);
+        rootSlot(program, facts, slot, anchor, "dispatch[" + index + "]", dispatch[index], index);
         Address target = targets.get(dispatch[index]);
         if (target != null) {
           reference(program, slot, target);
@@ -786,7 +795,7 @@ public final class DartSnapshotAnalyzer {
     // A null primary preserves that owner while still contributing L2 alternate
     // entry labels and bounded disassembly, hence their real string/pool references.
     var units = snapshot.units();
-    if (ghidart.importer.B4aImporter.isImported(program)) {
+    if (ghidart.importer.B4aFacts.isImported(program)) {
       var merged = new java.util.ArrayList<DartCodeIndex.CodeUnit>();
       for (var unit : units) {
         monitor.checkCancelled();
@@ -839,12 +848,12 @@ public final class DartSnapshotAnalyzer {
     for (var cls : snapshot.objects().classes) {
       monitor.checkCancelled();
       monitor.increment();
-      ghidart.importer.B4aImporter.annotateClass(program, anchor.add(cls.refId * 8L), cls.classId);
+      ghidart.importer.B4aFacts.annotateClass(program, anchor.add(cls.refId * 8L), cls.classId);
     }
     boolean complete = snapshot.objects().opaqueObjects.isEmpty();
     complete &= enhance(program, OWNER + "." + snapshot.scope() + ".stringData", 1,
         "string data", () -> {
-          prepareSnapshotData(program, snapshot.data(), snapshot.bytes().length, monitor);
+          DartStrings.prepareSnapshotData(program, snapshot.data(), snapshot.bytes().length, monitor);
           int defined = 0;
           int conflicts = 0;
           Address firstConflict = null;
@@ -856,7 +865,7 @@ public final class DartSnapshotAnalyzer {
             if (length > 0) {
               boolean created;
               try {
-                created = defineString(program, payload, length, string.isOneByte);
+                created = DartStrings.defineString(program, payload, length, string.isOneByte);
               } catch (IOException e) {
                 created = false;
               }
@@ -879,6 +888,8 @@ public final class DartSnapshotAnalyzer {
     complete &= enhance(program, semantics, 3, "semantic facts", () -> {
       publishSemanticFacts(program, snapshot, anchor, monitor);
     }, monitor, log);
+    complete &= enhance(program, OWNER + "." + snapshot.scope() + ".poolFacts", 1,
+        "PP slot facts", () -> publishPoolFacts(program, snapshot, anchor, monitor), monitor, log);
     complete &= enhance(program, option, 11, "symbol hierarchy", () -> {
       DartSnapshotSymbols.publish(program, snapshot, anchor, monitor, log);
     }, monitor, log);
@@ -940,6 +951,27 @@ public final class DartSnapshotAnalyzer {
       log.appendMsg("Dart AOT Objects", label + " incomplete: " + e.getMessage()
           + "; validated facts retained; this step will retry on reanalysis.");
       return false;
+    }
+  }
+
+  // A namespace collision must not change which PP loads can be lifted. The
+  // separate stamp also repairs older databases whose symbol pass was interrupted.
+  private static void publishPoolFacts(Program program, Snapshot snapshot, Address anchor,
+      TaskMonitor monitor) throws IOException, CancelledException {
+    var objects = snapshot.objects();
+    if (objects.imagePoolEntries().isEmpty()) return;
+    var facts = property(program);
+    var targets = fileTargets(program, snapshot);
+    long position = objects.header.numObjects + 1L;
+    monitor.initialize(objects.imagePoolEntries().size(), "Linking Dart pool slots");
+    for (var entry : objects.imagePoolEntries()) {
+      monitor.checkCancelled();
+      monitor.increment();
+      Address slot = anchor.add(position++ * 8);
+      detail(facts, slot, "stableTaggedBits", entry.stableTaggedBits(objects.profile));
+      if (entry.kind != DartClusterParser.PoolEntryKind.TAGGED) continue;
+      Address target = targets.get(entry.refId);
+      if (target != null) reference(program, slot, target);
     }
   }
 
@@ -1121,64 +1153,29 @@ public final class DartSnapshotAnalyzer {
 
   /** Materialize a named root or table slot without pretending it is a runtime address. */
   private static void rootSlot(Program program, StringPropertyMap facts, Address slot,
-      Address anchor, String name, long value, boolean objectReference) throws IOException {
+      Address anchor, String name, long value, Integer dispatchIndex) throws IOException {
     try {
       program.getListing().createData(slot, QWordDataType.dataType);
       program.getMemory().setLong(slot, value);
     } catch (ghidra.program.model.util.CodeUnitInsertionException | MemoryAccessException e) {
       throw new IOException("logical root slot collision", e);
     }
-    facts.add(slot, JSON.toJson(Map.of("kind", objectReference ? "RootReference" : "DispatchCodeIndex",
-        "name", name, "value", value)));
+    facts.add(slot, JSON.toJson(dispatchIndex == null
+        ? Map.of("kind", "RootReference", "name", name, "value", value)
+        : Map.of("kind", "DispatchCodeIndex", "index", dispatchIndex, "name", name, "value", value)));
     program.getListing().setComment(slot, ghidra.program.model.listing.CommentType.EOL, name);
-    if (objectReference && value > 0) reference(program, slot, anchor.add(value * 8));
+    if (dispatchIndex == null && value > 0) reference(program, slot, anchor.add(value * 8));
   }
 
-  /** ELF object symbols describe storage; their undefined arrays are not object types. */
+  /** Compatibility entry points for existing Ghidra scripts. */
   public static void prepareSnapshotData(Program program, Address start, long extent, TaskMonitor monitor)
       throws CancelledException {
-    var listing = program.getListing();
-    var data = listing.getDefinedDataAt(start);
-    if (data == null || !ghidra.program.model.data.Undefined.isUndefinedArray(data.getDataType())) return;
-    if (data.getLength() > extent) return;
-    for (var symbol : program.getSymbolTable().getSymbols(start)) {
-      if (symbol.getSource() != SourceType.IMPORTED) continue;
-      String name = symbol.getName().replaceFirst("^_+", "");
-      if (!Set.of("kDartVmSnapshotData", "kDartIsolateSnapshotData", "kDartSnapshotData").contains(name)) continue;
-      // Clear only the loader's raw placeholder, after full L2 validation and
-      // inside the publication transaction. Labels, bytes and references stay.
-      monitor.setMessage("Preserving references in raw Dart snapshot data");
-      var references = program.getReferenceManager();
-      var saved = new ArrayList<ghidra.program.model.symbol.Reference>();
-      var region = new ghidra.program.model.address.AddressSet(data.getMinAddress(), data.getMaxAddress());
-      for (var address : references.getReferenceSourceIterator(region, true)) {
-        monitor.checkCancelled();
-        java.util.Collections.addAll(saved, references.getReferencesFrom(address));
-      }
-      monitor.initialize(data.getLength(), "Clearing raw Dart snapshot placeholder");
-      listing.clearCodeUnits(data.getMinAddress(), data.getMaxAddress(), false, monitor);
-      for (var reference : saved) references.addReference(reference);
-      return;
-    }
+    DartStrings.prepareSnapshotData(program, start, extent, monitor);
   }
 
   public static boolean defineString(Program program, Address payload, int length, boolean latin1)
       throws IOException {
-    var listing = program.getListing();
-    var existing = listing.getDefinedDataContaining(payload);
-    if (existing != null) {
-      return existing.getAddress().equals(payload)
-          && existing.hasStringValue() && existing.getLength() == length;
-    }
-    if (listing.getInstructionContaining(payload) != null) return false;
-    var region = new ghidra.program.model.address.AddressSet(payload, payload.add(length - 1));
-    if (listing.getInstructions(region, true).hasNext() || listing.getDefinedData(region, true).hasNext()) return false;
-    try {
-      listing.createData(payload, latin1 ? new DartLatin1DataType() : new DartUtf16DataType(), length);
-      return true;
-    } catch (ghidra.program.model.util.CodeUnitInsertionException e) {
-      throw new IOException("string data insertion failed", e);
-    }
+    return DartStrings.defineString(program, payload, length, latin1);
   }
 
   /** Keep complementary facts for one serialized identity instead of overwriting them. */
@@ -1192,10 +1189,10 @@ public final class DartSnapshotAnalyzer {
 
   private static StringPropertyMap property(Program program) throws IOException {
     var manager = program.getUsrPropertyManager();
-    var existing = manager.getStringPropertyMap(FACTS);
+    var existing = manager.getStringPropertyMap(DartObjectGraph.FACTS);
     if (existing != null) return existing;
     try {
-      return manager.createStringPropertyMap(FACTS);
+      return manager.createStringPropertyMap(DartObjectGraph.FACTS);
     } catch (ghidra.util.exception.DuplicateNameException e) {
       throw new IOException("object property conflict", e);
     }

@@ -18,6 +18,26 @@ import java.util.List;
  * references migrate transactionally; user references and file-backed refs survive.
  */
 public final class DartObjectGraph {
+  public static final String FACTS = "ghidart.L2.objects.v1";
+
+  /** An initial object is not necessarily a constant. The snapshot profile
+   * determines the stable trait bits, never the listing or the consumer.
+   */
+  public static boolean stableTagged(com.google.gson.JsonObject slot) {
+    return slot.has("kind") && "TAGGED".equals(slot.get("kind").getAsString())
+        && slot.has("stableTaggedBits") && slot.has("bits")
+        && slot.get("bits").getAsInt() == slot.get("stableTaggedBits").getAsInt();
+  }
+
+  public static final String SLOT_RECORDS = "ghidart.slotRecords";
+
+  /** Bidirectional association between a PP overlay and the retained slot identity. */
+  public static Address slotPeer(Program program, Address record) {
+    var map = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.SLOT_RECORDS);
+    String value = map == null ? null : map.getString(record);
+    return value == null ? null : program.getAddressFactory().getAddress(value);
+  }
+
   private static final String OUT = "ghidart.objects.out";
   private static final String IN = "ghidart.objects.in";
   private static final String NAMES = "ghidart.objects.names";
@@ -99,7 +119,7 @@ public final class DartObjectGraph {
     var block = program.getMemory().getBlock(address);
     if (block != null) return block.isArtificial() && block.getName().startsWith("DartObjects_");
     if (!address.getAddressSpace().getName().equals("OTHER") || name(program, address) == null) return false;
-    var exported = program.getUsrPropertyManager().getStringPropertyMap(ghidart.importer.B4aImporter.FACTS);
+    var exported = program.getUsrPropertyManager().getStringPropertyMap(ghidart.importer.B4aFacts.FACTS);
     return exported != null && exported.hasProperty(address);
   }
 
@@ -202,7 +222,7 @@ public final class DartObjectGraph {
     var block = program.getMemory().getBlock(address);
     if (block == null) return name; // Private imported declaration, without a Listing address.
     if (name == null) {
-      var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
+      var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
       String record = facts == null ? null : facts.getString(address);
       if (record != null) {
         var object = com.google.gson.JsonParser.parseString(record).getAsJsonObject();
@@ -233,7 +253,7 @@ public final class DartObjectGraph {
       var block = program.getMemory().getBlock(edge.getFromAddress());
       return block != null && block.getName().startsWith("DartSlots_") ? "slot record" : "declaration";
     }
-    var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
+    var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
     String stored = facts == null ? null : facts.getString(edge.getFromAddress());
     if (stored == null) return "object relation";
     var node = com.google.gson.JsonParser.parseString(stored).getAsJsonObject();

@@ -36,6 +36,7 @@ import java.util.List;
 
 /** Opt-in CFG recovery; existing function definitions remain user-controlled. */
 public final class DartFunctionAnalyzer {
+  static final String NAME = "Dart Machine Code Functions";
   public static final String INCOMPLETE_TAG = "Dart: incomplete CFG";
   private static final String JUMPS = "ghidart.L1.jumps.v1";
   private static final int OUTSIDE = 1;
@@ -44,8 +45,6 @@ public final class DartFunctionAnalyzer {
   private static final int INDIRECT = 8;
   private static final int BUDGET = 16;
   private static final int FALLTHROUGH_ENTRY = 32;
-  private static final String ENTRY_OPTION = "Confirmed entry addresses";
-  private static final String SCAN_OPTION = "Scan unreferenced entries";
   private String configuredEntries = "";
   private boolean scanEntries = true;
 
@@ -70,7 +69,7 @@ public final class DartFunctionAnalyzer {
     return previous.endsWith(body.toString());
   }
 
-  public String getName() { return "Dart Machine Code Functions"; }
+  public String getName() { return NAME; }
 
   public boolean canAnalyze(Program program) {
     return "AARCH64:LE:64:dart".equals(program.getLanguageID().toString());
@@ -82,21 +81,21 @@ public final class DartFunctionAnalyzer {
   }
 
   public void registerOptions(Options options, Program program) {
-    options.registerOption(ENTRY_OPTION, "", null,
+    options.registerOption(DartOptions.ENTRY_OPTION, "", null,
         "Optional confirmed database addresses (hex, separated by spaces or commas).");
-    options.registerOption(SCAN_OPTION, true, null,
+    options.registerOption(DartOptions.SCAN_OPTION, true, null,
         "Find frame and post-terminator candidates inside the selected managed code region.");
   }
 
   public void optionsChanged(Options options, Program program) {
-    configuredEntries = options.getString(ENTRY_OPTION, "").trim();
-    scanEntries = options.getBoolean(SCAN_OPTION, true);
+    configuredEntries = options.getString(DartOptions.ENTRY_OPTION, "").trim();
+    scanEntries = options.getBoolean(DartOptions.SCAN_OPTION, true);
   }
 
   public boolean added(Program program, AddressSetView selection, TaskMonitor monitor,
       MessageLog log) throws CancelledException {
     try (var output = new DartAnalysisLog(program, log)) {
-      if (ghidart.importer.B4aImporter.isImported(program)) {
+      if (ghidart.importer.B4aFacts.isImported(program)) {
         output.messages().appendMsg(getName(), "Skipped: b4a already supplies validated boundaries. Existing imported ranges were preserved.");
         return true;
       }

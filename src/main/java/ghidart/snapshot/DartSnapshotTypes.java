@@ -52,7 +52,7 @@ final class DartSnapshotTypes {
       if (storage.isStatic() || storage.offsetOrId() == null
           || storage.offsetOrId() > Integer.MAX_VALUE) continue;
       var block = program.getMemory().getBlock("DartObjects_" + snapshot.scope());
-      var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
+      var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
       var identity = block.getStart().add(field.refId * 8L);
       String stored = facts.getString(identity);
       var json = stored == null ? new com.google.gson.JsonObject()
@@ -82,7 +82,7 @@ final class DartSnapshotTypes {
         continue;
       }
       var block = program.getMemory().getBlock("DartObjects_" + snapshot.scope());
-      var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
+      var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
       var identity = block.getStart().add(cls.refId * 8L);
       String stored = facts.getString(identity);
       // Inherited declarations in loading units may only have a raw record.
@@ -150,7 +150,7 @@ final class DartSnapshotTypes {
       }
       // L3 can be imported before or after L2. Enrich this same Structure,
       // rather than making native tagged pointers use a parallel class model.
-      ghidart.importer.B4aImporter.annotateClass(program, identity, cls.classId);
+      ghidart.importer.B4aFacts.annotateClass(program, identity, cls.classId);
     }
     log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + created
         + " target class layouts, " + existing + " existing layouts preserved, " + skipped

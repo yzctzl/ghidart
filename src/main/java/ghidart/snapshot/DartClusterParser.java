@@ -395,7 +395,11 @@ public final class DartClusterParser {
 
     /** Byte offset relative to the untagged ObjectPool pointer: {@code index * 8 + 16}. */
     public long byteOffsetFromUntaggedPool() {
-      return (long) index * 8L + 16L;
+      return byteOffsetFromUntaggedPool(index);
+    }
+
+    public static long byteOffsetFromUntaggedPool(long index) {
+      return index * 8L + 16L;
     }
 
     /**

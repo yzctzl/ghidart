@@ -1,7 +1,7 @@
 package ghidart.listing;
 
 import ghidart.snapshot.DartObjectGraph;
-import ghidart.snapshot.DartSnapshotAnalyzer;
+import ghidart.analysis.DartPoolReferences;
 import ghidra.program.model.address.Address;
 import ghidart.datatype.DartSlotDataType;
 import ghidra.program.model.data.Undefined;
@@ -30,7 +30,6 @@ import ghidra.program.model.pcode.Varnode;
  * when L2 supplies its exact pool identity, avoiding a second set of slots.
  */
 public final class DartSlotViews {
-  private static final String LINKS = "ghidart.slotRecords";
   private DartSlotViews() {}
 
   public static Address exportedStructure(Program program, String structure, long length,
@@ -183,7 +182,7 @@ public final class DartSlotViews {
     }
     Address record = forRecord(program, model);
     if (record != null) {
-      var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
+      var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
       String stored = facts == null ? null : facts.getString(record);
       if (stored != null) {
         var slot = com.google.gson.JsonParser.parseString(stored).getAsJsonObject();
@@ -228,12 +227,7 @@ public final class DartSlotViews {
   }
 
   public static String exportedString(Program program, Address model, boolean stableOnly) {
-    var facts = program.getUsrPropertyManager().getStringPropertyMap(ghidart.importer.B4aImporter.POOL_FACTS);
-    String raw = facts == null ? null : facts.getString(model);
-    if (raw == null) return null;
-    var slot = com.google.gson.JsonParser.parseString(raw).getAsJsonObject();
-    if (!slot.has("string") || stableOnly && !slot.get("stable").getAsBoolean()) return null;
-    return slot.get("string").getAsString();
+    return ghidart.importer.B4aFacts.exportedString(program, model, stableOnly);
   }
 
   public static void dataReference(Program program, Address from, Address to) {
@@ -338,12 +332,10 @@ public final class DartSlotViews {
   }
 
   public static Address forRecord(Program program, Address record) {
-    var map = program.getUsrPropertyManager().getStringPropertyMap(LINKS);
-    String value = map == null ? null : map.getString(record);
-    return value == null ? null : program.getAddressFactory().getAddress(value);
+    return DartObjectGraph.slotPeer(program, record);
   }
 
-  public static void publishPools(Program program, DartSnapshotAnalyzer.Snapshot snapshot,
+  public static void publishPools(Program program, DartPoolReferences.Source snapshot,
       Address anchor, TaskMonitor monitor) throws IOException, CancelledException {
     var objects = snapshot.objects();
     Integer global = objects.roots.references().get("object_store.global_object_pool");
@@ -386,8 +378,8 @@ public final class DartSlotViews {
         }
         owners.put(pool.getKey(), DartNamespaces.namespace(program, scope, "pool_" + pool.getKey(), false, SourceType.ANALYSIS));
       }
-      var map = program.getUsrPropertyManager().getStringPropertyMap(LINKS);
-      if (map == null) map = program.getUsrPropertyManager().createStringPropertyMap(LINKS);
+      var map = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.SLOT_RECORDS);
+      if (map == null) map = program.getUsrPropertyManager().createStringPropertyMap(DartObjectGraph.SLOT_RECORDS);
       long position = objects.header.numObjects + 1L;
       monitor.initialize(objects.imagePoolEntries().size(), "Publishing named Dart PP slots");
       for (var entry : objects.imagePoolEntries()) {

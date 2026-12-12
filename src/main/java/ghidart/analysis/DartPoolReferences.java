@@ -1,7 +1,6 @@
 package ghidart.analysis;
 
 import ghidart.snapshot.DartClusterParser;
-import ghidart.snapshot.DartSnapshotAnalyzer;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.listing.Program;
@@ -29,6 +28,16 @@ import java.util.Map;
 public final class DartPoolReferences {
   public record Range(Address start, Address end) {}
 
+  /** Narrow input for both PP publication and native access scanning.
+   * No reader, generation selection or transaction management lives here.
+   */
+  public interface Source {
+    String scope();
+    DartClusterParser.Result objects();
+    List<Range> ranges();
+    Map<Integer, Address> fileTargets(Program program) throws IOException;
+  }
+
   @FunctionalInterface
   public interface Access {
     boolean link(Address site, long offset, RefType type);
@@ -37,12 +46,12 @@ public final class DartPoolReferences {
   private record Key(Address address, int size) {}
   private record Value(boolean pp, long offset) {}
 
-  public static int publish(Program program, DartSnapshotAnalyzer.Snapshot snapshot, Address anchor,
+  public static int publish(Program program, Source snapshot, Address anchor,
       TaskMonitor monitor) throws CancelledException, IOException {
     var objects = snapshot.objects();
     Integer pool = objects.roots.references().get("object_store.global_object_pool");
     if (pool == null || objects.globalPool().isEmpty()) return 0;
-    var destinations = DartSnapshotAnalyzer.fileTargets(program, snapshot);
+    var destinations = snapshot.fileTargets(program);
     var slots = new HashMap<Long, Address>();
     var entries = new HashMap<Long, DartClusterParser.PoolEntry>();
     long position = objects.header.numObjects + 1L;
@@ -54,16 +63,12 @@ public final class DartPoolReferences {
       }
       position++;
     }
-    var ranges = snapshot.table().uniqueRanges.stream().map(payload -> {
-      Address start = snapshot.instructions().add(payload.pcOffset);
-      return new Range(start, start.add(payload.size - 1));
-    }).toList();
-    return scan(program, ranges, (site, offset, type) -> {
+    return scan(program, snapshot.ranges(), (site, offset, type) -> {
       Address target = slots.get(offset);
       if (target == null) return false;
       ghidart.snapshot.DartObjectGraph.link(program, site, target, type);
       ghidart.listing.DartSlotViews.access(program, site, target, type);
-      ghidart.importer.B4aImporter.annotatePoolSlot(program, site, target, offset);
+      ghidart.importer.B4aFacts.annotatePoolSlot(program, site, target, offset);
       var entry = entries.get(offset);
       if (type == RefType.READ && entry.kind == DartClusterParser.PoolEntryKind.TAGGED) {
         var destination = destinations.get(entry.refId);
@@ -146,8 +151,8 @@ public final class DartPoolReferences {
    */
   static int nameValues(Program program, ghidra.program.model.listing.Function function,
       ghidra.program.model.pcode.HighFunction high, boolean poolNames, boolean threadNames,
-      TaskMonitor monitor) throws CancelledException {
-    var facts = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L2.objects.v1");
+      java.util.function.BiPredicate<Varnode, String> assignName, TaskMonitor monitor) throws CancelledException {
+    var facts = program.getUsrPropertyManager().getStringPropertyMap(ghidart.snapshot.DartObjectGraph.FACTS);
     int named = 0;
     var loads = new HashMap<Address, java.util.List<PcodeOp>>();
     for (var it = high.getPcodeOps(); it.hasNext();) {
@@ -170,12 +175,11 @@ public final class DartPoolReferences {
         var slot = com.google.gson.JsonParser.parseString(json).getAsJsonObject();
         if (!slot.has("poolRef") || !slot.has("index")) continue;
         if (offset != null) { ambiguous = true; break; }
-        offset = slot.get("index").getAsLong() * 8 + 16;
+        offset = DartClusterParser.PoolEntry.byteOffsetFromUntaggedPool(slot.get("index").getAsLong());
         poolSlot = reference.getToAddress();
       }
       if (poolNames && !ambiguous && offset != null) {
-        if (DartValueAnalyzer.nameExpression(program, function, high,
-            site.getValue().getFirst().getOutput(),
+        if (assignName.test(site.getValue().getFirst().getOutput(),
             "pp_" + Long.toHexString(offset) + valueName(program, poolSlot))) named++;
       } else if (threadNames && offset == null) {
         Address field = null;
@@ -193,8 +197,7 @@ public final class DartPoolReferences {
           if (block.getName().startsWith("DartSlots_THR_")) {
             name = block.getName().substring("DartSlots_THR_".length()) + "_" + name;
           }
-          if (DartValueAnalyzer.nameExpression(program, function, high,
-              site.getValue().getFirst().getOutput(), "thr_" + name)) named++;
+          if (assignName.test(site.getValue().getFirst().getOutput(), "thr_" + name)) named++;
         }
       }
     }

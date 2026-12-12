@@ -1391,6 +1391,40 @@ public final class DartFunctionAnalyzer {
     }
   }
 
+  /** Recover the ordinary ARM64 entry before disassembly when Code.payloadInfo
+   * is unavailable. MonomorphicCheckedEntryAOT branches back to the THR miss
+   * trampoline. A bare THR tail call is itself a valid, different function. */
+  public static int normalEntryOffset(ByteBuffer text, int pc, int size, int normal) {
+    if (size <= normal) return 0;
+    int first = text.getInt(pc);
+    int second = text.getInt(pc + 4);
+    int checked = text.getInt(pc + 8);
+    if ((first & 0xffc003ff) == 0xf9400350 && second == 0xd61f0200) { // ldr x16,[THR]; br x16
+      int cmp;
+      if (normal == 20 && checked == 0x78401010) { // ldurh w16,[x0,#1]
+        cmp = 12;
+      } else if (normal == 24 && checked == 0xf85ff010 && text.getInt(pc + 12) == 0xd34c7e10) {
+        cmp = 16; // ldur x16,[x0,#-1]; ubfx x16,x16,#12,#20
+      } else {
+        return 0;
+      }
+      int branch = 0x54000001 | ((-(cmp + 4) / 4 & 0x7ffff) << 5);
+      if ((text.getInt(pc + cmp) & 0x7fffffff) == 0x6b1004bf
+          && text.getInt(pc + cmp + 4) == branch) return cmp + 8;
+    }
+    // GenerateFixCallersTargetStub uses BranchOnMonomorphicCheckedEntryJIT:
+    // BRK padding surrounds a single forward branch to the alternate body.
+    if (first == 0xd4200000 && second == first && (checked & 0xfc000000) == 0x14000000) {
+      int target = 8 + (checked & 0x03ffffff) * 4;
+      // The JIT padding can extend past the entry cached by the AOT reader.
+      for (int offset = 12; offset < normal; offset += 4) {
+        if (text.getInt(pc + offset) != first) return 0;
+      }
+      if (target > normal && target < size) return normal;
+    }
+    return 0;
+  }
+
   private static AddressSet scanCandidates(Program program, AddressSetView region,
       TaskMonitor monitor) throws CancelledException {
     AddressSet result = new AddressSet();

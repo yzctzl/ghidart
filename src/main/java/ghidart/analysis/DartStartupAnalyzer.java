@@ -56,6 +56,9 @@ public final class DartStartupAnalyzer extends AbstractAnalyzer {
     var l1 = properties.getStringPropertyMap("ghidart.L1.functions");
     var sources = new java.util.ArrayList<String>();
     if (objects != null && objects.getSize() > 0) sources.add("L2");
+    if (program.getOptions("ghidart.L2").getInt("L2.tableRanges", 0) > 0) {
+      sources.add("InstructionsTable");
+    }
     if (B4aFacts.isImported(program)) sources.add("L3");
     if (l1 != null && l1.getSize() > 0) sources.add("L1");
     return String.join(" + ", sources);

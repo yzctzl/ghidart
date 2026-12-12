@@ -95,6 +95,11 @@ public final class DartInstructionsTable {
 
   public static DartInstructionsTable parse(byte[] data, DartSnapshotHeader header,
       DartVersionProfile profile) throws IOException {
+    return parse(data, header, profile, false);
+  }
+
+  private static DartInstructionsTable parse(byte[] data, DartSnapshotHeader header,
+      DartVersionProfile profile, boolean independent) throws IOException {
     if (profile.codeTextOffsetDelta) return fromCodeEntries(List.of());
     if (header.instructionTableDataOffset == 0) {
       if (header.instructionsTableLen != 0) throw new IOException("missing instruction table");
@@ -122,18 +127,59 @@ public final class DartInstructionsTable {
       throw new IOException("invalid instruction table byte container");
     }
     var stream = new DartStream(data, object.position(), (int) (length >>> 1));
-    stream.readUint32(); // Canonical stack-map offset.
+    long canonical = stream.readUint32();
     long count = stream.readUint32();
     long first = stream.readUint32();
     stream.readUint32(); // Padding.
     if (first > count || count > stream.remaining() / 8) {
       throw new IOException("invalid instruction table cardinality");
     }
+    // Without the Code cluster we must check the binary search table in wire
+    // order, before the range constructor sorts slots and coalesces duplicates.
+    long maps = 16 + count * 8;
+    long extent = length >>> 1;
+    if (independent && (count == 0 || count - first != header.instructionsTableLen
+        || !validMap(canonical, maps, extent))) {
+      throw new IOException("instruction table disagrees with snapshot header or stack maps");
+    }
     var entries = new ArrayList<Entry>((int) count);
     for (int i = 0; i < count; i++) {
-      entries.add(new Entry(i, stream.readUint32(), stream.readUint32()));
+      long pc = stream.readUint32();
+      long map = stream.readUint32();
+      if (independent && (!validMap(map, maps, extent)
+          || i > 0 && pc <= entries.getLast().pcOffset())) {
+        throw new IOException("invalid PC order or stack map at slot " + i);
+      }
+      entries.add(new Entry(i, pc, map));
     }
     return new DartInstructionsTable(entries, (int) first, 0);
+  }
+
+  private static boolean validMap(long offset, long maps, long extent) {
+    return offset == 0 || offset >= maps && offset <= extent - Integer.BYTES;
+  }
+
+  /** The first PC independently identifies the section alignment. Choosing the
+   * wrong alignment also moves the last endpoint, even if every PC is in bounds. */
+  static DartInstructionsTable independent(byte[] data, DartSnapshotHeader header,
+      byte[] text) throws IOException {
+    var profile = header.profile;
+    var table = parse(data, header, profile, true);
+    long start = payloadStart(text, 0, profile);
+    long end = readInstructionPayloadEnd(text, 0, profile);
+    if (table.length == 0 || start < 0 || table.entries.getFirst().pcOffset() != start) {
+      throw new IOException("instruction table does not start at the text payload");
+    }
+    return table.withInstructionLimit(end);
+  }
+
+  private static long payloadStart(byte[] bytes, int offset, DartVersionProfile profile)
+      throws IOException {
+    long section = new DartStream(bytes, offset + 8).readInt64();
+    if (section == 0 || (section < 0 && (section & 1) != 0)) return 0x20;
+    if (section < 16 || section > bytes.length - offset - 16L) return -1;
+    // Five words, rounded to kPayloadAlignment (32 bytes since SDK 3.5).
+    return section + roundUp(5 * Long.BYTES, profile.instructionSectionPayloadAlignment);
   }
 
   public static DartInstructionsTable fromCodeEntries(List<DartClusterParser.CodeEntry> codes) {
@@ -158,19 +204,10 @@ public final class DartInstructionsTable {
       var stream = new DartStream(bytes, offset);
       long imageSize = stream.readInt64();
       long section = stream.readInt64();
-      if (imageSize <= 0) return -1;
-      if (section == 0 || (section < 0 && (section & 1) != 0)) {
-        stream.skip(8);
-        long size = stream.readInt64();
-        return size > 0 && size <= imageSize - 0x20 ? 0x20 + size : -1;
-      }
-      if (section < 16 || section > bytes.length - offset - 16L) return -1;
-      stream.setPosition(offset + (int) section + 8);
+      long start = payloadStart(bytes, offset, profile);
+      if (imageSize <= 0 || start < 0) return -1;
+      stream.setPosition(offset + (start == 0x20 ? 24 : (int) section + 8));
       long size = stream.readInt64();
-      // The five serialized words occupy 40 bytes, but HeaderSize includes
-      // payload alignment. SDK 3.5+ rounds them to 64 bytes (object.h and
-      // ImageWriter::WriteText); using 40 truncates the last VM stub.
-      long start = section + roundUp(5 * Long.BYTES, profile.instructionSectionPayloadAlignment);
       return size > 0 && size <= imageSize - start ? start + size : -1;
     } catch (IOException | IllegalArgumentException e) {
       return -1;

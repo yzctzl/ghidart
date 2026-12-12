@@ -58,6 +58,8 @@ public final class DartAnalysisTasks {
     if (!sources.isEmpty()) lines.add("Available analysis records: " + sources);
     String status = program.getOptions("ghidart.L2").getString("L2.status", "not run");
     lines.add("Latest L2 attempt: " + status + ". Existing records may predate this attempt.");
+    int ranges = program.getOptions("ghidart.L2").getInt("L2.tableRanges", 0);
+    if (ranges > 0) lines.add("Independent instruction table: " + ranges + " payload ranges.");
     var function = location == null ? null
         : program.getFunctionManager().getFunctionContaining(location);
     if (function != null) {

@@ -70,5 +70,13 @@ javac -cp "$CP" -d build/unit tests/unit/EngineRootsTest.java
 java -cp "$CP" ghidart.snapshot.EngineRootsTest path/to/split/libapp.so path/to/merged/libapp.so
 ```
 
+For `./gradlew tableTest`, list standalone images with independent tables in
+`local/tableTest.json`. Use a small merged image first, then a split image and
+another merged image. The test damages Alloc, Fill or Roots in a temporary
+database, cycling through those stages. It checks every expected primary
+entry and verifies that its body stays inside the original payload. It also
+damages the first image's table to verify that L1 still runs. The original
+files are never changed.
+
 Run `./gradlew check regressionTest compatibilityTest` for a local release check.
 Open CodeBrowser separately to check menu placement, navigation and responsiveness.

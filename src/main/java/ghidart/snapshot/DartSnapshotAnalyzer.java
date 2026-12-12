@@ -99,26 +99,31 @@ public final class DartSnapshotAnalyzer {
   public boolean analyze(Program program, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
     var result = publishSnapshot(program, monitor, log);
-    result.recoverMissing(program, monitor, log);
-    return result.accepted();
+    boolean recovered = result.recoverMissing(program, monitor, log);
+    return result.accepted() || recovered;
   }
 
   /** Return only the uncovered range. Do not retain decoded clusters while importing b4a. */
-  public record Publication(boolean accepted, AddressSetView missing) {
-    public void recoverMissing(Program program, TaskMonitor monitor, MessageLog log)
+  public record Publication(boolean accepted, AddressSetView missing, boolean tryTables) {
+    public boolean recoverMissing(Program program, TaskMonitor monitor, MessageLog log)
         throws CancelledException {
-      if (missing.isEmpty()) return;
+      if (missing.isEmpty()) return false;
       if (ghidart.importer.B4aFacts.isImported(program)) {
         log.appendMsg("Dart AOT Objects", "Preserved imported b4a boundaries.");
-        return;
+        return false;
       }
-      log.appendMsg("Dart AOT Objects", "Running bounded L1 in the unpublished instruction image.");
       int tx = program.startTransaction("Recover missing Dart boundaries");
       boolean commit = false;
       try {
-        DartFunctionAnalyzer.recover(program, new AddressSet(), missing, true, monitor, log);
+        var remaining = new AddressSet(missing);
+        boolean recovered = tryTables && recoverTables(program, remaining, monitor, log);
+        if (!remaining.isEmpty()) {
+          log.appendMsg("Dart AOT Objects", "Running L1 in the remaining Dart image.");
+          DartFunctionAnalyzer.recover(program, new AddressSet(), remaining, true, monitor, log);
+        }
         monitor.checkCancelled();
         commit = true;
+        return recovered;
       } finally {
         program.endTransaction(tx, commit);
       }
@@ -128,13 +133,17 @@ public final class DartSnapshotAnalyzer {
   public Publication publishSnapshot(Program program, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
     var missing = new AddressSet();
+    boolean tryTables = false;
     try {
-      Recovery recovery = DartLoadingUnits.isUnit(program, parentFile)
+      tryTables = !DartLoadingUnits.isUnit(program, parentFile);
+      Recovery recovery = !tryTables
           ? new Recovery(DartLoadingUnits.read(program, parentFile, monitor), "")
           : readForPublication(program, monitor);
+      // Publication failures are not format failures. Never retry a failed write.
+      tryTables = false;
       List<Snapshot> snapshots = recovery.snapshots();
       if (snapshots.isEmpty()) {
-        return unavailable(program, "UNAVAILABLE", "No mapped AOT snapshot symbols", monitor, log);
+        return unavailable(program, "UNAVAILABLE", "No mapped AOT snapshot symbols", false, monitor, log);
       }
       // Cluster decoding, reference bounds and image ranges are checked before the
       // transaction. No weak caches or partial Results escape this pass.
@@ -154,6 +163,7 @@ public final class DartSnapshotAnalyzer {
             || snapshots.stream().anyMatch(snapshot -> program.getOptions(OWNER)
                 .getBoolean(OWNER + "." + snapshot.scope() + ".partial", false));
         var options = program.getOptions(OWNER);
+        options.removeOption("L2.tableRanges");
         options.setString("L2.status", partial ? "PARTIAL" : "PUBLISHED");
         if (recovery.failure().isEmpty()) {
           options.removeOption("L2.recovery.error");
@@ -167,10 +177,10 @@ public final class DartSnapshotAnalyzer {
       } finally {
         program.endTransaction(transaction, commit);
       }
-      return new Publication(true, missing);
+      return new Publication(true, missing, !recovery.failure().isEmpty());
     } catch (IOException | IllegalArgumentException | MemoryAccessException e) {
       monitor.checkCancelled();
-      return unavailable(program, "REJECTED", "L2 rejected: " + e.getMessage(), monitor, log);
+      return unavailable(program, "REJECTED", "L2 rejected: " + e.getMessage(), tryTables, monitor, log);
     }
   }
 
@@ -179,7 +189,7 @@ public final class DartSnapshotAnalyzer {
    * independent ProgramDB callers need not already have an analysis transaction.
    */
   private static Publication unavailable(Program program, String status, String reason,
-      TaskMonitor monitor, MessageLog log) throws CancelledException {
+      boolean tryTables, TaskMonitor monitor, MessageLog log) throws CancelledException {
     int transaction = program.startTransaction("Coordinate Dart L1 recovery");
     boolean commit = false;
     try {
@@ -189,11 +199,117 @@ public final class DartSnapshotAnalyzer {
       var missing = published ? new AddressSet() : findManagedExecutableRange(program);
       log.appendMsg("Dart AOT Objects", reason + (published ? "; existing snapshot preserved." : ""));
       monitor.checkCancelled();
+      if (tryTables) program.getOptions(OWNER).setString("L2.recovery.error", reason);
       commit = true;
-      return new Publication(!status.equals("REJECTED"), missing);
+      return new Publication(!status.equals("REJECTED"), missing, tryTables);
     } finally {
       program.endTransaction(transaction, commit);
     }
+  }
+
+  // The read-only table survives even when a cluster or root cannot be decoded.
+  // Do not cross scopes: the VM can be intact while only the isolate needs help.
+  private static boolean recoverTables(Program program, AddressSet missing, TaskMonitor monitor,
+      MessageLog log) throws CancelledException {
+    int count = 0;
+    for (String scope : List.of("Vm", "Isolate", "")) {
+      String prefix = "kDart" + scope + "Snapshot";
+      Address text;
+      long size;
+      List<DartCodeIndex.CodeUnit> units;
+      try {
+        text = symbol(program, prefix + (scope.isEmpty() ? "Text" : "Instructions"));
+        if (text == null || !missing.contains(text.add(32))) continue;
+        Address data = symbol(program, prefix + "Data");
+        if (data == null) continue;
+        byte[] image = bytes(program, text, 128);
+        size = new DartStream(image).readInt64();
+        if (size < 128 || size > Integer.MAX_VALUE || !missing.contains(text.add(32), text.add(size - 1))) {
+          continue;
+        }
+        var clustered = clusteredBytes(program, data);
+        var envelope = DartSnapshotHeader.inspect(clustered, 0, scope.equals("Vm"));
+        if (envelope.featureFlags.stream().noneMatch(f -> f.equals("arm64") || f.startsWith("arm64-"))) {
+          continue;
+        }
+        monitor.setMessage("Checking independent Dart instruction table at " + text);
+        var table = independentTable(program, data, clustered, image, envelope, scope.isEmpty(), monitor);
+        units = tableUnits(program, text, bytes(program, text, (int) size), table, monitor);
+      } catch (IOException | MemoryAccessException | IllegalArgumentException e) {
+        log.appendMsg("Dart AOT Objects", prefix + " table unavailable: " + e.getMessage());
+        continue;
+      }
+
+      var stats = DartAotAnalyzer.applyBoundaries(program, units, monitor, log);
+      missing.delete(text.add(32), text.add(size - 1));
+      count += units.size();
+      log.appendMsg("Dart AOT Objects", prefix + ": recovered " + units.size()
+          + " payload ranges from InstructionsTable, " + stats.functionsCreated()
+          + " new functions. No object identities inferred.");
+    }
+    if (count == 0) return false;
+    var options = program.getOptions(OWNER);
+    options.setInt("L2.tableRanges", count);
+    options.setString("L2.status", "PARTIAL");
+    return true;
+  }
+
+  private record TableLayout(DartInstructionsTable table, int normalOffset) {}
+
+  private static TableLayout independentTable(Program program, Address data,
+      byte[] clustered, byte[] image, DartSnapshotHeader envelope, boolean merged, TaskMonitor monitor)
+      throws IOException, MemoryAccessException, CancelledException {
+    TableLayout selected = null;
+    String failure = "no independent instruction table";
+    // Versions that only differ in object fields share one physical table layout.
+    record Layout(int fields, boolean unsigned, int cid, boolean shortCid, int alignment) {}
+    var tried = new java.util.HashSet<Layout>();
+    for (var profile : DartVersionProfile.candidates(envelope)) {
+      monitor.checkCancelled();
+      if (profile.codeTextOffsetDelta
+          || merged != (profile.codeFormat() == DartVersionProfile.CodeFormat.MERGED_TABLE)) continue;
+      if (!tried.add(new Layout(profile.headerFields, profile.fillRefUnsigned,
+          profile.cids.oneByteString, profile.topLevelCid16, profile.instructionSectionPayloadAlignment))) continue;
+      DartInstructionsTable table;
+      try {
+        var header = DartSnapshotHeader.parse(clustered, 0, profile, envelope.isVm);
+        table = DartInstructionsTable.independent(snapshotBytes(program, data, header), header, image);
+      } catch (IOException | IllegalArgumentException | MemoryAccessException e) {
+        failure = e.getMessage();
+        continue;
+      }
+      if (selected != null && (selected.normalOffset() != profile.normalEntryOffset(1)
+          || !selected.table().entries.equals(table.entries)
+          || selected.table().uniqueRanges.getLast().size != table.uniqueRanges.getLast().size)) {
+        throw new IOException("ambiguous independent instruction tables");
+      }
+      selected = new TableLayout(table, profile.normalEntryOffset(1));
+    }
+    if (selected == null) throw new IOException(failure);
+    return selected;
+  }
+
+  private static List<DartCodeIndex.CodeUnit> tableUnits(Program program, Address text, byte[] image,
+      TableLayout layout, TaskMonitor monitor) throws CancelledException {
+    var table = layout.table();
+    var units = new ArrayList<DartCodeIndex.CodeUnit>(table.length);
+    long base = text.subtract(program.getImageBase());
+    var words = java.nio.ByteBuffer.wrap(image).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    for (var range : table.uniqueRanges) {
+      monitor.checkCancelled();
+      long start = base + range.pcOffset;
+      int offset = DartFunctionAnalyzer.normalEntryOffset(
+          words, (int) range.pcOffset, (int) range.size, layout.normalOffset());
+      long entry = start + offset;
+      var entries = new ArrayList<DartCodeIndex.Entry>(3);
+      if (offset != 0) {
+        entries.add(new DartCodeIndex.Entry(start, Set.of("payload")));
+        entries.add(new DartCodeIndex.Entry(start + 8, Set.of("monomorphic")));
+      }
+      entries.add(new DartCodeIndex.Entry(entry, Set.of("primary")));
+      units.add(new DartCodeIndex.CodeUnit(start, start + range.size, entry, entries));
+    }
+    return units;
   }
 
   /** A symbol locates an image, never the containing native text block.
@@ -416,12 +532,7 @@ public final class DartSnapshotAnalyzer {
     if (header.featureFlags.stream().noneMatch(flag -> flag.equals("arm64") || flag.startsWith("arm64-"))) {
       throw new IOException("snapshot is not ARM64");
     }
-    long imageOffset = DartInstructionsTable.roundUp(header.totalSize, header.profile.topLevelCid16 ? 16 : 64);
-    long imageSize = new DartStream(bytes(program, data.add(imageOffset), 8)).readInt64();
-    if (imageSize < 16 || imageSize > Integer.MAX_VALUE - imageOffset) {
-      throw new IOException("invalid read-only data image extent");
-    }
-    byte[] input = bytes(program, data, (int) (imageOffset + imageSize));
+    byte[] input = snapshotBytes(program, data, header);
     monitor.checkCancelled();
     if (vm != null && header.numBaseObjects != vm.header.numObjects) {
       throw new IOException("VM / isolate base-reference counts differ");
@@ -476,6 +587,16 @@ public final class DartSnapshotAnalyzer {
     }
     return new Snapshot(scope, data, instructions, input, objects, table, units, vm != null && !unit,
         HexFormat.of().formatHex(digest.digest()));
+  }
+
+  private static byte[] snapshotBytes(Program program, Address data, DartSnapshotHeader header)
+      throws IOException, MemoryAccessException {
+    long imageOffset = DartInstructionsTable.roundUp(header.totalSize, header.profile.topLevelCid16 ? 16 : 64);
+    long imageSize = new DartStream(bytes(program, data.add(imageOffset), 8)).readInt64();
+    if (imageSize < 16 || imageSize > Integer.MAX_VALUE - imageOffset) {
+      throw new IOException("invalid read-only data image extent");
+    }
+    return bytes(program, data, (int) (imageOffset + imageSize));
   }
 
   private static byte[] clusteredBytes(Program program, Address data)

@@ -92,3 +92,9 @@ with tempfile.TemporaryDirectory(dir=work) as temp:
         for i, binary in enumerate(inputs):
             print(binary, flush=True)
             run(f"snapshot-{i}", binary, [("VerifyDartStartup", "STARTUP_PASS L2", "L2")], True)
+    elif suite == "tableTest":
+        for i, binary in enumerate([*inputs, inputs[0]]):
+            stage = "Invalid" if i == len(inputs) else ("Alloc", "Fill", "Roots")[i % 3]
+            image = profile / f"table-{i}.so"
+            shutil.copyfile(binary, image)
+            run(f"table-{i}", image, [("VerifyTableRecovery", "TABLE_PASS " + stage, stage)])

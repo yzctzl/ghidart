@@ -175,7 +175,7 @@ tasks.register('installExtension') {
 
 // Run the packaged extension in an isolated headless profile. Only the synthetic
 // suite belongs to check. Real binaries and their exports stay outside Git.
-['integrationTest', 'regressionTest', 'compatibilityTest'].each { suite ->
+['integrationTest', 'regressionTest', 'compatibilityTest', 'tableTest'].each { suite ->
     tasks.register(suite, Exec) {
         group = 'verification'
         dependsOn tasks.named('buildExtension')

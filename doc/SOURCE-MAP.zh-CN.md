@@ -38,7 +38,7 @@ Ghidra 里的函数名、调用参数和字符串可以出现在同一段伪代�
 
 ## 2. 没找到函数，或者入口落在另一个函数中
 
-打开后没有看到函数，先在 Console 和 **Dart → Analysis Status** 查实际走了哪条路径。[DartStartupAnalyzer](../src/main/java/ghidart/analysis/DartStartupAnalyzer.java) 是唯一的 Dart 程序级自动分析器，由 Ghidra 的分析开关控制；它先调用 `publishSnapshot` 确认对象和范围，再尝试导入匹配的 b4a。只有两边都没有提供相应边界时，才调用 `recoverMissing` 对已确认的指令映像运行 L1。菜单和脚本都能用 `DartAnalysisTasks.analysisStatus(program, address)` 查询当前记录。手动导入可能改变当前记录，`DartStartupAnalyzer.status` 则保留上次程序任务成功时的来源。[DartViewsPlugin](../src/main/java/ghidart/listing/DartViewsPlugin.java) 负责菜单和 Listing 字段，不再在激活程序时另行排队。Dart 菜单使用 [DartAnalysisDialog](../src/main/java/ghidart/listing/DartAnalysisDialog.java) 及 [DartAnalysisTasks](../src/main/java/ghidart/analysis/DartAnalysisTasks.java)：对话框收集设置和范围，插件把任务交给 Ghidra 后台线程，`DartAnalysisTasks.run` 负责执行。要核对设置有没有生效，先到 [DartOptions](../src/main/java/ghidart/analysis/DartOptions.java) 查选项名、函数配置和旧设置的迁移，再到具体分析器的 `optionsChanged` 看它读到了什么。手动程序任务检查并补齐阶段，自动调度则复用本轮已建立的结果。
+打开后没有看到函数，先在 Console 和 **Dart → Analysis Status** 查实际走了哪条路径。[DartStartupAnalyzer](../src/main/java/ghidart/analysis/DartStartupAnalyzer.java) 是唯一的 Dart 程序级自动分析器，由 Ghidra 的分析开关控制；它先调用 `publishSnapshot` 确认对象和范围，再尝试导入匹配的 b4a。只有两边都没有提供相应边界时，`recoverMissing` 才检查独立指令表，再对未覆盖的映像运行 L1。菜单和脚本都能用 `DartAnalysisTasks.analysisStatus(program, address)` 查询当前记录。手动导入可能改变当前记录，`DartStartupAnalyzer.status` 则保留上次程序任务成功时的来源。[DartViewsPlugin](../src/main/java/ghidart/listing/DartViewsPlugin.java) 负责菜单和 Listing 字段，不再在激活程序时另行排队。Dart 菜单使用 [DartAnalysisDialog](../src/main/java/ghidart/listing/DartAnalysisDialog.java) 及 [DartAnalysisTasks](../src/main/java/ghidart/analysis/DartAnalysisTasks.java)：对话框收集设置和范围，插件把任务交给 Ghidra 后台线程，`DartAnalysisTasks.run` 负责执行。要核对设置有没有生效，先到 [DartOptions](../src/main/java/ghidart/analysis/DartOptions.java) 查选项名、函数配置和旧设置的迁移，再到具体分析器的 `optionsChanged` 看它读到了什么。手动程序任务检查并补齐阶段，自动调度则复用本轮已建立的结果。
 
 | 眼下的情况 | 沿哪条路查 |
 | --- | --- |
@@ -93,7 +93,9 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 | 指令表和入口 | 在 `DartSnapshotAnalyzer.boundaries` 查映像基址、表项 PC 偏移及 Code 对应关系。正常、unchecked、monomorphic 和已读出的异常入口都应落在所属载荷内，随后才生成 `CodeUnit`。 |
 | 已解码，缺类型、字符或 XREF | 到 `enrich` 看具体发布步骤。结构校验在事务前完成，独立展示步骤的 `IOException` 会记录失败并留待重跑。取消或未处理异常会中止事务。 |
 
-部分恢复有两条路。分离布局中，完整读取失败后，`readForPublication` 可以重新单独验证 VM 快照。剩余范围能独立定位时才交给 L1。合并布局没有这个可单独验证的前缀。另一条是结构已读完，`enrich` 里某项展示失败，或某类记录只能保留原始信息。两条路都可能显示 `PARTIAL`。从 Console 的作用域与失败步骤可分清数据库里是只留下了 VM 结构，还是仅缺某项展示。
+分离布局中，完整读取失败后，`readForPublication` 可以重新单独验证 VM 快照。合并布局没有独立的 VM 前缀，但两种布局都可能保有完整的指令表。沿 `recoverTables` 进入 `DartInstructionsTable.independent`，检查表项数量、原始 PC 顺序、栈映射偏移和映像范围。若不同布局给出的范围有冲突，这一映像交给 L1。
+
+检查入口时要多走一步。表里的 PC 指向代码块首字节，可能是分派失败时才用到的跳板。`DartFunctionAnalyzer.normalEntryOffset` 根据 ARM64 入口序列确认偏移，`tableUnits` 再把主入口和备用入口交给同一个 `applyBoundaries`。数据库里的 `InstructionsTable` 表示这条路径，`PARTIAL` 还包括保留 VM 或 `enrich` 中某个展示步骤失败等情况。
 
 ## 4. 函数已经存在，参数、字段或伪代码为什么还不对
 

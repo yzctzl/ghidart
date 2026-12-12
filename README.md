@@ -41,7 +41,8 @@ On Android, `libapp.so` normally suffices. If the predefined symbol count change
 2. Open the program in CodeBrowser and accept Ghidra's analysis prompt. Keep
    **Dart Program Analysis** enabled. It reads snapshot objects and boundaries first.
    A matching `b4a.json` adds names and layouts and can supply boundaries even
-   if decoding fails. Without either source it scans only a known Dart code range. **Dart Native Stack** and **Dart Native References**
+   if decoding fails. If neither supplies boundaries, ghi-dart checks the independent
+   instruction table before scanning the remaining Dart code. **Dart Native Stack** and **Dart Native References**
    handle native functions separately. Check **Dart → Analysis Status** and Console.
 3. Open the Decompiler on a function. Use **Dart → Analyze Functions…** for deeper
    ABI and value recovery. Without a selection it targets the current function;

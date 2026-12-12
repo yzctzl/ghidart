@@ -25,6 +25,8 @@ export GHIDRA_INSTALL_DIR=/path/to/ghidra_12.2_PUBLIC
 
 ## 分析文件
 
+分析 Android 应用时，可以在首次导入前把同一安装包的 ARM64 `libflutter.so` 放在 `libapp.so` 旁边。插件会尝试从引擎读取运行时 Stub 名称，普通 Flutter 和 Shorebird 都适用。只有 `libapp.so` 也能分析。
+
 1. ELF 选择 **Dart AOT ELF**。Mach-O 使用 Ghidra 原生加载器，选择 ARM64 slice、语言 `AARCH64:LE:64:dart` 和编译器 `dart`。对已确认用 x23 作为独立堆基址的 Dart 2.13 时代样本，选 `dart-r23`。ELF 的快照标记经过修改时，可以在原生 ELF 加载器中手动选择 Dart 语言。
 2. 在 CodeBrowser 中打开程序，接受 Ghidra 的分析提示，保持 **Dart Program Analysis** 开启。它先读取快照对象和函数范围，再从匹配的 `b4a.json` 补充名称和布局。快照解码失败时仍可使用导出的边界。两者都无法提供边界时，只在能确认的 Dart 代码范围内从机器码恢复函数。**Dart Native Stack** 和 **Dart Native References** 单独处理原生函数。在 **Dart → Analysis Status** 和 Console 查看结果。
 3. 在函数上打开 Decompiler。需要深入恢复 ABI 和值来源时，使用 **Dart → Analyze Functions…**。没有框选时默认分析当前函数，有框选时分析与范围相交的函数；对话框会显示数量。分析全部函数必须显式选择范围。

@@ -100,7 +100,10 @@ final class DartSnapshotSymbols {
     for (var code : objects.codes) {
       monitor.checkCancelled();
       if (code.clusterIndex < 0) continue;
-      var declaration = objects.named(code.ownerRef);
+      // UnknownDartCode may have a synthetic <optimized_out> Function owner.
+      // Its runtime role is more specific than that placeholder.
+      var declaration = "Stub".equals(objects.ownerKindByCodeSlot.get(code.clusterIndex))
+          ? null : objects.named(code.ownerRef);
       int slot = code.clusterIndex + snapshot.table().firstEntryWithCode;
       long pc = snapshot.table().entries.get(slot).pcOffset();
       long normal = pc + objects.profile.normalEntryOffset(code.payloadInfo);
@@ -171,6 +174,8 @@ final class DartSnapshotSymbols {
       if (target == null) continue;
       var function = program.getFunctionManager().getFunctionAt(target);
       if (function == null || function.getSymbol().getSource() != SourceType.ANALYSIS) continue;
+      if (role.getKey().startsWith("stub.")
+          && function.getName().equals("Stub_" + role.getKey().substring(5))) continue;
       String name = clean(role.getKey().replaceFirst("^object_store\\.", ""));
       Namespace parent = namespace(namespace(root, "Runtime", false), snapshot.scope(), false);
       if (function.getName().equals("dart_" + Long.toUnsignedString(target.subtract(program.getImageBase()), 16))) {

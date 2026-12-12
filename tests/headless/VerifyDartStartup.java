@@ -24,8 +24,41 @@ public class VerifyDartStartup extends GhidraScript {
       throw new AssertionError("snapshot only partially published");
     if (source.contains("L2") && currentProgram.getMemory().getBlock("DartObjects_vm") == null)
       checkMergedRoots();
+    if (source.equals("L2")) checkStubs();
     println("STARTUP_PASS " + source
         + " functions=" + currentProgram.getFunctionManager().getFunctionCount());
+  }
+
+  private void checkStubs() {
+    var block = currentProgram.getMemory().getBlock("DartObjects_vm");
+    if (block == null) block = currentProgram.getMemory().getBlock("DartObjects_isolate");
+    var anchor = block.getStart();
+    var facts = currentProgram.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    var refs = JsonParser.parseString(facts.getString(anchor)).getAsJsonObject()
+        .getAsJsonObject("roots").getAsJsonObject("references");
+    int named = 0, indexed = 0, functions = 0, imported = 0;
+    for (String role : refs.keySet()) {
+      if (role.startsWith("stub[")) indexed++;
+      if (!role.startsWith("stub.")) continue;
+      named++;
+      var code = anchor.add(8L * refs.get(role).getAsLong());
+      if (!"Code".equals(JsonParser.parseString(facts.getString(code)).getAsJsonObject()
+          .get("kind").getAsString())) throw new AssertionError("invalid Code for " + role);
+      String name = "Stub_" + role.substring(5);
+      if (DartObjectGraph.from(currentProgram, code).stream().anyMatch(link -> {
+        var f = currentProgram.getFunctionManager().getFunctionAt(link.getToAddress());
+        return f != null && f.getName().equals(name);
+      })) functions++;
+      else if (DartObjectGraph.from(currentProgram, code).stream().anyMatch(link -> {
+        var f = currentProgram.getFunctionManager().getFunctionAt(link.getToAddress());
+        return f != null && f.getSymbol().getSource() == ghidra.program.model.symbol.SourceType.IMPORTED;
+      })) imported++;
+      else throw new AssertionError("no function for " + role);
+    }
+    if (named > 0 && (indexed != 0 || functions + imported != named))
+      throw new AssertionError("inconsistent stub publication");
+    println("STUB_ROOTS named=" + named + " indexed=" + indexed + " functions=" + functions
+        + " imported=" + imported);
   }
 
   private void checkMergedRoots() {

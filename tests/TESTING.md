@@ -51,12 +51,26 @@ For `./gradlew compatibilityTest`, put a JSON array of standalone ARM64 binary
 paths in `local/compatibilityTest.json`. Use directories without sidecars.
 Include an early format, an obfuscated image, a current unknown-hash image and
 Mach-O. Each import must publish the isolate without partial recovery.
-For Shorebird, keep two merged snapshots in the local matrix. One should
+For Shorebird, keep a split VM/isolate pair and two merged snapshots in the local matrix. One merged sample should
 have the SDK stub count and one a different count. Both observed 3.13.7
 variants end with a single 0x80 after dispatch. The startup check reads the
-API handles and global pool back from the database. Check the MERGED_ROOTS
-line for indexed stubs on the changed layout. This verifies alignment and
-publication, not the identity of individual stubs or deployed patch support.
+API handles and global pool back from the database. Place each matching ARM64
+`libflutter.so` beside its image. Compare STUB_ROOTS against the engine table
+and repeat without the engine. The changed layout should retain indexed roots
+when unpaired. Use fresh fixtures with distinct stub entries for this check.
+A named root must resolve through Code to its function. This test does not run
+deployed patches or prove the calling convention of every helper.
+
+For the split 3.11.5 and merged 3.13.7 fixtures, run the parser checks after
+building. Pass paired images with distinct hashes. The test changes root counts
+in memory, checks table order and rejects conflicting names and wrong engines.
+
+```sh
+mkdir -p build/unit
+CP="build/libs/ghidart.jar:$GHIDRA_INSTALL_DIR/Ghidra/Framework/Generic/lib/*:build/unit"
+javac -cp "$CP" -d build/unit tests/unit/EngineRootsTest.java
+java -cp "$CP" ghidart.snapshot.EngineRootsTest path/to/split/libapp.so path/to/merged/libapp.so
+```
 
 Run `./gradlew check regressionTest compatibilityTest` for a local release check.
 Open CodeBrowser separately to check menu placement, navigation and responsiveness.

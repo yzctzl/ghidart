@@ -238,6 +238,7 @@ public final class DartSnapshotAnalyzer {
       Address data = symbol(program, "kDartVmSnapshotData");
       if (data == null) throw rejected; // Merged snapshots have no independent prefix.
       var envelope = DartSnapshotHeader.inspect(clusteredBytes(program, data), 0, true);
+      var stubs = DartEngineStubs.read(program.getExecutablePath(), envelope.snapshotHash);
       Snapshot selected = null;
       String meaning = null;
       for (var profile : DartVersionProfile.candidates(envelope)) {
@@ -245,7 +246,7 @@ public final class DartSnapshotAnalyzer {
         Snapshot candidate;
         try {
           candidate = read(program, "vm", data, symbol(program, "kDartVmSnapshotInstructions"),
-              null, true, profile, monitor);
+              null, true, profile, monitor, false, stubs);
         } catch (IOException | IllegalArgumentException | MemoryAccessException e) {
           continue;
         }
@@ -289,6 +290,7 @@ public final class DartSnapshotAnalyzer {
     if (data == null) data = symbol(program, "kDartSnapshotData");
     if (data == null) return List.of();
     var envelope = DartSnapshotHeader.inspect(clusteredBytes(program, data), 0, false);
+    var stubs = DartEngineStubs.read(program.getExecutablePath(), envelope.snapshotHash);
     List<Snapshot> selected = null;
     String interpretation = null;
     var failures = new ArrayList<String>();
@@ -296,7 +298,7 @@ public final class DartSnapshotAnalyzer {
       monitor.checkCancelled();
       List<Snapshot> candidate;
       try {
-        candidate = read(program, profile, monitor);
+        candidate = read(program, profile, monitor, stubs);
       } catch (IOException | IllegalArgumentException | MemoryAccessException e) {
         failures.add(profile.dartVersion + ": " + e.getMessage());
         continue;
@@ -353,14 +355,15 @@ public final class DartSnapshotAnalyzer {
     return HexFormat.of().formatHex(digest.digest());
   }
 
-  private static List<Snapshot> read(Program program, DartVersionProfile profile, TaskMonitor monitor)
+  private static List<Snapshot> read(Program program, DartVersionProfile profile,
+      TaskMonitor monitor, List<String> stubs)
       throws IOException, MemoryAccessException, CancelledException {
     var result = new ArrayList<Snapshot>();
     DartClusterParser.Result vm = null;
     Address vmData = symbol(program, "kDartVmSnapshotData");
     if (vmData != null) {
       Snapshot snapshot = read(program, "vm", vmData,
-          symbol(program, "kDartVmSnapshotInstructions"), null, true, profile, monitor);
+          symbol(program, "kDartVmSnapshotInstructions"), null, true, profile, monitor, false, stubs);
       result.add(snapshot);
       vm = snapshot.objects();
     }
@@ -370,14 +373,9 @@ public final class DartSnapshotAnalyzer {
       isolate = symbol(program, "kDartSnapshotData");
       instructions = symbol(program, "kDartSnapshotText");
     }
-    if (isolate != null) result.add(read(program, "isolate", isolate, instructions, vm, false, profile, monitor));
+    if (isolate != null) result.add(read(program, "isolate", isolate, instructions, vm, false,
+        profile, monitor, false, vm == null ? stubs : List.of()));
     return List.copyOf(result);
-  }
-
-  private static Snapshot read(Program program, String scope, Address data, Address instructions,
-      DartClusterParser.Result vm, boolean isVm, DartVersionProfile profile, TaskMonitor monitor)
-      throws IOException, MemoryAccessException, CancelledException {
-    return read(program, scope, data, instructions, vm, isVm, profile, monitor, false);
   }
 
   static Snapshot readUnit(Program program, DartClusterParser.Result parent, String parentIdentity, TaskMonitor monitor)
@@ -388,7 +386,7 @@ public final class DartSnapshotAnalyzer {
       data = symbol(program, "kDartSnapshotData");
       instructions = symbol(program, "kDartSnapshotText");
     }
-    var unit = read(program, "isolate", data, instructions, parent, false, parent.profile, monitor, true);
+    var unit = read(program, "isolate", data, instructions, parent, false, parent.profile, monitor, true, List.of());
     MessageDigest identity = digest();
     identity.update(unit.identity().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
     identity.update(parentIdentity.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
@@ -398,7 +396,7 @@ public final class DartSnapshotAnalyzer {
 
   private static Snapshot read(Program program, String scope, Address data, Address instructions,
       DartClusterParser.Result vm, boolean isVm, DartVersionProfile profile, TaskMonitor monitor,
-      boolean unit) throws IOException, MemoryAccessException, CancelledException {
+      boolean unit, List<String> stubs) throws IOException, MemoryAccessException, CancelledException {
     if (data == null) throw new IOException("missing " + scope + " data image");
     if (instructions == null) throw new IOException("missing " + scope + " instruction image");
     monitor.setMessage("Reading Dart " + scope + " snapshot (layout " + profile.dartVersion + ")");
@@ -418,7 +416,8 @@ public final class DartSnapshotAnalyzer {
     if (vm != null && header.numBaseObjects != vm.header.numObjects) {
       throw new IOException("VM / isolate base-reference counts differ");
     }
-    var objects = DartClusterParser.parseSnapshot(input, header, header.profile, vm, monitor::isCancelled);
+    var objects = DartClusterParser.parseSnapshot(input, header, header.profile, vm,
+        monitor::isCancelled, stubs);
     if (objects.roots == null) {
       throw new IOException("root layout is not yet adapted for Dart " + header.profile.dartVersion
           + "; no L2 facts published");
@@ -550,6 +549,15 @@ public final class DartSnapshotAnalyzer {
     var objects = snapshot.objects();
     long references = objects.header.numObjects + 1;
     var roots = objects.roots;
+    if (roots != null && !objects.header.isLoadingUnit) {
+      var roles = roots.references().keySet();
+      long named = roles.stream().filter(key -> key.startsWith("stub.")).count();
+      long indexed = roles.stream().filter(key -> key.startsWith("stub[")).count();
+      if (named + indexed > 0) {
+        log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + named
+            + " named stub roots, " + indexed + " indexed.");
+      }
+    }
     long rootSlots = roots == null ? 0 : (long) roots.references().size()
         + roots.staticFields().length + roots.sharedStaticFields().length
         + roots.dispatchCodeIndices().length;

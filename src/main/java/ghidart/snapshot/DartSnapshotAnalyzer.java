@@ -33,6 +33,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * L2 producer: validate serialized AOT facts before touching the database.
@@ -238,7 +239,7 @@ public final class DartSnapshotAnalyzer {
       Address data = symbol(program, "kDartVmSnapshotData");
       if (data == null) throw rejected; // Merged snapshots have no independent prefix.
       var envelope = DartSnapshotHeader.inspect(clusteredBytes(program, data), 0, true);
-      var stubs = DartEngineStubs.read(program.getExecutablePath(), envelope.snapshotHash);
+      Supplier<List<String>> stubs = () -> DartEngineStubs.read(program.getExecutablePath(), envelope.snapshotHash);
       Snapshot selected = null;
       String meaning = null;
       for (var profile : DartVersionProfile.candidates(envelope)) {
@@ -290,7 +291,7 @@ public final class DartSnapshotAnalyzer {
     if (data == null) data = symbol(program, "kDartSnapshotData");
     if (data == null) return List.of();
     var envelope = DartSnapshotHeader.inspect(clusteredBytes(program, data), 0, false);
-    var stubs = DartEngineStubs.read(program.getExecutablePath(), envelope.snapshotHash);
+    Supplier<List<String>> stubs = () -> DartEngineStubs.read(program.getExecutablePath(), envelope.snapshotHash);
     List<Snapshot> selected = null;
     String interpretation = null;
     var failures = new ArrayList<String>();
@@ -316,7 +317,16 @@ public final class DartSnapshotAnalyzer {
       }
     }
     if (selected != null) return selected;
-    throw new IOException("no validated AOT format (" + String.join("; ", failures) + ")");
+    // Report a representative failure per phase, furthest first. A failure
+    // reached in Roots is more informative than a dozen incompatible headers.
+    var grouped = new java.util.TreeMap<Integer, String>(java.util.Comparator.reverseOrder());
+    for (String failure : failures) {
+      int phase = failure.contains("Roots at ") ? 3 : failure.contains("Fill cluster ") ? 2
+          : failure.contains("Alloc cluster ") ? 1 : 0;
+      grouped.putIfAbsent(phase, failure);
+    }
+    throw new IOException("no validated AOT format (" + failures.size() + " candidates; "
+        + String.join("; ", grouped.values()) + ")");
   }
 
   /** Compare retained meanings, not candidate version labels or a plausible first cluster. */
@@ -356,7 +366,7 @@ public final class DartSnapshotAnalyzer {
   }
 
   private static List<Snapshot> read(Program program, DartVersionProfile profile,
-      TaskMonitor monitor, List<String> stubs)
+      TaskMonitor monitor, Supplier<List<String>> stubs)
       throws IOException, MemoryAccessException, CancelledException {
     var result = new ArrayList<Snapshot>();
     DartClusterParser.Result vm = null;
@@ -374,7 +384,7 @@ public final class DartSnapshotAnalyzer {
       instructions = symbol(program, "kDartSnapshotText");
     }
     if (isolate != null) result.add(read(program, "isolate", isolate, instructions, vm, false,
-        profile, monitor, false, vm == null ? stubs : List.of()));
+        profile, monitor, false, vm == null ? stubs : List::of));
     return List.copyOf(result);
   }
 
@@ -386,7 +396,7 @@ public final class DartSnapshotAnalyzer {
       data = symbol(program, "kDartSnapshotData");
       instructions = symbol(program, "kDartSnapshotText");
     }
-    var unit = read(program, "isolate", data, instructions, parent, false, parent.profile, monitor, true, List.of());
+    var unit = read(program, "isolate", data, instructions, parent, false, parent.profile, monitor, true, List::of);
     MessageDigest identity = digest();
     identity.update(unit.identity().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
     identity.update(parentIdentity.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
@@ -396,7 +406,7 @@ public final class DartSnapshotAnalyzer {
 
   private static Snapshot read(Program program, String scope, Address data, Address instructions,
       DartClusterParser.Result vm, boolean isVm, DartVersionProfile profile, TaskMonitor monitor,
-      boolean unit, List<String> stubs) throws IOException, MemoryAccessException, CancelledException {
+      boolean unit, Supplier<List<String>> stubs) throws IOException, MemoryAccessException, CancelledException {
     if (data == null) throw new IOException("missing " + scope + " data image");
     if (instructions == null) throw new IOException("missing " + scope + " instruction image");
     monitor.setMessage("Reading Dart " + scope + " snapshot (layout " + profile.dartVersion + ")");
@@ -416,8 +426,13 @@ public final class DartSnapshotAnalyzer {
     if (vm != null && header.numBaseObjects != vm.header.numObjects) {
       throw new IOException("VM / isolate base-reference counts differ");
     }
-    var objects = DartClusterParser.parseSnapshot(input, header, header.profile, vm,
-        monitor::isCancelled, stubs);
+    DartClusterParser.Result objects;
+    try {
+      objects = DartClusterParser.parseSnapshot(input, header, header.profile, vm,
+          monitor::isCancelled, stubs);
+    } catch (IOException e) {
+      throw new IOException(scope + " snapshot at " + data + ": " + e.getMessage(), e);
+    }
     if (objects.roots == null) {
       throw new IOException("root layout is not yet adapted for Dart " + header.profile.dartVersion
           + "; no L2 facts published");

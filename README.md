@@ -31,7 +31,7 @@ An ordinary window reload can retain the stale Gradle import settings.
 
 ## Analyze a file
 
-For Android, place the matching ARM64 `libflutter.so` next to `libapp.so` before the first import. It is optional and can identify runtime stubs in both Flutter and Shorebird builds.
+On Android, `libapp.so` normally suffices. If the predefined symbol count changes, ghi-dart can check the shifted roots against a matching ARM64 `libflutter.so` in the same directory.
 
 1. For ELF, select **Dart AOT ELF**. For Mach-O, use Ghidra's loader, select the
    ARM64 slice and language `AARCH64:LE:64:dart`, and choose compiler `dart`.

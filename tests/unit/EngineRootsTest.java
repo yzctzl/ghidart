@@ -29,18 +29,9 @@ public class EngineRootsTest {
           throw new AssertionError("unrelated engine accepted " + other);
       }
       var profile = DartVersionProfile.forVersion(vm ? "3.11.5" : "3.13.3");
-      var original = parse(data, vm, profile, names);
+      var original = DartClusterParser.parseSnapshot(data, DartSnapshotHeader.parse(data, 0, profile, vm),
+          profile, null, () -> false, () -> { throw new AssertionError("unnecessary engine read"); });
       var refs = original.roots.references();
-      var roles = refs.keySet().stream().filter(k -> k.startsWith("stub.")).toList();
-      if (!roles.equals(names.stream().map(n -> "stub." + n).toList()))
-        throw new AssertionError("stub order differs from engine");
-      if (!vm) {
-        var reordered = new ArrayList<>(names);
-        Collections.swap(reordered, 0, names.indexOf("LazyCompile"));
-        if (!parse(data, vm, profile, reordered).roots.references().containsKey("stub[0]"))
-          throw new AssertionError("contradictory helper names accepted");
-      }
-
       // Remove or duplicate a serialized predefined symbol. Preserve the image
       // alignment and every following reference, including the character suffix.
       var stream = new DartStream(data, original.fillEndOffset);
@@ -65,8 +56,24 @@ public class EngineRootsTest {
           // Without a matching engine we cannot verify the shifted table.
         }
         var recovered = parse(changed, vm, profile, names).roots;
+        var slots = refs.entrySet().stream().filter(e -> e.getKey().startsWith("stub")).toList();
+        if (slots.size() != names.size()) throw new AssertionError("stub count changed");
+        for (int i = 0; i < names.size(); i++) {
+          if (!slots.get(i).getValue().equals(recovered.references().get("stub." + names.get(i))))
+            throw new AssertionError("wrong stub slot " + i);
+        }
+        if (!vm) {
+          var reordered = new ArrayList<>(names);
+          Collections.swap(reordered, 0, names.indexOf("LazyCompile"));
+          try {
+            parse(changed, false, profile, reordered);
+            throw new AssertionError("conflicting stub table accepted");
+          } catch (IOException expected) {
+            // The independent Code anchor must reject a shifted table.
+          }
+        }
         for (var entry : refs.entrySet()) {
-          if (!entry.getKey().startsWith("symbol.")
+          if (!entry.getKey().startsWith("symbol.") && !entry.getKey().startsWith("stub")
               && !entry.getValue().equals(recovered.references().get(entry.getKey())))
             throw new AssertionError("shifted " + entry.getKey());
         }
@@ -80,6 +87,6 @@ public class EngineRootsTest {
   private static DartClusterParser.Result parse(byte[] data, boolean vm,
       DartVersionProfile profile, List<String> names) throws IOException {
     return DartClusterParser.parseSnapshot(data, DartSnapshotHeader.parse(data, 0, profile, vm),
-        profile, null, () -> false, names);
+        profile, null, () -> false, () -> names);
   }
 }

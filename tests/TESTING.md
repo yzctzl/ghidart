@@ -54,10 +54,8 @@ Mach-O. Each import must publish the isolate without partial recovery.
 For Shorebird, keep a split VM/isolate pair and two merged snapshots in the local matrix. One merged sample should
 have the SDK stub count and one a different count. Both observed 3.13.7
 variants end with a single 0x80 after dispatch. The startup check reads the
-API handles and global pool back from the database. Place each matching ARM64
-`libflutter.so` beside its image. Compare STUB_ROOTS against the engine table
-and repeat without the engine. The changed layout should retain indexed roots
-when unpaired. Use fresh fixtures with distinct stub entries for this check.
+API handles and global pool back from the database. Normal inputs leave unknown
+stub roles indexed, even with a matching engine nearby.
 A named root must resolve through Code to its function. This test does not run
 deployed patches or prove the calling convention of every helper.
 

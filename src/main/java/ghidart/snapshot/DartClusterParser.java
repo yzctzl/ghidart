@@ -10,6 +10,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Clustered Dart AOT Snapshot Deserializer (Layer 2).
@@ -1161,11 +1162,11 @@ public final class DartClusterParser {
   public static Result parseSnapshot(byte[] data, DartSnapshotHeader header,
       DartVersionProfile profile, Result vmResult, java.util.function.BooleanSupplier cancelled)
       throws IOException {
-    return parseSnapshot(data, header, profile, vmResult, cancelled, List.of());
+    return parseSnapshot(data, header, profile, vmResult, cancelled, List::of);
   }
 
   static Result parseSnapshot(byte[] data, DartSnapshotHeader header, DartVersionProfile profile,
-      Result vmResult, java.util.function.BooleanSupplier cancelled, List<String> engineStubs)
+      Result vmResult, java.util.function.BooleanSupplier cancelled, Supplier<List<String>> engineStubs)
       throws IOException {
     if (header.firstClusterOffset <= header.clusterDataStart
         || header.profile == null
@@ -1232,8 +1233,8 @@ public final class DartClusterParser {
       } catch (IOException e) {
         diags.add(
             String.format(
-                "Alloc cluster %d (CID %d %s) error at 0x%x: %s",
-                i, tag.cid, profile.cids.nameOf(tag.cid), s.position(), e.getMessage()));
+                "Alloc cluster %d (CID %d %s, first ref %d) error at 0x%x: %s",
+                i, tag.cid, profile.cids.nameOf(tag.cid), nextRef, s.position(), e.getMessage()));
         cm.endOffset = s.position();
         cm.stopRef = nextRef + (int) cm.count;
         clusters.add(cm);
@@ -1274,6 +1275,7 @@ public final class DartClusterParser {
       long[] runningTextOffset = new long[] {0L};
       for (int i = 0; i < clusters.size(); i++) {
         ClusterMeta cm = clusters.get(i);
+        int before = objects.size();
         FillSpec spec = getFillSpec(cm.cid, cm, profile);
         // SDK non-root units serialize strings inline, even without pointer compression.
         if (header.isLoadingUnit && profile.cids.isString(cm.cid)) {
@@ -1304,15 +1306,24 @@ public final class DartClusterParser {
         } catch (IOException e) {
           diags.add(
               String.format(
-                  "Fill cluster %d (CID %d %s, kind %s) error at 0x%x: %s",
-                  i, cm.cid, profile.cids.nameOf(cm.cid), spec.kind, fs.position(), e.getMessage()));
+                  "Fill cluster %d (CID %d %s, kind %s, refs [%d,%d), %d records emitted)"
+                      + " error at 0x%x: %s",
+                  i, cm.cid, profile.cids.nameOf(cm.cid), spec.kind, cm.startRef, cm.stopRef,
+                  objects.size() - before, fs.position(), e.getMessage()));
           break;
         }
       }
       fillEnd = fs.position();
-      if (diags.isEmpty()) roots = header.isLoadingUnit
-          ? readUnitRoots(fs, header, profile, codes, vmResult, runningTextOffset)
-          : readRoots(data, fs, header, profile, clusters, codes, vmResult, engineStubs, strings);
+      if (diags.isEmpty()) {
+        try {
+          roots = header.isLoadingUnit
+              ? readUnitRoots(fs, header, profile, codes, vmResult, runningTextOffset)
+              : readRoots(data, fs, header, profile, clusters, codes, vmResult, engineStubs, strings);
+        } catch (IOException e) {
+          throw new IOException(String.format("Roots at 0x%x after %d clusters, cursor 0x%x: %s",
+              fillEnd, nc, fs.position(), e.getMessage()), e);
+        }
+      }
     }
 
     if (!diags.isEmpty()) throw new IOException(String.join("; ", diags));
@@ -1357,7 +1368,7 @@ public final class DartClusterParser {
    */
   private static RootData readRoots(byte[] data, DartStream s, DartSnapshotHeader header,
       DartVersionProfile profile, List<ClusterMeta> clusters, List<CodeEntry> codes,
-      Result vmResult, List<String> engineStubs, List<ParsedString> strings) throws IOException {
+      Result vmResult, Supplier<List<String>> engineStubs, List<ParsedString> strings) throws IOException {
     com.google.gson.JsonObject layout;
     com.google.gson.JsonArray names;
     com.google.gson.JsonArray basePrefix;
@@ -1379,18 +1390,24 @@ public final class DartClusterParser {
     var baseIdentities = new java.util.LinkedHashMap<String, Integer>();
     boolean merged = !header.isVm
         && profile.codeFormat() == DartVersionProfile.CodeFormat.MERGED_TABLE;
-    boolean shiftedSymbols = false;
+    List<String> shiftedStubs = List.of();
     for (int i = 0; i < names.size(); i++) {
       String name = names.get(i).getAsString();
       if ((merged || header.isVm) && name.startsWith("symbol.")) {
         int end = i + 1;
         while (end < names.size() && names.get(end).getAsString().startsWith("symbol.")) end++;
-        shiftedSymbols = readSymbols(s, names, i, end, profile, refs, strings);
+        if (readSymbols(s, names, i, end, profile, refs, strings)) {
+          // Only a changed root layout needs an independent check from the engine.
+          shiftedStubs = engineStubs.get();
+          if (shiftedStubs.isEmpty()) {
+            throw new IOException("shifted symbol roots need a matching runtime stub table");
+          }
+        }
         i = end - 1;
         continue;
       }
       if (merged && name.startsWith("stub.")) {
-        i = readMergedStubs(s, names, i, clusters, profile, refs, engineStubs) - 1;
+        i = readMergedStubs(s, names, i, clusters, profile, refs, shiftedStubs) - 1;
         continue;
       }
       refs.put(name, (int) s.readRef(profile.fillRefUnsigned));
@@ -1412,7 +1429,7 @@ public final class DartClusterParser {
         stubs.add(ref);
       }
       if (!seen.equals(codeRefs)) throw new IOException("VM stub roots omit local Code objects");
-      bindStubs(refs, stubs, engineStubs);
+      bindStubs(refs, stubs, shiftedStubs);
     }
     // These identities are created by Object::InitOnce, not serialized clusters.
     // The SDK prefix is data shared by layout families. Do not infer bool/null
@@ -1443,8 +1460,8 @@ public final class DartClusterParser {
         for (var role : baseSuffix) baseIdentities.put("base." + role.getAsString(), ref++);
       }
     }
-    if (shiftedSymbols && (engineStubs.isEmpty() || refs.keySet().stream()
-        .filter(key -> key.startsWith("stub.")).count() != engineStubs.size())) {
+    if (!shiftedStubs.isEmpty() && refs.keySet().stream()
+        .filter(key -> key.startsWith("stub.")).count() != shiftedStubs.size()) {
       throw new IOException("shifted symbol roots disagree with runtime stub count");
     }
     for (var root : refs.entrySet()) {
@@ -1533,44 +1550,45 @@ public final class DartClusterParser {
 
   // The SDK serializes predefined symbols followed by all 256 one-character
   // strings. A fork can add symbols without changing any Alloc/Fill reader.
-  // Accept a shifted boundary only when the entire alphabet and stub table agree.
+  // Follow string references to the first non-string (symbol table or Code).
+  // This also handles a shorter list without reading through the next section.
   private static boolean readSymbols(DartStream s, com.google.gson.JsonArray names, int start,
       int end, DartVersionProfile profile, Map<String, Integer> refs, List<ParsedString> strings)
       throws IOException {
-    int saved = s.position();
-    var symbols = new ArrayList<Integer>();
-    for (int i = start; i < end; i++) symbols.add((int) s.readRef(profile.fillRefUnsigned));
-    // A shorter symbol list can silently consume the first stub as char[255].
-    // Check the boundary even when the rest of the stream would still parse.
-    if (!names.get(end - 1).getAsString().equals("symbol.char[255]")
-        || strings.stream().anyMatch(str -> str.refId == symbols.getLast() && str.value.equals("\u00ff"))) {
-      for (int i = start; i < end; i++) refs.put(names.get(i).getAsString(), symbols.get(i - start));
+    if (!names.get(end - 1).getAsString().equals("symbol.char[255]")) {
+      for (int i = start; i < end; i++) {
+        refs.put(names.get(i).getAsString(), (int) s.readRef(profile.fillRefUnsigned));
+      }
       return false;
     }
     var byRef = new HashMap<Integer, String>();
     for (var str : strings) byRef.put(str.refId, str.value);
-    s.setPosition(saved);
-    symbols.clear();
-    int next = saved;
+    var symbols = new ArrayList<Integer>();
     while (s.hasRemaining()) {
+      int next = s.position();
       int ref = (int) s.readRef(profile.fillRefUnsigned);
-      if (!byRef.containsKey(ref)) break;
+      if (!byRef.containsKey(ref)) {
+        s.setPosition(next);
+        break;
+      }
       symbols.add(ref);
-      next = s.position();
     }
-    s.setPosition(next);
     int prefix = symbols.size() - 256;
     if (prefix < 0) throw new IOException("missing predefined character roots");
-    for (int i = 0; i < prefix; i++) refs.put("symbol[" + i + "]", symbols.get(i));
+    boolean shifted = symbols.size() != end - start;
+    for (int i = 0; i < prefix; i++) {
+      String role = shifted ? "symbol[" + i + "]" : names.get(start + i).getAsString();
+      refs.put(role, symbols.get(i));
+    }
     for (int i = 0; i < 256; i++) {
       int ref = symbols.get(prefix + i);
       String value = byRef.get(ref);
       if (value.length() != 1 || value.charAt(0) != i) {
-        throw new IOException("invalid predefined character roots");
+        throw new IOException("invalid predefined character root " + i + " at ref " + ref);
       }
       refs.put("symbol.char[" + i + "]", ref);
     }
-    return true;
+    return shifted;
   }
 
   // ProgramSerializationRoots writes stub handles immediately before API
@@ -1600,7 +1618,7 @@ public final class DartClusterParser {
     for (int i = start; i < end; i++) sdk.add(names.get(i).getAsString().substring(5));
     // WriteFill records these two IDs independently of the serialized Roots.
     // A matching table length alone would miss a shifted or reordered layout.
-    var roles = engineStubs.size() == stubs.size() ? engineStubs : sdk;
+    var roles = engineStubs.isEmpty() ? sdk : engineStubs;
     if (roles.size() != stubs.size()
         || !matchesStub(roles, stubs, "LazyCompile", code.lazyCompileRef)
         || !matchesStub(roles, stubs, "UnknownDartCode", code.unknownDartCodeRef)) {

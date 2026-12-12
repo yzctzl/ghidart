@@ -1,5 +1,8 @@
 package ghidart.snapshot;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import ghidart.importer.B4aFacts;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.listing.Program;
@@ -8,7 +11,9 @@ import ghidra.program.model.symbol.SourceType;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /** Database relationships, separate from machine-code and file-data references.
  *
@@ -23,7 +28,7 @@ public final class DartObjectGraph {
   /** An initial object is not necessarily a constant. The snapshot profile
    * determines the stable trait bits, never the listing or the consumer.
    */
-  public static boolean stableTagged(com.google.gson.JsonObject slot) {
+  public static boolean stableTagged(JsonObject slot) {
     return slot.has("kind") && "TAGGED".equals(slot.get("kind").getAsString())
         && slot.has("stableTaggedBits") && slot.has("bits")
         && slot.get("bits").getAsInt() == slot.get("stableTaggedBits").getAsInt();
@@ -54,8 +59,8 @@ public final class DartObjectGraph {
     private record Key(String map, Address address) {}
     private final Program program;
     private final TaskMonitor monitor;
-    private final java.util.LinkedHashMap<Key, java.util.LinkedHashSet<String>> pending =
-        new java.util.LinkedHashMap<>(4096, 0.75f, true);
+    private final LinkedHashMap<Key, java.util.LinkedHashSet<String>> pending =
+        new LinkedHashMap<>(4096, 0.75f, true);
 
     private Batch(Program program, TaskMonitor monitor) {
       this.program = program;
@@ -115,11 +120,22 @@ public final class DartObjectGraph {
 
   public record Link(Address getFromAddress, Address getToAddress, RefType getReferenceType) {}
 
+  /** Keep both sources in snapshot-first order, even when they describe the same address. */
+  static Map<String, JsonObject> recordsAt(Program program, Address address) {
+    var rows = new LinkedHashMap<String, JsonObject>();
+    for (String source : List.of(FACTS, B4aFacts.FACTS)) {
+      var map = program.getUsrPropertyManager().getStringPropertyMap(source);
+      String raw = map == null ? null : map.getString(address);
+      if (raw != null) rows.put(source, JsonParser.parseString(raw).getAsJsonObject());
+    }
+    return rows;
+  }
+
   public static boolean isIdentity(Program program, Address address) {
     var block = program.getMemory().getBlock(address);
     if (block != null) return block.isArtificial() && block.getName().startsWith("DartObjects_");
     if (!address.getAddressSpace().getName().equals("OTHER") || name(program, address) == null) return false;
-    var exported = program.getUsrPropertyManager().getStringPropertyMap(ghidart.importer.B4aFacts.FACTS);
+    var exported = program.getUsrPropertyManager().getStringPropertyMap(B4aFacts.FACTS);
     return exported != null && exported.hasProperty(address);
   }
 
@@ -225,7 +241,7 @@ public final class DartObjectGraph {
       var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
       String record = facts == null ? null : facts.getString(address);
       if (record != null) {
-        var object = com.google.gson.JsonParser.parseString(record).getAsJsonObject();
+        var object = JsonParser.parseString(record).getAsJsonObject();
         if (object.has("name") && object.get("name").isJsonPrimitive()) name = object.get("name").getAsString();
         else if (object.has("kind")) name = object.get("kind").getAsString();
         else if (object.has("serialized")) name = "Serialized object";
@@ -256,7 +272,7 @@ public final class DartObjectGraph {
     var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
     String stored = facts == null ? null : facts.getString(edge.getFromAddress());
     if (stored == null) return "object relation";
-    var node = com.google.gson.JsonParser.parseString(stored).getAsJsonObject();
+    var node = JsonParser.parseString(stored).getAsJsonObject();
     if (!isIdentity(program, edge.getToAddress())) {
       if (program.getFunctionManager().getFunctionAt(edge.getToAddress()) != null) return "code entry";
       var data = program.getListing().getDefinedDataAt(edge.getToAddress());

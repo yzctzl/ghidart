@@ -1,0 +1,90 @@
+package ghidart.snapshot;
+
+import com.google.gson.JsonParser;
+import ghidra.program.model.address.Address;
+import ghidra.program.model.listing.Program;
+import ghidra.util.exception.CancelledException;
+import ghidra.util.task.TaskMonitor;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Map;
+
+/** Table lookups stay within the Code's snapshot scope. Inherited or deferred
+ * scopes may disagree, so an unscoped lookup is allowed only for one table.
+ * Values are static snapshot targets, not predictions of a patched process.
+ */
+public final class DartDispatchTable {
+  private final Program program;
+  private final Map<Address, Map<Long, Address>> dispatch = new LinkedHashMap<>();
+  private final Map<Address, java.util.Set<Long>> conflicts = new LinkedHashMap<>();
+
+  private DartDispatchTable(Program program) { this.program = program; }
+
+  public static DartDispatchTable read(Program program, TaskMonitor monitor) throws CancelledException {
+    var index = new DartDispatchTable(program);
+    var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    if (facts == null) return index;
+    monitor.setMessage("Indexing Dart dispatch targets");
+    for (var it = facts.getPropertyIterator(); it.hasNext();) {
+      monitor.checkCancelled();
+      Address address = it.next();
+      String raw = facts.getString(address);
+      if (!raw.contains("\"DispatchCodeIndex\"")) continue;
+      var value = JsonParser.parseString(raw).getAsJsonObject();
+      if (!value.has("kind") || !"DispatchCodeIndex".equals(value.get("kind").getAsString())) continue;
+      long slot;
+      if (value.has("index")) {
+        slot = value.get("index").getAsLong();
+      } else {
+        // Older databases stored the table position only in the display label.
+        String name = value.get("name").getAsString();
+        if (!name.startsWith("dispatch[") || !name.endsWith("]")) continue;
+        slot = Long.parseLong(name.substring(9, name.length() - 1));
+      }
+      Address target = value.has("target")
+          ? program.getAddressFactory().getAddress(value.get("target").getAsString()) : null;
+      Address scope = index.scopeOf(address);
+      var table = index.dispatch.computeIfAbsent(scope, key -> new LinkedHashMap<>());
+      var rejected = index.conflicts.computeIfAbsent(scope, key -> new java.util.HashSet<>());
+      if (rejected.contains(slot)) continue;
+      if (target == null || program.getFunctionManager().getFunctionAt(target) == null) {
+        table.remove(slot);
+        rejected.add(slot);
+        continue;
+      }
+      Address previous = table.putIfAbsent(slot, target);
+      if (previous != null && !previous.equals(target)) {
+        table.remove(slot);
+        rejected.add(slot);
+      }
+    }
+    return index;
+  }
+
+  private Address scopeOf(Address address) {
+    var block = program.getMemory().getBlock(address);
+    return block == null ? address.getNewAddress(address.getOffset() & ~0xffffffffL)
+        : block.getStart();
+  }
+
+  public Address dispatchTarget(Address site, long index) {
+    var function = program.getFunctionManager().getFunctionContaining(site);
+    if (function != null) {
+      var scopes = new LinkedHashSet<Address>();
+      for (var edge : DartObjectGraph.to(program, function.getEntryPoint())) {
+        Address address = edge.getFromAddress();
+        for (var value : DartObjectGraph.recordsAt(program, address).values()) {
+          if (value.has("kind") && "Code".equals(value.get("kind").getAsString())) {
+            scopes.add(scopeOf(address));
+          }
+        }
+      }
+      if (scopes.size() == 1) {
+        var table = dispatch.get(scopes.iterator().next());
+        return table == null ? null : table.get(index);
+      }
+      if (!scopes.isEmpty()) return null;
+    }
+    return dispatch.size() == 1 ? dispatch.values().iterator().next().get(index) : null;
+  }
+}

@@ -1,0 +1,260 @@
+package ghidart.analysis;
+
+import ghidra.pcode.opbehavior.BinaryOpBehavior;
+import ghidra.pcode.opbehavior.OpBehaviorFactory;
+import ghidra.pcode.opbehavior.UnaryOpBehavior;
+import ghidra.program.model.address.Address;
+import ghidra.program.model.listing.Function;
+import ghidra.program.model.listing.Program;
+import ghidra.program.model.pcode.HighFunction;
+import ghidra.program.model.pcode.PcodeOp;
+import ghidra.program.model.pcode.Varnode;
+import ghidra.util.exception.CancelledException;
+import ghidra.util.task.TaskMonitor;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.Map;
+import java.util.Set;
+
+/** Evaluate one SSA graph. Function discovery has no dispatch table, while
+ * value analysis can supply a scoped lookup after the functions are known.
+ * Neither path reads memory contents or modifies the program.
+ */
+final class DartSsaValues {
+  static final int ALTERNATIVES = 8;
+  record Term(String origin, long value) {}
+
+  @FunctionalInterface
+  interface Dispatch {
+    Address dispatchTarget(Address site, long index);
+  }
+
+  private final Program program;
+  private final Function function;
+  final TaskMonitor monitor;
+  private final Map<Varnode, Set<Term>> cache = new HashMap<>();
+  private final Set<Varnode> pending = new HashSet<>();
+
+  private final Dispatch tables;
+
+  DartSsaValues(Program program, Function function, TaskMonitor monitor) {
+    this(program, function, monitor, null);
+  }
+
+  DartSsaValues(Program program, Function function, TaskMonitor monitor,
+      Dispatch tables) {
+    this.program = program;
+    this.function = function;
+    this.monitor = monitor;
+    this.tables = tables;
+  }
+
+  Set<Term> read(Varnode node) throws CancelledException {
+    monitor.checkCancelled();
+    if (node.getSize() > 8) return Set.of();
+    if (node.isConstant()) return Set.of(new Term(null, node.getOffset()));
+    if (cache.containsKey(node)) return cache.get(node);
+    if (pending.size() >= 64 || !pending.add(node)) return Set.of();
+    Set<Term> result;
+    try {
+      result = evaluate(node);
+    } finally {
+      pending.remove(node);
+    }
+    // When call effects prevent a parameter/object identity proof, keep the
+    // actual SSA local value as the base. Never merge it with ARG or a class.
+    if (result.isEmpty() && node.getSize() == 8 && node.getAddress().isStackAddress()
+        && !node.isInput() && node.getDef() != null) {
+      result = Set.of(new Term("LOCAL:" + function.getEntryPoint() + ":"
+          + node.getOffset() + "@" + node.getDef().getSeqnum(), 0));
+    }
+    cache.put(node, result);
+    return result;
+  }
+
+  private Set<Term> evaluate(Varnode node) throws CancelledException {
+    var op = node.getDef();
+    if (node.getSize() == 8 && node.getAddress().equals(program.getRegister("x27").getAddress())
+        && (op == null && node.isInput() || op != null
+            && (op.getOpcode() == PcodeOp.LOAD || op.getOpcode() == PcodeOp.INDIRECT))) {
+      String source = op == null ? "input@" + function.getEntryPoint()
+          : "definition@" + op.getSeqnum();
+      return Set.of(new Term("PP:" + source, 0));
+    }
+    if (node.isInput() && node.getSize() == 8) {
+      if (node.getAddress().equals(program.getRegister("x21").getAddress())) {
+        return Set.of(new Term("GDT", 0));
+      }
+      if (node.getAddress().equals(program.getRegister("x26").getAddress())) {
+        return Set.of(new Term("THR", 0));
+      }
+    }
+    if (op == null && node.isInput() && node.getSize() == 8
+        && node.getHigh() instanceof ghidra.program.model.pcode.HighParam parameter) {
+      return Set.of(new Term("ARG:" + parameter.getSlot(), 0));
+    }
+    if (op == null) return Set.of();
+    if (op.getOpcode() == PcodeOp.LOAD && node.getSize() == 8) {
+      var addresses = read(op.getInput(1));
+      var result = new LinkedHashSet<Term>();
+      for (var address : addresses) {
+        if ("GDT".equals(address.origin()) && tables != null && address.value() % 8 == 0) {
+          // ARM64 DispatchTable::kOriginElement is 4096 (dispatch_table.h).
+          // The serialized table is indexed from its start, not GDT itself.
+          Address target = tables.dispatchTarget(op.getSeqnum().getTarget(), 4096 + address.value() / 8);
+          if (target == null) return Set.of();
+          result.add(new Term(null, target.getOffset()));
+        } else if ("THR".equals(address.origin()) && address.value() >= 0
+            && address.value() <= 0xffff && address.value() % 8 == 0) {
+          result.add(new Term("THR_TABLE:" + Long.toHexString(address.value()), 0));
+        } else return Set.of();
+      }
+      return Set.copyOf(result);
+    }
+    if (op.getOpcode() == PcodeOp.MULTIEQUAL) {
+      Set<Term> result = null;
+      for (var input : op.getInputs()) {
+        var part = read(input);
+        if (part.isEmpty()) return Set.of();
+        if (result == null) result = new LinkedHashSet<>(part);
+        else if (!result.equals(part)) {
+          if (result.stream().anyMatch(t -> t.origin() != null)
+              || part.stream().anyMatch(t -> t.origin() != null)) return Set.of();
+          result.addAll(part);
+        }
+        if (result.size() > ALTERNATIVES) return Set.of();
+      }
+      return result == null ? Set.of() : Set.copyOf(result);
+    }
+    if (op.getOpcode() == PcodeOp.COPY || op.getOpcode() == PcodeOp.CAST) {
+      var source = read(op.getInput(0));
+      return op.getInput(0).getSize() == node.getSize() ? source : Set.of();
+    }
+    var left = op.getNumInputs() == 0 ? Set.<Term>of() : read(op.getInput(0));
+    if (left.isEmpty()) return Set.of();
+    var right = op.getNumInputs() < 2 ? Set.<Term>of() : read(op.getInput(1));
+    // Do not manufacture cross-products between correlated SSA merges.
+    if (left.size() > 1 && right.size() > 1) return Set.of();
+    var result = new LinkedHashSet<Term>();
+    for (var a : left) {
+      if (op.getNumInputs() == 1) {
+        var behavior = OpBehaviorFactory.getOpBehavior(op.getOpcode());
+        if (a.origin() != null || !(behavior instanceof UnaryOpBehavior unary)) return Set.of();
+        result.add(new Term(null, unary.evaluateUnary(
+            node.getSize(), op.getInput(0).getSize(), a.value())));
+      } else {
+        for (var b : right) {
+          Term value = binary(node, op, a, b);
+          if (value == null) return Set.of();
+          result.add(value);
+          if (result.size() > ALTERNATIVES) return Set.of();
+        }
+      }
+    }
+    return Set.copyOf(result);
+  }
+
+  private Term binary(Varnode node, PcodeOp op, Term a, Term b) throws CancelledException {
+    int code = op.getOpcode();
+    if (code == PcodeOp.PTRADD) {
+      var scale = read(op.getInput(2));
+      if (scale.size() != 1 || scale.iterator().next().origin() != null) return null;
+      long factor = scale.iterator().next().value();
+      // Native pointer normalization may put an address in the index input
+      // with scale 1 and a constant base. Scaling a symbolic pointer is invalid.
+      if (b.origin() != null && factor != 1) return null;
+      b = new Term(b.origin(), b.value() * factor);
+      code = PcodeOp.INT_ADD;
+    } else if (code == PcodeOp.PTRSUB) code = PcodeOp.INT_ADD;
+    if (a.origin() != null || b.origin() != null) {
+      if (node.getSize() != 8) return null;
+      if (code == PcodeOp.INT_ADD && (a.origin() == null || b.origin() == null)) {
+        return new Term(a.origin() == null ? b.origin() : a.origin(), a.value() + b.value());
+      }
+      if (code == PcodeOp.INT_SUB && a.origin() != null && b.origin() == null) {
+        return new Term(a.origin(), a.value() - b.value());
+      }
+      return null;
+    }
+    var behavior = OpBehaviorFactory.getOpBehavior(code);
+    if (!(behavior instanceof BinaryOpBehavior binary)) return null;
+    try {
+      return new Term(null, binary.evaluateBinary(node.getSize(), op.getInput(0).getSize(),
+          a.value(), b.value()));
+    } catch (ArithmeticException e) {
+      return null;
+    }
+  }
+
+  /** Complete finite SSA targets for CFG discovery, before function ownership. */
+  static Map<Address, Set<Address>> jumpTargets(Program program, Function function,
+      HighFunction high, TaskMonitor monitor) throws CancelledException {
+    var values = new DartSsaValues(program, function, monitor);
+    var result = new HashMap<Address, Set<Address>>();
+    var operations = high.getPcodeOps();
+    while (operations.hasNext()) {
+      monitor.checkCancelled();
+      var op = operations.next();
+      // A branch out of the temporary function body is often normalized into
+      // a tail CALLIND. Use its target only when the actual instruction is a
+      // computed jump; never reinterpret a machine CALL as a CFG successor.
+      if (op.getOpcode() != PcodeOp.BRANCHIND && op.getOpcode() != PcodeOp.CALLIND
+          && op.getOpcode() != PcodeOp.CALL) continue;
+      Address site = op.getSeqnum().getTarget();
+      var instruction = program.getListing().getInstructionAt(site);
+      if (!function.getBody().contains(site) || instruction == null
+          || !instruction.getFlowType().isComputed()
+          || !instruction.getFlowType().isJump()) continue;
+      var target = op.getInput(0);
+      var terms = target.isAddress() ? Set.of(new Term(null, target.getOffset()))
+          : values.read(target);
+      if (terms.isEmpty() || terms.stream().anyMatch(t -> t.origin() != null)) continue;
+      var targets = new LinkedHashSet<Address>();
+      for (var term : terms) {
+        targets.add(program.getAddressFactory().getDefaultAddressSpace().getAddress(term.value()));
+      }
+      result.put(site, Set.copyOf(targets));
+    }
+    return result;
+  }
+
+  /** A same-basic-block store is a value proof only until another write or
+   * effectful operation. Compare SSA addresses, not field names or offsets on
+   * unrelated receivers. Branches and unknown aliases are not crossed.
+   */
+  static PcodeOp storedValue(PcodeOp load) {
+    PcodeOp previous = null;
+    var operations = load.getParent().getIterator();
+    while (operations.hasNext()) {
+      var op = operations.next();
+      if (op == load) break;
+      switch (op.getOpcode()) {
+        case PcodeOp.STORE -> previous = op;
+        case PcodeOp.CALL, PcodeOp.CALLIND, PcodeOp.CALLOTHER, PcodeOp.INDIRECT -> previous = null;
+      }
+    }
+    return previous != null && previous.getInput(2).getSize() == load.getOutput().getSize()
+        && sameAddress(previous.getInput(0), load.getInput(0), 0)
+        && sameAddress(previous.getInput(1), load.getInput(1), 0) ? previous : null;
+  }
+
+  private static boolean sameAddress(Varnode a, Varnode b, int depth) {
+    if (a == b) return true;
+    if (depth >= 8 || a.getSize() != b.getSize()) return false;
+    if (a.isConstant() || b.isConstant())
+      return a.isConstant() && b.isConstant() && a.getOffset() == b.getOffset();
+    var left = a.getDef();
+    var right = b.getDef();
+    if (left != null && (left.getOpcode() == PcodeOp.COPY || left.getOpcode() == PcodeOp.CAST))
+      return sameAddress(left.getInput(0), b, depth + 1);
+    if (right != null && (right.getOpcode() == PcodeOp.COPY || right.getOpcode() == PcodeOp.CAST))
+      return sameAddress(a, right.getInput(0), depth + 1);
+    if (left == null || right == null || left.getOpcode() != right.getOpcode()
+        || left.getNumInputs() != right.getNumInputs()
+        || !Set.of(PcodeOp.INT_ADD, PcodeOp.INT_SUB, PcodeOp.PTRADD, PcodeOp.PTRSUB).contains(left.getOpcode())) return false;
+    for (int i = 0; i < left.getNumInputs(); i++)
+      if (!sameAddress(left.getInput(i), right.getInput(i), depth + 1)) return false;
+    return true;
+  }
+}

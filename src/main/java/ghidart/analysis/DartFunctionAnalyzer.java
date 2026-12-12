@@ -69,6 +69,11 @@ public final class DartFunctionAnalyzer {
     return previous.endsWith(body.toString());
   }
 
+  static boolean incomplete(ghidra.program.model.listing.Function function) {
+    return function.getTags().stream()
+        .anyMatch(tag -> tag.getName().equals(INCOMPLETE_TAG));
+  }
+
   public String getName() { return NAME; }
 
   public boolean canAnalyze(Program program) {
@@ -873,7 +878,7 @@ public final class DartFunctionAnalyzer {
       // Constant address selections need not form a table. Reuse the same SSA
       // evaluator as the value-use index; unknown PHI inputs reject the entire
       // set. No pool bytes, instruction patterns or partial target guesses.
-      DartValueAnalyzer.jumpTargets(program, candidate, result.getHighFunction(), monitor)
+      DartSsaValues.jumpTargets(program, candidate, result.getHighFunction(), monitor)
           .forEach(jumps::putIfAbsent);
       for (var jump : jumps.entrySet()) {
         Address branch = jump.getKey();

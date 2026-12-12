@@ -72,6 +72,23 @@ public final class DartAbiAnalyzer {
     }
   }
 
+  /** Interactive tasks expand around each selected function. Scripts using added()
+   * supply exact entries and go directly to prepare().
+   */
+  static boolean prepareSelection(Program program, Iterable<Function> roots, Options options,
+      TaskMonitor monitor, MessageLog log) throws CancelledException {
+    var scope = new AddressSet();
+    for (var root : roots) scope.add(localCallGraph(program, root, monitor, log));
+    return prepare(program, scope, options, monitor, log);
+  }
+
+  static boolean prepare(Program program, AddressSetView entries, Options options,
+      TaskMonitor monitor, MessageLog log) throws CancelledException {
+    var abi = new DartAbiAnalyzer();
+    abi.optionsChanged(options, program);
+    return abi.added(program, entries, monitor, log);
+  }
+
   /** Prepare a small caller neighbourhood for interactive analysis, not the whole App.
    * Ghidra's dependency builder orders only the supplied entries; it does not
    * include their callees. Unprepared callees otherwise lose live call inputs.
@@ -136,10 +153,7 @@ public final class DartAbiAnalyzer {
     // This also revokes stale hints when the option is subsequently disabled.
     var unreadableTypes = new HashSet<Address>();
     for (var function : bottomUp) {
-      DartTypeContracts.restore(function);
-      // Generated locals also carry types. Remove them before native recovery
-      // so revoked pool evidence cannot re-infer yesterday's return type.
-      DartValueAnalyzer.clear(program, function);
+      DartFunctionFacts.invalidate(program, function);
       if (!DartMemoryShapes.restore(program, function, log)) {
         unreadableTypes.add(function.getEntryPoint());
       }
@@ -157,7 +171,7 @@ public final class DartAbiAnalyzer {
         iterator.remove();
         continue;
       }
-      if (incomplete(function)) {
+      if (DartFunctionAnalyzer.incomplete(function)) {
         safeEntries.delete(function.getEntryPoint(), function.getEntryPoint());
         iterator.remove();
         incomplete++;
@@ -167,7 +181,7 @@ public final class DartAbiAnalyzer {
     if (bottomUp.isEmpty() && !unreadableTypes.isEmpty()) return true;
     // L1 derives helper contracts from code. L2 roots and b4a Code owners
     // can supply independent evidence for those same physical models.
-    var helperRoles = DartObjectUses.helperContracts(program, bottomUp, monitor);
+    var helperRoles = DartStubContracts.helperContracts(program, bottomUp, monitor);
     int helpers = DartThreadCalls.recoverContracts(program, bottomUp, monitor, log, helperRoles);
     log.appendMsg(getName(), helpers + " SDK helper call contracts recovered.");
     int runtimeCalls = 0;
@@ -206,7 +220,7 @@ public final class DartAbiAnalyzer {
     }
     // Validated Code ownership can independently prove an allocation stub's x0 result.
     // This supplies no argument count and is absent in the L1-only path.
-    DartObjectUses.allocationReturns(program, bottomUp, monitor);
+    DartStubContracts.allocationReturns(program, bottomUp, monitor);
     var nativeRecovery = new DecompilerParameterIdCmd(
         getName(), safeEntries, SourceType.DEFAULT, true, false, 20);
     if (!nativeRecovery.applyTo(program, monitor)) {
@@ -220,7 +234,7 @@ public final class DartAbiAnalyzer {
     // native parameter recovery. This supplement changes only return metadata.
     // Native analysis can reopen automatic allocation prototypes. Restore
     // proved physical results before callers query them, not after forwarding.
-    int allocations = DartObjectUses.allocationReturns(program, bottomUp, monitor);
+    int allocations = DartStubContracts.allocationReturns(program, bottomUp, monitor);
     int recovered = 0;
     monitor.initialize(bottomUp.size(), "Checking managed return contracts");
     try (var contracts = new ReturnContracts(program, monitor)) {
@@ -257,14 +271,9 @@ public final class DartAbiAnalyzer {
     return true;
   }
 
-  private static boolean incomplete(Function function) {
-    return function.getTags().stream()
-        .anyMatch(tag -> tag.getName().equals(DartFunctionAnalyzer.INCOMPLETE_TAG));
-  }
-
   private static boolean eligible(Function function) {
     return function != null && !function.isExternal() && !function.hasNoReturn()
-        && !incomplete(function) && function.getSignatureSource() == SourceType.ANALYSIS
+        && !DartFunctionAnalyzer.incomplete(function) && function.getSignatureSource() == SourceType.ANALYSIS
         && function.getReturn().getVariableStorage().isUnassignedStorage()
         && function.getReturn().getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS);
   }
@@ -633,7 +642,7 @@ public final class DartAbiAnalyzer {
     }
 
     Parameter result(Function function) throws CancelledException, InvalidInputException {
-      if (incomplete(function) && function.getSignatureSource()
+      if (DartFunctionAnalyzer.incomplete(function) && function.getSignatureSource()
           .isLowerOrEqualPriorityThan(SourceType.ANALYSIS)) {
         return null;
       }

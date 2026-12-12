@@ -130,7 +130,23 @@ final class DartFunctionFacts implements AutoCloseable {
         source.detail(), true)).toList();
   }
 
-  static void clear(Program program, Function function) {
+  /** A saved return expression is valid only for the same physical signature. */
+  static String contract(Function function) {
+    var parts = new ArrayList<String>();
+    parts.add(function.getCallingConventionName());
+    parts.add(function.getReturn().getVariableStorage().getSerializationString());
+    for (var parameter : function.getParameters())
+      parts.add(parameter.getVariableStorage().getSerializationString());
+    return String.join(";", parts);
+  }
+
+  static void invalidate(Program program, Function function) {
+    // Generated types and locals must both be gone before ABI recovery.
+    DartTypeContracts.restore(function);
+    clear(program, function);
+  }
+
+  private static void clear(Program program, Function function) {
     var semantics = program.getUsrPropertyManager().getStringPropertyMap(OBJECT_USES);
     if (semantics != null) semantics.remove(function.getEntryPoint());
     var facts = read(program, function);

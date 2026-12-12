@@ -53,7 +53,7 @@ Ghidra 里的函数名、调用参数和字符串可以出现在同一段伪代�
 
 在 L1 的 `recover` 记下传进来的已知入口、扫描候选和可执行范围。然后在同一文件的 `Discovery.run` 和 `Discovery.trace` 跟这个地址。回看产生的 `Trace`：`body` 是已走过的指令范围，`calls` 能引入新的强入口，`failure` 和 `mayReturn` 用来决定是否可以把此路径作为完整函数。函数序言只能说明这里可能是入口。如果外层函数的控制流已经能到达这里，这段指令可能只是内部代码。L1 记录函数体归属，供稍后 L2/L3 辨认哪些函数仍是可替换的自动结果。
 
-遇到间接跳转，在 `Discovery.resolveSwitches` 看 Ghidra 恢复的跳表，或 `DartValueAnalyzer.jumpTargets` 返回的有限候选地址。这里的 SSA 是反编译器用来区分每次赋值、显式表示分支合并的中间形式。核对目标是否都落在选中的可执行区，是否撞进别的函数，重新追踪后能否闭合。证据不够时保留未解析；现有的 FFI callback 表单独识别并标出入口和共享体，共享原生代码不应再作为 Dart 托管函数候选。
+遇到间接跳转，在 `Discovery.resolveSwitches` 看 Ghidra 恢复的跳表，或 [DartSsaValues.jumpTargets](../src/main/java/ghidart/analysis/DartSsaValues.java) 返回的有限候选地址。这里的 SSA 是反编译器用来区分每次赋值、显式表示分支合并的中间形式。核对目标是否都落在选中的可执行区，是否撞进别的函数，重新追踪后能否闭合。证据不够时保留未解析；现有的 FFI callback 表单独识别并标出入口和共享体，共享原生代码不应再作为 Dart 托管函数候选。
 
 L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`end`、`primaryEntry` 和 `entries`。范围用左闭右开表示；多个入口可以落到同一个范围内。如果这一行已经正确，查 `instructionBody` 生成的指令集合，再按情况看 `reconcileL1` 或 `relocateLoaderPlaceholder`。前者判断能否调整之前自动创建的函数体，后者处理落在备用入口的 Loader 占位。这里会区分尚未分析的 Loader 占位和用户已修改的函数。如果用户已改过，边界冲突应当能解释为保留旧所有者，而不应绕过这个判断另建一个重叠函数。
 
@@ -98,10 +98,14 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 用 **Dart → Analysis Status** 核对当前函数及原型来源。先查 Ghidra 是否找对了实参和返回值的存储，再查对应的类或字段能否沿这些值传下去。类型传播要知道从哪个寄存器或栈槽开始，两步顺序反了，就容易把错误的参数认成正确的对象。 [实操中的 ABI 与值分析](GUIDE.zh-CN.md#2-沿一次调用核对参数和字段)
 
-1. 从 [DartAbiAnalyzer](../src/main/java/ghidart/analysis/DartAbiAnalyzer.java) 的 `added` 查看 Ghidra 传进来的地址，再到 `analyze` 查函数能否参与恢复。若标签是 `Dart: incomplete CFG`，应回到边界发现；若有用户或导入原型，先核对它的来源。自动 ABI 分析先用 [DartThreadCalls](../src/main/java/ghidart/analysis/DartThreadCalls.java) 和 RuntimeEntry 识别器补辅助调用的局部约定，再调用 Ghidra 的 `DecompilerParameterIdCmd`，最后补证据充分的托管返回位置。检查一条调用时要带着**调用指令地址和被调用函数入口**，因为它们可能分别有局部原型和函数默认原型。
+1. 从 [DartAbiAnalyzer](../src/main/java/ghidart/analysis/DartAbiAnalyzer.java) 的 `added` 查看实际参与恢复的范围。菜单里的仅 ABI 分析和完整函数分析都经过 `prepareSelection`，会把附近尚未恢复原型的被调用函数纳入范围，否则反编译调用者时可能丢失参数。脚本直接调用 `added` 时只处理指定范围。若标签是 `Dart: incomplete CFG`，应回到边界发现；若有用户或导入原型，先核对它的来源。自动 ABI 分析先用 [DartThreadCalls](../src/main/java/ghidart/analysis/DartThreadCalls.java) 和 RuntimeEntry 识别器补辅助调用的局部约定，再调用 Ghidra 的 `DecompilerParameterIdCmd`，最后补证据充分的托管返回位置。检查一条调用时要带着**调用指令地址和被调用函数入口**，因为它们可能分别有局部原型和函数默认原型。
 2. 在 [DartRuntimeCalls.recover](../src/main/java/ghidart/analysis/DartRuntimeCalls.java) 核对用于证明从托管代码进入运行时所需的 Thread 访问、参数准备和栈对象。如果函数配置了 runtime callfixup（Ghidra 展开调用行为时使用的修正），但当前调用点没有专门的原生调用约定，[DartPcodeInjectLibrary](../src/main/java/ghidart/analysis/DartPcodeInjectLibrary.java) 的 `RuntimeStub.getPcode` 会返回普通调用。知道常见辅助例程的保存规则，也可能仍不知道 THR 槽在当前进程里指向的目标地址。
 3. ABI 已经给出正确寄存器或栈槽时，到 [DartValueAnalyzer.analyze](../src/main/java/ghidart/analysis/DartValueAnalyzer.java) 检查这次选择中包含哪些函数、反编译是否返回 `HighFunction`。再看 [DartObjectIndex.read](../src/main/java/ghidart/analysis/DartObjectIndex.java) 读取了哪些作用域。当前只有数据库未发布 `DartObjects_isolate` 时才进入 `readExport`，可补 b4a 类、Code 所属和池事实；VM-only 的 L2 还可以和这一路并存。已发布 isolate 时，从该快照的类与声明追主体类型。到 [DartObjectUses.receiverStorage](../src/main/java/ghidart/analysis/DartObjectUses.java) 核对接收者，再沿 `collect` 跟具体值。多个分支里的对象如果能证明是同一类，可以保留类信息；类或存储有歧义时，不能给整个变量套类型。
-4. 有类型证据仍没呈现，就查 [DartTypeContracts.apply](../src/main/java/ghidart/analysis/DartTypeContracts.java) 是否实际改到合适的参数或返回原型，以及 Ghidra 下一次反编译读到什么。重跑前，`restore` 负责还原自动应用的类型，[DartFunctionFacts.clear](../src/main/java/ghidart/analysis/DartFunctionFacts.java) 根据上次保存的记录撤销仍归插件管理的引用和名称。否则一次已经失效的类型可能又成为下一次分析的输入。用户修改过的原型和生成结果有各自的归属规则。
+4. 有类型证据仍没呈现，就查 [DartTypeContracts.apply](../src/main/java/ghidart/analysis/DartTypeContracts.java) 是否实际改到合适的参数或返回原型，以及 Ghidra 下一次反编译读到什么。重跑前，`restore` 负责还原自动应用的类型，[DartFunctionFacts.invalidate](../src/main/java/ghidart/analysis/DartFunctionFacts.java) 根据上次保存的记录撤销仍归插件管理的引用和名称。否则一次已经失效的类型可能又成为下一次分析的输入。用户修改过的原型和生成结果有各自的归属规则。
+
+**同一个调用，为什么有时能判断返回值，却找不到具体的字段？** 以分配对象为例，[DartStubContracts](../src/main/java/ghidart/analysis/DartStubContracts.java) 可以根据快照或 b4a 保存的 Code 所属关系，确定分配例程通过 x0 返回对象。ABI 分析到这里就能把 x0 的值传给调用者。要把后续的读取显示成一个字段，还得由 `DartObjectUses` 确认这个值沿哪条路径到达读取指令、对应哪个类的布局。分配例程的返回位置可以确定，两个分支合并后的对象类型却可能仍有歧义。
+
+**间接调用缺目标时，先看地址从何而来。** 函数发现时连函数本身都还没确定，`DartSsaValues.jumpTargets` 只能用机器码能推算出的有限目标。函数确定后，值分析还可以查询 [DartDispatchTable](../src/main/java/ghidart/snapshot/DartDispatchTable.java)。它要先根据调用者所属的 Code 确认该用哪张分派表。同一槽位在不同加载单元里可能指向不同函数，无法区分时选错一个目标会影响后面整条返回值传播。脚本仍可通过 `DartProgramFacts.Index.read` 查询同一张表。
 
 手里只有机器码时，还能用 [DartMemoryShapes](../src/main/java/ghidart/analysis/DartMemoryShapes.java) 查看某个参数上已观察到的字节偏移。先确认 ABI 已恢复该参数，再查为什么访问被接纳或拒绝。这里生成的结构用于阅读这些内存访问，无法由偏移推回原始类名。
 

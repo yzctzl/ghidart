@@ -2,7 +2,6 @@ package ghidart.snapshot;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import ghidart.importer.B4aFacts;
 import ghidart.listing.DartSlotViews;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Program;
@@ -104,14 +103,8 @@ public final class DartProgramFacts {
   }
 
   public static List<Record> records(Program program, Address address) {
-    var records = new ArrayList<Record>();
-    for (String source : List.of(DartObjectGraph.FACTS, B4aFacts.FACTS)) {
-      var map = program.getUsrPropertyManager().getStringPropertyMap(source);
-      String raw = map == null ? null : map.getString(address);
-      if (raw != null) records.add(new Record(address, source,
-          JsonParser.parseString(raw).getAsJsonObject()));
-    }
-    return List.copyOf(records);
+    return DartObjectGraph.recordsAt(program, address).entrySet().stream()
+        .map(row -> new Record(address, row.getKey(), row.getValue())).toList();
   }
 
   /** Initial pool objects at an instruction, a named PP slot or its record.
@@ -634,80 +627,18 @@ public final class DartProgramFacts {
     return List.copyOf(result);
   }
 
-  /** Table lookups stay within the Code's snapshot scope. Inherited or deferred
-   * scopes may disagree, so an unscoped lookup is allowed only for one table.
-   * Values are static snapshot targets, not predictions of a patched process.
-   */
+  /** Existing script entry point. Each read captures a new task-local table. */
   public static final class Index {
-    private final Program program;
-    private final Map<Address, Map<Long, Address>> dispatch = new LinkedHashMap<>();
-    private final Map<Address, java.util.Set<Long>> conflicts = new LinkedHashMap<>();
+    private final DartDispatchTable table;
 
-    private Index(Program program) { this.program = program; }
+    private Index(DartDispatchTable table) { this.table = table; }
 
     public static Index read(Program program, TaskMonitor monitor) throws CancelledException {
-      var index = new Index(program);
-      var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
-      if (facts == null) return index;
-      monitor.setMessage("Indexing Dart dispatch targets");
-      for (var it = facts.getPropertyIterator(); it.hasNext();) {
-        monitor.checkCancelled();
-        Address address = it.next();
-        String raw = facts.getString(address);
-        if (!raw.contains("\"DispatchCodeIndex\"")) continue;
-        var value = JsonParser.parseString(raw).getAsJsonObject();
-        if (!value.has("kind") || !"DispatchCodeIndex".equals(value.get("kind").getAsString())) continue;
-        long slot;
-        if (value.has("index")) {
-          slot = value.get("index").getAsLong();
-        } else {
-          // Older databases stored the table position only in the display label.
-          String name = value.get("name").getAsString();
-          if (!name.startsWith("dispatch[") || !name.endsWith("]")) continue;
-          slot = Long.parseLong(name.substring(9, name.length() - 1));
-        }
-        Address target = value.has("target")
-            ? program.getAddressFactory().getAddress(value.get("target").getAsString()) : null;
-        var block = program.getMemory().getBlock(address);
-        Address scope = block == null ? address.getNewAddress(address.getOffset() & ~0xffffffffL)
-            : block.getStart();
-        var table = index.dispatch.computeIfAbsent(scope, key -> new LinkedHashMap<>());
-        var rejected = index.conflicts.computeIfAbsent(scope, key -> new java.util.HashSet<>());
-        if (rejected.contains(slot)) continue;
-        if (target == null || program.getFunctionManager().getFunctionAt(target) == null) {
-          table.remove(slot);
-          rejected.add(slot);
-          continue;
-        }
-        Address previous = table.putIfAbsent(slot, target);
-        if (previous != null && !previous.equals(target)) {
-          table.remove(slot);
-          rejected.add(slot);
-        }
-      }
-      return index;
+      return new Index(DartDispatchTable.read(program, monitor));
     }
 
     public Address dispatchTarget(Address site, long index) {
-      var function = program.getFunctionManager().getFunctionContaining(site);
-      if (function != null) {
-        var scopes = new LinkedHashSet<Address>();
-        for (var edge : DartObjectGraph.to(program, function.getEntryPoint())) {
-          for (var record : records(program, edge.getFromAddress())) {
-            if (!record.value().has("kind") || !record.value().get("kind").getAsString().equals("Code")) continue;
-            var block = program.getMemory().getBlock(record.address());
-            Address scope = block == null ? record.address().getNewAddress(record.address().getOffset() & ~0xffffffffL)
-                : block.getStart();
-            scopes.add(scope);
-          }
-        }
-        if (scopes.size() == 1) {
-          var table = dispatch.get(scopes.iterator().next());
-          return table == null ? null : table.get(index);
-        }
-        if (!scopes.isEmpty()) return null;
-      }
-      return dispatch.size() == 1 ? dispatch.values().iterator().next().get(index) : null;
+      return table.dispatchTarget(site, index);
     }
   }
 }

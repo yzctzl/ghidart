@@ -7,9 +7,11 @@ import ghidra.framework.options.Options;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.address.AddressSetView;
+import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Program;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
+import java.util.ArrayList;
 import java.util.List;
 
 /** Shared configuration and explicit scopes for menu tasks and scripts.
@@ -96,14 +98,13 @@ public final class DartAnalysisTasks {
     }
     var options = functionOptions(program);
     if (options.getBoolean(ABI_ONLY, false)) {
-      var scope = new AddressSet();
+      var roots = new ArrayList<Function>();
       for (var entry : entries.getAddresses(true)) {
+        monitor.checkCancelled();
         var function = program.getFunctionManager().getFunctionAt(entry);
-        if (function != null) scope.add(DartAbiAnalyzer.localCallGraph(program, function, monitor, log));
+        if (function != null) roots.add(function);
       }
-      var abi = new DartAbiAnalyzer();
-      abi.optionsChanged(options, program);
-      return abi.added(program, scope, monitor, log);
+      return DartAbiAnalyzer.prepareSelection(program, roots, options, monitor, log);
     }
     var values = new DartValueAnalyzer();
     values.optionsChanged(options, program);

@@ -18,6 +18,11 @@ export GHIDRA_INSTALL_DIR=/path/to/ghidra_12.2_PUBLIC
 
 安装 `dist/` 下的 ZIP，或者运行 `./gradlew --no-daemon installExtension`，然后重启 Ghidra。
 
+如果 VS Code 在 Java 扩展更新后提示找不到扩展的 `init.gradle`，在命令面板运行
+**Java: Clean Java Language Server Workspace**，选择 **Reload and delete**。
+这会重建 Java 工程缓存，不会删除源码。必要时再运行 **Java: Reload Projects**。
+仅重载窗口可能仍会保留失效的 Gradle 导入设置。
+
 ## 分析文件
 
 1. ELF 选择 **Dart AOT ELF**。Mach-O 使用 Ghidra 原生加载器，选择 ARM64 slice、语言 `AARCH64:LE:64:dart` 和编译器 `dart`。对已确认用 x23 作为独立堆基址的 Dart 2.13 时代样本，选 `dart-r23`。ELF 的快照标记经过修改时，可以在原生 ELF 加载器中手动选择 Dart 语言。

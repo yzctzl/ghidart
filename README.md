@@ -23,6 +23,12 @@ export GHIDRA_INSTALL_DIR=/path/to/ghidra_12.2_PUBLIC
 
 Install the ZIP from `dist/`, or run `./gradlew --no-daemon installExtension` and restart Ghidra.
 
+If VS Code reports a missing Java extension `init.gradle` after an extension
+update, run **Java: Clean Java Language Server Workspace** from the Command
+Palette and choose **Reload and delete**. This rebuilds the Java project cache
+without changing source files. If needed, follow with **Java: Reload Projects**.
+An ordinary window reload can retain the stale Gradle import settings.
+
 ## Analyze a file
 
 1. For ELF, select **Dart AOT ELF**. For Mach-O, use Ghidra's loader, select the

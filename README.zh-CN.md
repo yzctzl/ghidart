@@ -52,7 +52,7 @@ Android 通常只需 `libapp.so`。如果快照里的预定义符号数量发生
 - [在 Ghidra 中追踪和验收一个函数](doc/GUIDE.zh-CN.md)
 - [快照解码与发布](doc/SNAPSHOT.zh-CN.md)
 - [源码地图](doc/SOURCE-MAP.zh-CN.md)
-- [b4a 接口](B4A_INTERFACE.md) · 英文
+- [b4a 接口](doc/B4A_INTERFACE.md) · 英文
 
 ## 问题反馈
 

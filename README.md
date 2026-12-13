@@ -96,7 +96,7 @@ platform combination has been tested, including 3.14.2 Mach-O. See
 - [Guide to following and checking a function in Ghidra](doc/GUIDE.zh-CN.md) · Chinese
 - [Snapshot decoding and publication](doc/SNAPSHOT.zh-CN.md) · Chinese
 - [Source map](doc/SOURCE-MAP.zh-CN.md) · Chinese
-- [b4a interface](B4A_INTERFACE.md) · English
+- [b4a interface](doc/B4A_INTERFACE.md) · English
 
 ## Report an issue
 

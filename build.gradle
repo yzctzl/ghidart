@@ -103,29 +103,6 @@ def verifySources = tasks.register('verifySources') {
     }
 }
 
-// Optional local verifier: samples/tests are not part of the source distribution.
-if (file('tests/VerifyB4a.java').isFile()) {
-    def compileB4aIntegration = tasks.register('compileB4aIntegration', JavaCompile) {
-        group = 'verification'
-        description = 'Compile the offline b4a sample verifier.'
-        dependsOn tasks.named('compileJava')
-        source 'tests/VerifyB4a.java'
-        classpath = sourceSets.main.compileClasspath + sourceSets.main.output
-        destinationDirectory = layout.buildDirectory.dir('b4a-integration-classes')
-        options.encoding = 'UTF-8'
-    }
-
-    tasks.register('verifySamples', JavaExec) {
-        group = 'verification'
-        description = 'Verify local b4a documents and original binaries without starting Ghidra.'
-        dependsOn compileB4aIntegration
-        classpath = sourceSets.main.runtimeClasspath + files(compileB4aIntegration.flatMap { it.destinationDirectory })
-        mainClass = 'VerifyB4a'
-        maxHeapSize = '512m'
-        args file(project.findProperty('samplesDir') ?: 'samples').absolutePath
-    }
-}
-
 tasks.named('buildExtension') {
     includeEmptyDirs = false
     dependsOn verifySources, prepareAarch64Language, prepareDartCompilerSpecs, compileDartLanguage
@@ -173,32 +150,62 @@ tasks.register('installExtension') {
     }
 }
 
-// Run the packaged extension in an isolated headless profile. Only the synthetic
-// suite belongs to check. Real binaries and their exports stay outside Git.
-['integrationTest', 'regressionTest', 'compatibilityTest', 'tableTest'].each { suite ->
+// All offline checks share the extension's classpath, including Ghidra's Gson.
+def offlineTests = tasks.register('compileOfflineTests', JavaCompile) {
+    dependsOn classes
+    source 'tests/offline'
+    classpath = sourceSets.main.compileClasspath + sourceSets.main.output
+    destinationDirectory = layout.buildDirectory.dir('offline-tests')
+    options.encoding = 'UTF-8'
+}
+
+def sampleInputs = { suite ->
+    def manifest = file(findProperty(suite + 'Inputs') ?: "local/${suite}.json")
+    if (!manifest.isFile()) {
+        throw new GradleException("Missing ${manifest}. See tests/README.md for ${suite} inputs.")
+    }
+    def inputs = new groovy.json.JsonSlurper().parse(manifest)
+    if (!(inputs instanceof List) || inputs.isEmpty()) {
+        throw new GradleException("Expected a non-empty JSON array in ${manifest}")
+    }
+    inputs
+}
+
+def offline = { suite, entry, summary ->
+    tasks.register(suite, JavaExec) {
+        group = 'verification'
+        description = summary
+        classpath = sourceSets.main.runtimeClasspath + files(offlineTests.flatMap { it.destinationDirectory })
+        mainClass = entry
+    }
+}
+offline('testCodeIndex', 'CodeIndexTest', 'Check b4a image identity and code ranges on synthetic inputs.')
+offline('verifySamples', 'VerifyB4a', 'Check local b4a exports against their original binaries.').configure {
+    maxHeapSize = '512m'
+    args file(project.findProperty('samplesDir') ?: 'samples').absolutePath
+}
+offline('engineTest', 'ghidart.snapshot.EngineRootsTest', 'Check paired Flutter engines and VM roots.').configure {
+    doFirst { args sampleInputs('engineTest') }
+}
+
+// Only the synthetic suites belong to check. Real inputs stay outside Git.
+[
+    integrationTest: 'Check synthetic ARM64 analysis in a disposable Ghidra project.',
+    regressionTest: 'Compare snapshot and b4a results in both import orders.',
+    compatibilityTest: 'Check full snapshot analysis across local ARM64 images.',
+    tableTest: 'Check function recovery after damaging snapshot data in disposable projects.'
+].each { suite, summary ->
     tasks.register(suite, Exec) {
         group = 'verification'
+        description = summary
         dependsOn tasks.named('buildExtension')
         doFirst {
             commandLine 'python3', 'tests/run.py', ghidraInstallDir,
                 tasks.named('buildExtension').get().archiveFile.get().asFile, suite
-            if (suite != 'integrationTest') {
-                def manifest = file(findProperty(suite + 'Inputs') ?: "local/${suite}.json")
-                def inputs = new groovy.json.JsonSlurper().parse(manifest)
-                if (!inputs) throw new GradleException("No test inputs in ${manifest}")
-                args inputs
-            }
+            if (suite != 'integrationTest') args sampleInputs(suite)
         }
     }
 }
 
-tasks.named('check') { dependsOn 'integrationTest' }
-
-// Java source launcher, using the same Gson as Ghidra. No test framework download.
-tasks.register('testCodeIndex', JavaExec) {
-    group = 'verification'
-    dependsOn classes
-    classpath = sourceSets.main.runtimeClasspath
-    mainClass = file('tests/unit/CodeIndexTest.java').absolutePath
-}
 tasks.named('test') { dependsOn 'testCodeIndex' }
+tasks.named('check') { dependsOn 'integrationTest' }

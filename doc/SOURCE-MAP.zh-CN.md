@@ -148,7 +148,9 @@ macOS Dart 3.11.5 的一次验收在 `00f61e44` 发现字面量和 XREF 的行�
 
 仓库还保留 Ghidra 模板的[帮助目录](../src/main/help/help/TOC_Source.xml)和[占位主题](../src/main/help/help/topics/ghidart/help.html)。[插件描述模板](../src/main/resources/META-INF/plugin.xml)、[模板图标](../src/main/resources/META-INF/pluginIcon.svg)和[图片占位说明](../src/main/resources/images/README.txt)被构建排除。当前菜单和字段的运行入口在上面的 `DartViewsPlugin`。 [语言资源目录说明](../data/README.txt) · [测试目录占位说明](../src/test/java/README.test.txt)
 
-回归用例从[测试说明](../tests/TESTING.md)进入。改动导入条件时，先用 [CodeIndexTest](../tests/unit/CodeIndexTest.java) 检查地址范围和文件身份。要判断问题出在机器码分析还是快照解析，可以用 [VerifyDartTaskFlow](../tests/headless/VerifyDartTaskFlow.java) 和 [VerifyDartObjectChain](../tests/headless/VerifyDartObjectChain.java) 直接构造 ARM64 函数及最少的对象记录。这样即使手头没有原应用，也可以复现字段、调用和失效处理的问题。
+回归用例从[测试说明](../tests/README.md)进入。改动导入条件时，先用 [CodeIndexTest](../tests/offline/CodeIndexTest.java) 检查地址范围和文件身份。要判断问题出在机器码分析还是快照解析，可以用 [VerifyDartTaskFlow](../tests/headless/VerifyDartTaskFlow.java) 和 [VerifyDartObjectChain](../tests/headless/VerifyDartObjectChain.java) 直接构造 ARM64 函数及最少的对象记录。这样即使手头没有原应用，也可以复现字段、调用和失效处理的问题。
+
+如果问题只出现在特定 Flutter 引擎上，先用 [EngineRootsTest](../tests/offline/EngineRootsTest.java) 核对引擎与快照是否配对，再检查预定义对象增减后能否找回 Stub。若快照对象无法读取，改用 [VerifyTableRecovery](../tests/headless/VerifyTableRecovery.java) 比较损坏前后的函数入口和范围。它还会破坏指令表，确认此时分析能退回 L1。
 
 同一个函数在两种导入顺序下结果不同，再用 [Dart 样例](../tests/fixtures/main.dart) 和 [VerifyExportObjects](../tests/headless/VerifyExportObjects.java) 对照。只在打开文件时出错，则查 [VerifyDartStartup](../tests/headless/VerifyDartStartup.java) 读到的发布状态。它们都由 [run.py](../tests/run.py) 启动，日志在 `build/headless/`。如果脚本没有执行到末尾，即便 Ghidra 进程返回成功，测试也会失败。
 

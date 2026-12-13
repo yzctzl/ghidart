@@ -1,0 +1,106 @@
+# Testing ghi-dart
+
+Run `./gradlew check` from the repository root for the same baseline as CI.
+It requires the [build prerequisites](../README.md), Python 3 and Linux Ghidra.
+It needs no Dart SDK, b4a export or downloaded app.
+
+## Choose a test
+
+| What changed | Gradle task | Test code | Inputs |
+| --- | --- | --- | --- |
+| Image identity, slice offsets, entry roles or invalid ranges | `testCodeIndex` | [CodeIndexTest](offline/CodeIndexTest.java) | Synthetic, in `check` via `test` |
+| Analysis lifecycle, dispatch, field access or literals | `integrationTest` | [Task flow](headless/VerifyDartTaskFlow.java), [object chain](headless/VerifyDartObjectChain.java) | Synthetic, in `check` |
+| Binary and b4a pairing | `verifySamples` | [VerifyB4a](offline/VerifyB4a.java) | Sample directories |
+| VM roots or Flutter engine pairing | `engineTest` | [EngineRootsTest](offline/EngineRootsTest.java) | Paired images |
+| Import order, overrides or object rendering | `regressionTest` | [Startup](headless/VerifyDartStartup.java), [export](headless/VerifyExportObjects.java) | Dart fixture, export and RVAs |
+| SDK, platform or Shorebird compatibility | `compatibilityTest` | [Startup](headless/VerifyDartStartup.java) | Standalone images |
+| Damaged snapshots and fallback boundaries | `tableTest` | [Table recovery](headless/VerifyTableRecovery.java) | Images with independent instruction tables |
+
+Put parser checks in `offline/`. Gradle compiles them against the extension
+and runs them in a JVM. Use `headless/` when the assertion needs a Ghidra
+database or the decompiler. Add a failing example and a nearby counterexample
+where the analyzer should keep the result unknown. Register the script and
+its final success marker in [run.py](run.py).
+
+Headless tests load the ZIP in a disposable profile. An existing installation
+must match the build. Use `./gradlew installExtension check` to update it.
+Inspect `build/headless/<task>/<case>.log` on failure. A zero exit code alone
+does not establish that a script ran to completion.
+
+## Local checks with real inputs
+
+Keep private inputs and manifests in ignored `local/`. Each JSON file below
+contains an array of strings. Paths are absolute or relative to the checkout.
+Override a manifest with e.g. `-PtableTestInputs=local/other.json`.
+
+### Offline checks
+
+`./gradlew verifySamples -PsamplesDir=samples` checks each subdirectory
+containing `b4a.json` against its `libapp.so` or `App`. It verifies file
+identity only.
+
+`./gradlew engineTest` reads `local/engineTest.json`. Use the split 3.11.5
+and merged 3.13.7 fixtures with distinct snapshot hashes. Each image needs
+its matching sibling `libflutter.so`. The test changes root counts in memory,
+checks table order and rejects conflicting names and wrong engines.
+
+```json
+["local/split/libapp.so", "local/merged/libapp.so"]
+```
+
+### Import order and semantics
+
+For `./gradlew regressionTest`, create `local/regressionTest.json` with the
+binary, matching export, and hexadecimal RVAs of four functions from
+[main.dart](fixtures/main.dart). Example for one Dart 3.13.7 build:
+
+```json
+["local/app.so", "local/b4a.json", "make=117070", "use=1170c4", "method=117084", "greet=11705c"]
+```
+
+To regenerate, use matching SDK and ARM64 gen_snapshot builds. Compile with
+`dartaotruntime gen_kernel_aot.dart.snapshot --platform=vm_platform_strong.dill --aot --tfa -o local/main.dill tests/fixtures/main.dart`
+using the paths in that SDK. Then run
+`gen_snapshot --no-inline-alloc --snapshot_kind=app-aot-elf --elf=local/app.so --save-debugging-info=local/app.debug.so local/main.dill`.
+Export the resulting image with b4a. Recheck RVAs against the new export,
+including Frozen.readSelf for method. Never reuse addresses by SDK version.
+
+The suite checks startup with invalid and valid sidecars, both standalone
+sources, both import orders, and a simulated VM-only graph with an export.
+It compares the selected object uses and checks field and string rendering,
+return-type revocation, and user edits. The VM-only case tests consumption,
+not recovery from a corrupted cluster stream.
+
+### SDK and platform compatibility
+
+For `./gradlew compatibilityTest`, put a JSON array of standalone ARM64 binary
+paths in `local/compatibilityTest.json`. Use directories without sidecars.
+Include an early format, an obfuscated image, a current unknown-hash image and
+Mach-O. Each import must publish the isolate without partial recovery.
+For Shorebird, keep a split VM/isolate pair and two merged snapshots in the local matrix. One merged sample should
+have the SDK stub count and one a different count. Both observed 3.13.7
+variants end with a single 0x80 after dispatch. The startup check reads the
+API handles and global pool back from the database. Normal inputs leave unknown
+stub roles indexed, even with a matching engine nearby.
+A named root must resolve through Code to its function. This test does not run
+deployed patches or prove the calling convention of every helper.
+
+### Recovery after corruption
+
+For `./gradlew tableTest`, list standalone images with independent tables in
+`local/tableTest.json`. Use a small merged image first, then a split image and
+another merged image. The test damages Alloc, Fill or Roots in a temporary
+database, cycling through those stages. It checks every expected primary
+entry and verifies that its body stays inside the original payload. It also
+damages the first image's table to verify that L1 still runs. The original
+files are never changed.
+
+## Local release check
+
+With all inputs present, run the full set from the repository root.
+
+```sh
+./gradlew check verifySamples engineTest regressionTest compatibilityTest tableTest
+```
+
+Open CodeBrowser separately to check menu placement, navigation and responsiveness.

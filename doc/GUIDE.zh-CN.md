@@ -39,7 +39,7 @@
 
 ### 这几种验收分别能说明什么
 
-- **构建或身份检查。** CI 确认扩展能按指定 Ghidra 版本打包。若本地有 `tests/VerifyB4a.java`，`./gradlew --no-daemon verifySamples -PsamplesDir=/path/to/samples` 可以核对二进制与 JSON 是否对应。要确认输出，还要真正跑分析器。
+- **构建或身份检查。** CI 会打包扩展并在 Ghidra 中运行合成用例。有真实样本时，运行 `./gradlew --no-daemon verifySamples -PsamplesDir=/path/to/samples` 可以核对二进制与 JSON 是否对应。要确认输出，还要真正跑分析器。
 - **静态语义。** Headless 使用原生反编译器，能按同样的检查点核对范围、XREF、类型、字面量和用户编辑。一次独立 L2/L3 对照在 Dart 3.13.3 Android、3.9.2 Android 和 3.11.5 macOS 上分别核对了 153,994、166,357 和 395,259 个 PP 读取地址及偏移，每份抽查了 10 处原生伪代码字符串。iOS 在该轮验证的是旧 JSON 导入。比较结果时分别记录输入和检查项。PP 读取位置对齐，仍需单独核对字符定位和字面量。 [发布基线实测范围](../README.zh-CN.md#兼容性与验证)
 - **使用体验和运行时状态。** 菜单、实际跳转、保存后重新打开用 GUI 验证。寄存器读写、实时堆值和原生调用过渡要在设备上检查。静态回归记录的是文件和数据库中的事实，设备测试记录的是某次实际运行。
 

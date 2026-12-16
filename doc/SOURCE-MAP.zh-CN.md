@@ -106,9 +106,6 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 | 单独打开按需加载的文件失败 | [DartLoadingUnits](../src/main/java/ghidart/snapshot/DartLoadingUnits.java) 查找并读取父单元，再把父引用表交给当前解析。先核对父链和程序身份，因为子文件中的引用号可以指向祖先。 |
 | 对象读到了，库、类或成员位置不对 | [DartSnapshotSymbols](../src/main/java/ghidart/snapshot/DartSnapshotSymbols.java) 把 L2 声明和地址组织成符号；[DartNamespaces](../src/main/java/ghidart/listing/DartNamespaces.java) 定义 L2/L3 共用的库与类层级，亦负责迁移旧命名空间；[DartSnapshotTypes](../src/main/java/ghidart/snapshot/DartSnapshotTypes.java) 把能解释的字段布局做成 Ghidra 原生结构。一个声明可以已经有名字，字段仍因布局证据不足而只能保留为原始槽。 |
 | 要沿实例、类或池槽去查关联对象 | [DartObjectGraph](../src/main/java/ghidart/snapshot/DartObjectGraph.java) 保存逻辑身份和双向关系。[DartObjectProvider](../src/main/java/ghidart/listing/DartObjectProvider.java) 读取这些关系，负责 Dart Records 的分页、跳转和类布局入口。查图里是否已保存正确关系，再查面板怎样显示；对象身份和可跳转的真实地址在这里各有用途。 |
-| 自动 Stack 太慢或在 Dart 函数中耗尽符号地址空间 | [DartNativeStackAnalyzer](../src/main/java/ghidart/analysis/DartNativeStackAnalyzer.java) 复用官方 Stack，只接收不属于 L1/L2/L3 的函数；PSPEC 将通用 Stack 的默认自动开关关闭。手动 Stack 不受限制；Dart 的 x15 栈仍由Ghidra 反编译器 和 Dart ABI 恢复。 |
-| Basic Constant Reference Analyzer 耗尽符号地址空间 | [DartNativeReferencesAnalyzer](../src/main/java/ghidart/analysis/DartNativeReferencesAnalyzer.java) 复用官方常量引用分析，但只把非 Dart 函数体交给它。Dart 身份过滤复用 Native Stack 的边界记录；PSPEC 关闭通用分析器的默认开关。PP/THR 的独立引用恢复和按需 SSA 保持工作。 |
-| 脚本或 MCP 要查询同一份数据库事实 | [DartProgramFacts](../src/main/java/ghidart/snapshot/DartProgramFacts.java) 的 `inspect` 将使用点、槽和初始对象串起来；`poolValues` 查询初始对象，`referenceValues` 保留序列化引用的顺序和重复项。`records`、`relations`、`find` 是与 Dart Records 面板共用的读取入口；`Index.dispatchTarget` 按快照作用域查询分派槽的静态目标，`functionIssues` 提示 ABI 和控制流的阅读限制；`inspect.callInputs`、`valueFlows` 和 `returnValues` 保留实际表达式和来源；`sourceFacts` 将来源指令关联到字段使用，`callTargets` 关联静态目标及已保存的返回来源；`valueExpression` 在物理调用契约一致时绑定实际参数，保留读取地址、执行位置和运算宽度。这里负责查询绑定，`DartValueAnalyzer` 负责采集 SSA 表达式与有限调用邻域的返回摘要，`DartObjectUses` 只沿已证明的写读和参数返回传播已有布局，避免仅凭类名解释动态调用。它读取现有记录，不再保存另一份对象数据库。 |
 
 ### 从 Console 的第一处错误回到解析器
 
@@ -160,6 +157,13 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 手里只有机器码时，还能用 [DartMemoryShapes](../src/main/java/ghidart/analysis/DartMemoryShapes.java) 查看某个参数上已观察到的字节偏移。先确认 ABI 已恢复该参数，再查为什么访问被接纳或拒绝。这里生成的结构用于阅读这些内存访问，无法由偏移推回原始类名。
 
+### 自动分析卡死或耗尽符号地址空间
+
+通用分析器把大型 Dart 函数当成普通 C 函数处理时，容易出现耗时过长甚至耗尽符号地址空间的问题。插件在 PSPEC 中关闭了通用 **Stack** 和 **Basic Constant Reference Analyzer** 的默认开关，改为用两个带边界过滤的包装器只放行非 Dart 函数：
+
+- [DartNativeStackAnalyzer](../src/main/java/ghidart/analysis/DartNativeStackAnalyzer.java) 复用官方 Stack，只接收不属于 L1/L2/L3 的函数；Dart 的 `x15` 托管栈仍由 Ghidra 反编译器和 Dart ABI 按需恢复，手动 One Shot Stack 不受限制。
+- [DartNativeReferencesAnalyzer](../src/main/java/ghidart/analysis/DartNativeReferencesAnalyzer.java) 复用官方常量引用分析，同样按边界记录过滤掉 Dart 函数体；PP/THR 的引用恢复和按需 SSA 由 Dart 分析器独立完成。
+
 ## 5. 从一条 PP 读取追到 Listing、XREF 和伪代码
 
 再看 `greet`。现场如果能读到 `你好 Dart`，却找不到它的引用，先别急着在字符串解析器里设断点。读取这 14 个字节和找到使用它的指令分别由两段代码完成。
@@ -193,6 +197,8 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 调试 `DartValueAnalyzer.savedValues` 时，注意调用者和被调用函数各有一份状态。单独分析 `use` 后，`use` 可能是 `FULL`，而 `make` 只需保存 `SUMMARY` 就够用了。若要查 `make` 内部读了哪些对象，选中它再跑一次。`NONE` 表示没有可用结果，`FULL` 才表示做过完整分析。两者的字段列表都可能是空的。
 
 有记录却看不到结果时，先查使用该记录的代码。L2 与 L3 同时存在时，从 `DartSlotViews.publishPools` 与 `B4aFacts.restoreModelReferences` 查全局池模型和引用是否已经合并。**Dart Analysis** 中的 b4a 文本 IL 由 Listing 字段读取，P-code 仍来自指令解码和相应的注入逻辑。
+
+脚本或 MCP 要以编程方式读取上述同一份数据库事实（而不另建对象库）时，从 [DartProgramFacts](../src/main/java/ghidart/snapshot/DartProgramFacts.java) 切入：`inspect` 串联指令使用点、实参（`callInputs`）、值流（`valueFlows`）、来源字段（`sourceFacts`）、静态调用目标及返回值（`callTargets`、`returnValues`），`valueExpression` 在物理调用契约一致时绑定实际参数；`poolValues` 和 `referenceValues` 查询池初始对象与序列化引用；`records`、`relations`、`find` 与 **Dart Records** 共用读取入口；`Index.dispatchTarget` 按快照作用域查询分派槽目标，`functionIssues` 返回 ABI 与控制流限制提示。它只做查询与绑定，底层采集和传播仍由 `DartValueAnalyzer` 与 `DartObjectUses` 完成。
 
 ## 6. 构建、安装和发布的入口
 

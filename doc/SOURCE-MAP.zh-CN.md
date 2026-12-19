@@ -143,6 +143,8 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 遇到 `Dart: incomplete CFG`，先回查函数体和控制流。范围正确时，检查手工或导入的原型是否已生效。自动推断会先用 [DartThreadCalls](../src/main/java/ghidart/analysis/DartThreadCalls.java) 和 RuntimeEntry 识别器补充辅助调用的约定，再调用 Ghidra 的 `DecompilerParameterIdCmd`，最后根据函数返回路径补上托管返回值的位置。比如调用后写了 x1，x0 里的单个返回值还在，但 x0、x1 组成的双返回值就不完整了。`ReturnContracts` 向当前编译器规格查询三种返回位置，再检查每条路径上写过哪些字节。只有完整的整数返回位置才会用来传播 Dart 对象。
 
+以 `await` 为例，带类型检查的版本还要把类型实参传给 VM。看起来几乎一样的两个调用，在 ARM64 上一个只读 x0，另一个还要读 x1。要是共用一个调用约定，Ghidra 就会按先注册的那一种解释后面的调用。[DartArm64Helpers.frameEffect](../src/main/java/ghidart/analysis/DartArm64Helpers.java) 检查保存调用者栈帧时有没有额外压入 x1，给两种原型分别命名。排查时先检查这里返回的参数，再看 `DartThreadCalls.recoverContracts` 有没有写入调用点。后者只更新插件自己写入且未被用户改动的原型。
+
 如果多出来的参数恰好出现在进入 VM 的调用之后，查 [DartRuntimeCalls.recover](../src/main/java/ghidart/analysis/DartRuntimeCalls.java) 识别到的 Thread 访问、参数准备和栈对象。[DartPcodeInjectLibrary](../src/main/java/ghidart/analysis/DartPcodeInjectLibrary.java) 的 `RuntimeStub.getPcode` 只有在调用点设有对应的原生调用约定时才会展开运行时行为，否则保留普通调用。即使知道一个辅助例程会保存哪些寄存器，也未必能从文件中读出 THR 槽在进程里的地址。
 
 ### 参数位置正确，字段名却没出现

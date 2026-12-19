@@ -433,11 +433,11 @@ final class DartRuntimeCalls {
 
   /** Propagate a Thread load through official p-code within one bounded block. */
   static Long threadLoad(Program program, List<Instruction> block, String destination) {
-    return baseLoad(program, block, destination, "x26");
+    return baseLoad(program, block, destination, "THR");
   }
 
   static Long poolLoad(Program program, List<Instruction> block, String destination) {
-    return baseLoad(program, block, destination, "x27");
+    return baseLoad(program, block, destination, "PP");
   }
 
   private static Long baseLoad(Program program, List<Instruction> block,
@@ -549,7 +549,7 @@ final class DartRuntimeCalls {
       return null;
     }
     var base = address.base();
-    var stack = program.getRegister("x15");
+    var stack = program.getRegister("VMSP");
     return base.isInput() && base.getSize() == stack.getNumBytes()
         && base.getAddress().equals(stack.getAddress()) ? address.offset() : null;
   }
@@ -636,7 +636,7 @@ final class DartRuntimeCalls {
       Value argc = read(values, register(program, "x1"));
       if (argc == null || !argc.terms().isEmpty()) return false;
       long count = argc.constant() & 0xffffff;
-      Value stack = read(values, register(program, "x15"));
+      Value stack = read(values, register(program, "VMSP"));
       if (stack == null || !Value.atom(register(program, "x22")).equals(stores.get(stack))) return false;
       if (!stack.add(Value.constant(count * 8)).equals(read(values, register(program, "x2")))) return false;
       return readsNativeResult(program, function, call, count);
@@ -647,7 +647,7 @@ final class DartRuntimeCalls {
 
   private static boolean readsNativeResult(Program program, Function function, Instruction call, long count) {
     var values = new HashMap<Varnode, Value>();
-    Value stack = Value.atom(register(program, "x15"));
+    Value stack = Value.atom(register(program, "VMSP"));
     boolean result = false;
     Instruction cursor = call;
     for (int i = 0; i < 2; i++) {
@@ -668,7 +668,7 @@ final class DartRuntimeCalls {
         } else if (op.getOutput() == null || op.getOpcode() == PcodeOp.CALLOTHER) return false;
         write(values, op.getOutput(), evaluate(values, op));
       }
-      Value after = read(values, register(program, "x15"));
+      Value after = read(values, register(program, "VMSP"));
       // A fixed outgoing area stays allocated until the epilogue. The older
       // push/pop form releases the result plus exactly argc argument words.
       if (result && (i == 0 && stack.equals(after)
@@ -737,9 +737,9 @@ final class DartRuntimeCalls {
   private static boolean isRuntimeEntry(Program program, List<Instruction> body, int call) {
     if (call < 2 || call + 2 >= body.size()
         || !callsRegister(program, body.get(call), "x5")
-        || !copy(program, body.get(call - 1), "sp", "x15")
+        || !copy(program, body.get(call - 1), "sp", "VMSP")
         || !copy(program, body.get(call - 2), "x25", "sp")
-        || !copy(program, body.get(call + 1), "x15", "sp")
+        || !copy(program, body.get(call + 1), "VMSP", "sp")
         || !copy(program, body.get(call + 2), "sp", "x25")) {
       return false;
     }
@@ -749,7 +749,7 @@ final class DartRuntimeCalls {
           || cursor.getFlowType().isTerminal()) {
         return false;
       }
-      if (copy(program, cursor, "x0", "x26")) {
+      if (copy(program, cursor, "x0", "THR")) {
         var setup = body.subList(i, call - 2);
         for (int j = i; j < call + 2; j++) {
           if (!body.get(j + 1).getAddress().equals(body.get(j).getFallThrough())) {
@@ -774,7 +774,7 @@ final class DartRuntimeCalls {
   private static boolean argumentsMatch(Program program, List<Instruction> setup) {
     var values = new HashMap<Varnode, Value>();
     var stores = new HashMap<Value, Value>();
-    Value stack = Value.atom(register(program, "x15"));
+    Value stack = Value.atom(register(program, "VMSP"));
     Value argc = Value.atom(register(program, "x4"));
     Value argv = Value.atom(register(program, "x29")).add(argc.scale(8)).add(Value.constant(8));
     try {
@@ -809,7 +809,7 @@ final class DartRuntimeCalls {
         }
       }
       return stores.size() == 4 && stack.equals(read(values, register(program, "x0")))
-          && Value.atom(register(program, "x26")).equals(stores.get(stack))
+          && Value.atom(register(program, "THR")).equals(stores.get(stack))
           && argc.equals(stores.get(stack.add(Value.constant(8))))
           && argv.equals(stores.get(stack.add(Value.constant(16))))
           && argv.add(Value.constant(8)).equals(stores.get(stack.add(Value.constant(24))));

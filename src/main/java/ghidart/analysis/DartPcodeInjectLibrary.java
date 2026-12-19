@@ -105,8 +105,8 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
       var call = new PcodeOp(context.baseAddr, 0, PcodeOp.CALL,
           new Varnode[] {new Varnode(context.callAddr, 8)});
       var function = program.getFunctionManager().getFunctionAt(context.callAddr);
-      var effect = function == null ? null : DartThreadCalls.frameEffect(program, function);
-      if (effect == null) return new PcodeOp[] {call};
+      Long slot = function == null ? null : DartThreadCalls.frameSlot(program, function);
+      if (slot == null) return new PcodeOp[] {call};
       var constants = program.getAddressFactory().getConstantSpace();
       var unique = program.getAddressFactory().getUniqueSpace();
       var address = new Varnode(unique.getAddress(temporaryBase), 8);
@@ -118,8 +118,8 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
       if (userop < 0) throw new IllegalStateException("Missing caller-frame observation operation");
       return new PcodeOp[] {call,
           new PcodeOp(context.baseAddr, 1, PcodeOp.INT_ADD, new Varnode[] {
-              new Varnode(program.getRegister("x29").getAddress(), 8),
-              new Varnode(constants.getAddress(effect.slot()), 8)}, address),
+              new Varnode(program.getRegister("FP").getAddress(), 8),
+              new Varnode(constants.getAddress(slot), 8)}, address),
           new PcodeOp(context.baseAddr, 2, PcodeOp.CALLOTHER, new Varnode[] {
               new Varnode(constants.getAddress(userop), 4), address}, value),
           new PcodeOp(context.baseAddr, 3, PcodeOp.STORE, new Varnode[] {

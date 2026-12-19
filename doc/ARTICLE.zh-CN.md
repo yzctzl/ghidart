@@ -95,7 +95,7 @@ ghidart 走的是另一条路：**零 Dart SDK 编译依赖，在 Ghidra 内部�
                                       ▼
 [4. 按需调用邻域与物理 ABI / Helper 恢复]  (对选中函数运行 Analyze Functions… 时触发)
    localCallGraph 向下扩 2 层 / 128 函数 / 30s 预算，避免导入期全库反编译卡死
-   前置契约恢复: DartStubContracts (L2 根/Type) + DartThreadCalls (L1 机器码) + DartRuntimeCalls
+   前置契约恢复: DartStubContracts (L2 根/Type) + DartArm64Helpers (L1 机器码) + DartRuntimeCalls
    动态注入: DartPcodeInjectLibrary (RuntimeStub 官方 P-code 内联 + CallerFrame 跨帧失效)
    调用官方 DecompilerParameterIdCmd 恢复形参 + 补齐托管返回路径 (+ 可选 L1 DartMemoryShapes)
                                       │
@@ -265,7 +265,7 @@ L2 和 L3 最终都走 [DartAotAnalyzer.applyBoundaries](../src/main/java/ghidar
 所以在调官方参数识别之前，先按顺序跑三类专用识别器：
 
 1. **元数据补强型 Helper（[DartStubContracts.java](../src/main/java/ghidart/analysis/DartStubContracts.java)）**：不看符号名，只看 `DartObjectGraph` 里经证实的根引用角色和 Type-owned Code 归属——把 Type 拥有的代码标成 `__dart_type_test`；把 `StackOverflowShared*`、`RangeErrorShared*`（含 `noReturn = true`，参数固定 `x0` 长度、`x1` 下标）、`AllocateMintShared*`、`InitStaticField*` 映射成精确契约。一个小细节很有代表性：`InitStaticField` 老 SDK 用 `x0` 传 Field，新 SDK 改成了 `x2`，我们绝不靠 snapshot hash 去赌版本，而是直接看目标 stub 开头那几条直线指令确认实际入参寄存器。
-2. **纯机器码识别型 Helper（[DartThreadCalls.java](../src/main/java/ghidart/analysis/DartThreadCalls.java)）**：零快照依赖。直接检查被调用桩的真实保存/建帧/运行时调用/结果槽更新/恢复指令序列，以及本地栈检查与写屏障代码生成模式，同时把调用点覆盖同步应用到共享返回尾段。如果发现某个 helper 会直接改写调用方 `FP (x29)` 下的某个栈槽（`frameEffect`），立刻给目标挂上 `dart_caller_frame_effect` 动态 `callfixup`——反编译时保留原 `CALL`，紧接着发射 `x29 + slot`、`dart_frame_slot_after_call` 和一次 `STORE`，精准地只让那一个栈槽失效，不伪造值也不破坏其他局部变量。
+2. **纯机器码识别型 Helper（[DartArm64Helpers.java](../src/main/java/ghidart/analysis/DartArm64Helpers.java)）**：零快照依赖。直接检查被调用桩的真实保存/建帧/运行时调用/结果槽更新/恢复指令序列，以及本地栈检查与写屏障代码生成模式，再由 [DartThreadCalls](../src/main/java/ghidart/analysis/DartThreadCalls.java) 将调用约定写入每个调用者各自的命名空间，这样共用返回尾段的两个函数也能分别保留自己的原型。如果发现某个 helper 会直接改写调用方 `FP (x29)` 下的某个栈槽（`frameEffect`），立刻给目标挂上 `dart_caller_frame_effect` 动态 `callfixup`——反编译时保留原 `CALL`，紧接着发射 `x29 + slot`、`dart_frame_slot_after_call` 和一次 `STORE`，精准地只让那一个栈槽失效，不伪造值也不破坏其他局部变量。
 3. **C++ `RuntimeEntry` 与 `NativeCallInstr`（[DartRuntimeCalls.java](../src/main/java/ghidart/analysis/DartRuntimeCalls.java)）**：用小型仿射求值器在原始 P-code 上证实 `NativeArguments` 四个字段写入、`x5` 间接目标和 `sp/x15` 栈切换，在栈上显式建立栈对象防止 Ghidra 的溢出启发式把字段优化删掉，写上 `__dart_runtime_entry` 调用点覆盖。随后触发 [DartPcodeInjectLibrary.RuntimeStub](../src/main/java/ghidart/analysis/DartPcodeInjectLibrary.java)：不手写脆弱的 SDK 微码，而是把已验证直线 `RuntimeStub` 本体解码出来的官方 P-code（去掉最后一条 `RET`）搬过来，把里面的 `unique` 临时 varnode 重映射到私有 `uniqueBase`（容量 `1 << 16`，防冲突）内联进已准备好的调用点；未准备好的调用点自动退回普通 `CALL`（依赖官方递归守卫防止死循环）。`NativeCallInstr` 包装调用则单独绑定 `__dart_native_entry`，直接把 `x15` 当指针入参让反编译器自然看见栈顶写入。
 
 ### 3. 原生参数恢复、返回路径补充与纯 L1 内存形状

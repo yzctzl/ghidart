@@ -21,14 +21,18 @@ import java.util.Set;
 final class DartStubContracts {
   private DartStubContracts() {}
 
+  enum Role {
+    TYPE_TEST, STATIC_INIT, GUARD, GUARD_FPU, RANGE_ERROR, RANGE_ERROR_FPU, MINT, MINT_FPU
+  }
+
   /** L2 root identities and retained Type owners supplement helper ABI when
    * a stub falls outside L1's bounded codegen recognizers. No names from the symbol
    * tree or Thread offsets participate, and L1 needs none of these facts.
    */
-  static Map<Address, DartThreadCalls.Contract> helperContracts(Program program,
+  static Map<Address, Role> helperRoles(Program program,
       List<Function> callers, TaskMonitor monitor) throws CancelledException {
     var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
-    var result = new HashMap<Address, DartThreadCalls.Contract>();
+    var result = new HashMap<Address, Role>();
     var exported = program.getUsrPropertyManager().getStringPropertyMap(B4aFacts.CODE_FACTS);
     if (facts == null && exported == null) return result;
     var targets = new HashSet<Address>();
@@ -39,12 +43,12 @@ final class DartStubContracts {
     }
     for (var target : targets) {
       monitor.checkCancelled();
-      DartThreadCalls.Contract agreed = null;
+      Role agreed = null;
       boolean conflict = false;
       if (exported != null) {
         String evidence = exported.getString(target);
         if (evidence != null && JsonParser.parseString(evidence).getAsJsonObject().has("typeTest")) {
-          agreed = typeTest();
+          agreed = Role.TYPE_TEST;
         }
       }
       for (var code : DartObjectGraph.to(program, target)) {
@@ -59,93 +63,51 @@ final class DartStubContracts {
               object.get("refId").getAsInt());
           String ownerFact = facts.getString(owner);
           if (ownerFact != null && JsonParser.parseString(ownerFact).getAsJsonObject().has("type")) {
-            var contract = typeTest();
-            if (agreed != null && !agreed.equals(contract)) conflict = true;
-            agreed = contract;
+            var identity = Role.TYPE_TEST;
+            if (agreed != null && agreed != identity) conflict = true;
+            agreed = identity;
           }
         }
         for (var root : DartObjectGraph.to(program, code.getFromAddress())) {
           raw = facts.getString(root.getFromAddress());
           if (raw == null || !raw.contains("\"kind\":\"RootReference\"")) continue;
           String role = JsonParser.parseString(raw).getAsJsonObject().get("name").getAsString();
-          var contract = switch (role) {
-            // InitStaticFieldABI returns x0; the decoded input is x0 or x2.
-            // These roots prove the helper identity, not the field's live value.
+          var identity = switch (role) {
             case "stub.InitStaticField", "stub.InitLateStaticField",
                 "stub.InitLateFinalStaticField", "stub.InitSharedLateStaticField",
                 "object_store.init_static_field_stub",
                 "object_store.init_late_static_field_stub",
                 "object_store.init_late_final_static_field_stub",
                 "object_store.init_shared_late_static_field_stub" ->
-                    staticInitializer(program, target);
+                    Role.STATIC_INIT;
             case "stub.StackOverflowSharedWithFPURegs",
                 "object_store.stack_overflow_stub_with_fpu_regs_stub" ->
-                    new DartThreadCalls.Contract("__dart_guard_fpu", List.of(), false, false, 32);
+                    Role.GUARD_FPU;
             case "stub.StackOverflowSharedWithoutFPURegs",
                 "object_store.stack_overflow_stub_without_fpu_regs_stub" ->
-                    new DartThreadCalls.Contract("__dart_guard", List.of(), false, false, 0);
-            // RangeErrorABI: x0 is length, x1 is index. Shared-stub
-            // register saves preserve runtime state, not additional arguments.
-            // GenerateRangeError boxes these two values and cannot return.
+                    Role.GUARD;
             case "stub.RangeErrorSharedWithFPURegs",
                 "object_store.range_error_shared_with_fpu_regs_stub" ->
-                    new DartThreadCalls.Contract("__dart_range_error_fpu",
-                        List.of("x0", "x1"), false, false, 32, true);
+                    Role.RANGE_ERROR_FPU;
             case "stub.RangeErrorSharedWithoutFPURegs",
                 "object_store.range_error_shared_without_fpu_regs_stub" ->
-                    new DartThreadCalls.Contract("__dart_range_error",
-                        List.of("x0", "x1"), false, false, 0, true);
+                    Role.RANGE_ERROR;
             case "stub.AllocateMintSharedWithFPURegs",
                 "object_store.allocate_mint_with_fpu_regs_stub" ->
-                    new DartThreadCalls.Contract("__dart_mint_fpu", List.of(), true, false, 32);
+                    Role.MINT_FPU;
             case "stub.AllocateMintSharedWithoutFPURegs",
                 "object_store.allocate_mint_without_fpu_regs_stub" ->
-                    new DartThreadCalls.Contract("__dart_mint", List.of(), true, false, 0);
+                    Role.MINT;
             default -> null;
           };
-          if (contract == null) continue;
-          if (agreed != null && !agreed.equals(contract)) conflict = true;
-          agreed = contract;
+          if (identity == null) continue;
+          if (agreed != null && agreed != identity) conflict = true;
+          agreed = identity;
         }
       }
       if (!conflict && agreed != null) result.put(target, agreed);
     }
     return result;
-  }
-
-  /** Older SDKs pass Field in x0, newer SDKs in x2. The validated root
-   * establishes the helper kind; its straight-line setup establishes storage.
-   * Do not choose a historical ABI from a hash or a function's display name.
-   */
-  private static DartThreadCalls.Contract staticInitializer(Program program, Address target) {
-    var function = program.getFunctionManager().getFunctionAt(target);
-    if (function == null) return null;
-    var written = new HashSet<String>();
-    var incoming = new HashSet<String>();
-    int count = 0;
-    for (var instruction : program.getListing().getInstructions(function.getBody(), true)) {
-      if (++count > 64 || instruction.getFlowType().isCall()
-          || instruction.getFlowType().isJump() || instruction.getFlowType().isTerminal()) break;
-      for (var input : instruction.getInputObjects()) {
-        if (!(input instanceof ghidra.program.model.lang.Register register)) continue;
-        String name = register.getBaseRegister().getName();
-        if ((name.equals("x0") || name.equals("x2")) && !written.contains(name)) incoming.add(name);
-      }
-      for (var output : instruction.getResultObjects()) {
-        if (output instanceof ghidra.program.model.lang.Register register) {
-          written.add(register.getBaseRegister().getName());
-        }
-      }
-    }
-    if (incoming.size() != 1) return null;
-    String input = incoming.iterator().next();
-    return new DartThreadCalls.Contract("__dart_call_static_init_" + input,
-        List.of(input), true, false, 0);
-  }
-
-  private static DartThreadCalls.Contract typeTest() {
-    return new DartThreadCalls.Contract("__dart_type_test",
-        List.of("x0", "x1", "x2", "x3", "x8"), false, false, 0);
   }
 
   /** Restore only the SDK allocation result, not a logical Dart signature.

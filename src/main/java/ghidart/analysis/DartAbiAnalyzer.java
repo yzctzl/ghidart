@@ -186,7 +186,7 @@ public final class DartAbiAnalyzer {
     if (bottomUp.isEmpty() && !unreadableTypes.isEmpty()) return true;
     // L1 derives helper contracts from code. L2 roots and b4a Code owners
     // can supply independent evidence for those same physical models.
-    var helperRoles = DartStubContracts.helperContracts(program, bottomUp, monitor);
+    var helperRoles = DartStubContracts.helperRoles(program, bottomUp, monitor);
     int helpers = DartThreadCalls.recoverContracts(program, bottomUp, monitor, log, helperRoles);
     log.appendMsg(getName(), helpers + " SDK helper call contracts recovered.");
     int runtimeCalls = 0;

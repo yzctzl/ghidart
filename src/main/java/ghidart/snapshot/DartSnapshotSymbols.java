@@ -104,10 +104,7 @@ final class DartSnapshotSymbols {
       // Its runtime role is more specific than that placeholder.
       var declaration = "Stub".equals(objects.ownerKindByCodeSlot.get(code.clusterIndex))
           ? null : objects.named(code.ownerRef);
-      int slot = code.clusterIndex + snapshot.table().firstEntryWithCode;
-      long pc = snapshot.table().entries.get(slot).pcOffset();
-      long normal = pc + objects.profile.normalEntryOffset(code.payloadInfo);
-      var function = program.getFunctionManager().getFunctionAt(snapshot.instructions().add(normal));
+      var function = program.getFunctionManager().getFunctionAt(snapshot.codeTarget(code));
       if (function == null) continue;
       String old = function.getName();
       SourceType source = function.getSymbol().getSource();
@@ -202,9 +199,7 @@ final class DartSnapshotSymbols {
     for (var code : objects.codes) {
       monitor.checkCancelled();
       if (code.clusterIndex < 0) continue;
-      int slot = code.clusterIndex + snapshot.table().firstEntryWithCode;
-      long pc = snapshot.table().entries.get(slot).pcOffset() + objects.profile.normalEntryOffset(code.payloadInfo);
-      var function = program.getFunctionManager().getFunctionAt(snapshot.instructions().add(pc));
+      var function = program.getFunctionManager().getFunctionAt(snapshot.codeTarget(code));
       if (function == null) continue;
       DartObjectGraph.name(program, identity(code.refId), "Code " + function.getName(true));
       var declaration = objects.named(code.ownerRef);

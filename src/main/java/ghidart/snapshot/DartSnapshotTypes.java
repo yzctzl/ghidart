@@ -74,7 +74,7 @@ final class DartSnapshotTypes {
       // Predefined VM classes have specialized layouts; a Class instance-size
       // scalar alone does not describe their variable-length payloads.
       if (cls.classId < objects.profile.cids.numPredefinedCids
-          || cls.classId >= (objects.profile.topLevelCid16 ? 1 << 16 : 1 << 20)) continue;
+          || cls.classId >= objects.profile.dataLayout.topLevelOffset()) continue;
       long size = (long) cls.instanceSizeInWords * word;
       long end = (long) cls.nextFieldOffInWords * word;
       if (size < 8 || size > 16 * 1024 * 1024 || end < 8 || end > size) {

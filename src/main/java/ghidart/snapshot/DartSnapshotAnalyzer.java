@@ -51,10 +51,37 @@ public final class DartSnapshotAnalyzer {
   private static final Gson JSON = new Gson();
   private String parentFile = "";
 
+  // Instructions::kMonomorphicEntryOffsetAOT and kPolymorphicEntryOffsetAOT.
+  // ARM64 uses a halfword load for the old CID, a load and extraction for
+  // the wider CID. The independent table path must verify the actual bytes.
+  public record EntryLayout(int monomorphic, int normal, DartTarget target) {
+    private static final EntryLayout ARM64_SHORT = new EntryLayout(8, 20, DartTarget.ARM64);
+    private static final EntryLayout ARM64 = new EntryLayout(8, 24, DartTarget.ARM64);
+
+    static EntryLayout forImage(DartTarget target, DartVersionProfile profile) {
+      return switch (target) {
+        case ARM64 -> profile.dataLayout.cidBits() == 16 ? ARM64_SHORT : ARM64;
+      };
+    }
+
+    long normalOffset(long payloadInfo) {
+      return (payloadInfo & 1) == 0 ? 0 : normal;
+    }
+  }
+
   public record Snapshot(String scope, Address data, Address instructions, byte[] bytes,
       DartClusterParser.Result objects, DartInstructionsTable table,
-      List<DartCodeIndex.CodeUnit> units, boolean vmReferences, String identity)
+      List<DartCodeIndex.CodeUnit> units, boolean vmReferences, String identity, EntryLayout entries)
       implements DartPoolReferences.Source {
+    // A deferred Code has no instructions in this image. For local Code,
+    // names, object references and dispatch slots must resolve the same entry.
+    Address codeTarget(DartClusterParser.CodeEntry code) {
+      if (code.clusterIndex < 0) return null;
+      int slot = code.clusterIndex + table.firstEntryWithCode;
+      long pc = table.entries.get(slot).pcOffset();
+      return instructions.add(pc + entries.normalOffset(code.payloadInfo));
+    }
+
     @Override public List<DartPoolReferences.Range> ranges() {
       return table.uniqueRanges.stream().map(payload -> {
         Address start = instructions.add(payload.pcOffset);
@@ -255,7 +282,7 @@ public final class DartSnapshotAnalyzer {
     return true;
   }
 
-  private record TableLayout(DartInstructionsTable table, int normalOffset) {}
+  private record TableLayout(DartInstructionsTable table, EntryLayout entries) {}
 
   private static TableLayout independentTable(Program program, Address data,
       byte[] clustered, byte[] image, DartSnapshotHeader envelope, boolean merged, TaskMonitor monitor)
@@ -263,14 +290,16 @@ public final class DartSnapshotAnalyzer {
     TableLayout selected = null;
     String failure = "no independent instruction table";
     // Versions that only differ in object fields share one physical table layout.
-    record Layout(int fields, boolean unsigned, int cid, boolean shortCid, int alignment) {}
+    record Layout(int fields, boolean unsigned, int cid, DartVersionProfile.DataLayout data,
+        int alignment, EntryLayout entries) {}
     var tried = new java.util.HashSet<Layout>();
     for (var profile : DartVersionProfile.candidates(envelope)) {
       monitor.checkCancelled();
       if (profile.codeTextOffsetDelta
           || merged != (profile.codeFormat() == DartVersionProfile.CodeFormat.MERGED_TABLE)) continue;
+      var entries = EntryLayout.forImage(DartTarget.of(program), profile);
       if (!tried.add(new Layout(profile.headerFields, profile.fillRefUnsigned,
-          profile.cids.oneByteString, profile.topLevelCid16, profile.instructionSectionPayloadAlignment))) continue;
+          profile.cids.oneByteString, profile.dataLayout, profile.instructionSectionPayloadAlignment, entries))) continue;
       DartInstructionsTable table;
       try {
         var header = DartSnapshotHeader.parse(clustered, 0, profile, envelope.isVm);
@@ -279,12 +308,12 @@ public final class DartSnapshotAnalyzer {
         failure = e.getMessage();
         continue;
       }
-      if (selected != null && (selected.normalOffset() != profile.normalEntryOffset(1)
+      if (selected != null && (!selected.entries().equals(entries)
           || !selected.table().entries.equals(table.entries)
           || selected.table().uniqueRanges.getLast().size != table.uniqueRanges.getLast().size)) {
         throw new IOException("ambiguous independent instruction tables");
       }
-      selected = new TableLayout(table, profile.normalEntryOffset(1));
+      selected = new TableLayout(table, entries);
     }
     if (selected == null) throw new IOException(failure);
     return selected;
@@ -300,12 +329,12 @@ public final class DartSnapshotAnalyzer {
       monitor.checkCancelled();
       long start = base + range.pcOffset;
       int offset = DartFunctionAnalyzer.normalEntryOffset(
-          words, (int) range.pcOffset, (int) range.size, layout.normalOffset());
+          words, (int) range.pcOffset, (int) range.size, layout.entries().normal());
       long entry = start + offset;
       var entries = new ArrayList<DartCodeIndex.Entry>(3);
       if (offset != 0) {
         entries.add(new DartCodeIndex.Entry(start, Set.of("payload")));
-        entries.add(new DartCodeIndex.Entry(start + 8, Set.of("monomorphic")));
+        entries.add(new DartCodeIndex.Entry(start + layout.entries().monomorphic(), Set.of("monomorphic")));
       }
       entries.add(new DartCodeIndex.Entry(entry, Set.of("primary")));
       units.add(new DartCodeIndex.CodeUnit(start, start + range.size, entry, entries));
@@ -518,7 +547,7 @@ public final class DartSnapshotAnalyzer {
     identity.update(unit.identity().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
     identity.update(parentIdentity.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
     return new Snapshot(unit.scope(), unit.data(), unit.instructions(), unit.bytes(), unit.objects(),
-        unit.table(), unit.units(), unit.vmReferences(), HexFormat.of().formatHex(identity.digest()));
+        unit.table(), unit.units(), unit.vmReferences(), HexFormat.of().formatHex(identity.digest()), unit.entries());
   }
 
   private static Snapshot read(Program program, String scope, Address data, Address instructions,
@@ -574,7 +603,8 @@ public final class DartSnapshotAnalyzer {
         objects.codeReference(record.scalars()[0], table.firstEntryWithCode);
       }
     }
-    var units = boundaries(program, instructions, objects, table);
+    var entries = EntryLayout.forImage(DartTarget.of(program), header.profile);
+    var units = boundaries(program, instructions, objects, table, entries);
     MessageDigest digest = digest();
     digest.update(input);
     byte[] chunk = new byte[65536];
@@ -587,12 +617,12 @@ public final class DartSnapshotAnalyzer {
       digest.update(chunk, 0, count);
     }
     return new Snapshot(scope, data, instructions, input, objects, table, units, vm != null && !unit,
-        HexFormat.of().formatHex(digest.digest()));
+        HexFormat.of().formatHex(digest.digest()), entries);
   }
 
   private static byte[] snapshotBytes(Program program, Address data, DartSnapshotHeader header)
       throws IOException, MemoryAccessException {
-    long imageOffset = DartInstructionsTable.roundUp(header.totalSize, header.profile.topLevelCid16 ? 16 : 64);
+    long imageOffset = header.dataImageOffset();
     long imageSize = new DartStream(bytes(program, data.add(imageOffset), 8)).readInt64();
     if (imageSize < 16 || imageSize > Integer.MAX_VALUE - imageOffset) {
       throw new IOException("invalid read-only data image extent");
@@ -610,7 +640,8 @@ public final class DartSnapshotAnalyzer {
   }
 
   private static List<DartCodeIndex.CodeUnit> boundaries(Program program, Address image,
-      DartClusterParser.Result objects, DartInstructionsTable table) throws IOException {
+      DartClusterParser.Result objects, DartInstructionsTable table, EntryLayout offsets) throws IOException {
+    var target = offsets.target();
     Map<Integer, DartClusterParser.CodeEntry> codes = new LinkedHashMap<>();
     for (var code : objects.codes) if (code.clusterIndex >= 0) codes.put(code.clusterIndex, code);
     var units = new ArrayList<DartCodeIndex.CodeUnit>();
@@ -624,24 +655,24 @@ public final class DartSnapshotAnalyzer {
         var code = codes.get(slot - table.firstEntryWithCode);
         if (code == null) continue;
         boolean mono = (code.payloadInfo & 1) != 0;
-        long normal = start + objects.profile.normalEntryOffset(code.payloadInfo);
+        long normal = start + offsets.normalOffset(code.payloadInfo);
         long unchecked = code.payloadInfo >>> 1;
-        addEntry(roles, normal, "normal", start, end);
-        addEntry(roles, normal + unchecked, "unchecked", start, end);
+        addEntry(target, roles, normal, "normal", start, end);
+        addEntry(target, roles, normal + unchecked, "unchecked", start, end);
         // ReadInstructions initializes all four cached entries even when they
         // coincide. Preserve their roles rather than dropping aliased entries.
-        if (mono) addEntry(roles, start, "switchable_miss", start, end);
-        long monomorphic = start + (mono ? 8 : 0);
-        addEntry(roles, monomorphic, "monomorphic", start, end);
-        addEntry(roles, monomorphic + unchecked, "monomorphic_unchecked", start, end);
+        if (mono) addEntry(target, roles, start, "switchable_miss", start, end);
+        long monomorphic = start + (mono ? offsets.monomorphic() : 0);
+        addEntry(target, roles, monomorphic, "monomorphic", start, end);
+        addEntry(target, roles, monomorphic + unchecked, "monomorphic_unchecked", start, end);
         if (primary == null) primary = normal;
         for (int pc : objects.exceptionEntries(code.exceptionRef)) {
-          addEntry(roles, start + pc, "exception", start, end);
+          addEntry(target, roles, start + pc, "exception", start, end);
         }
       }
       if (primary == null) {
         primary = start;
-        addEntry(roles, start, "normal", start, end);
+        addEntry(target, roles, start, "normal", start, end);
       }
       var entries = roles.entrySet().stream()
           .map(entry -> new DartCodeIndex.Entry(entry.getKey(), Set.copyOf(entry.getValue()))).toList();
@@ -650,9 +681,9 @@ public final class DartSnapshotAnalyzer {
     return List.copyOf(units);
   }
 
-  private static void addEntry(Map<Long, java.util.LinkedHashSet<String>> entries, long address,
+  private static void addEntry(DartTarget target, Map<Long, java.util.LinkedHashSet<String>> entries, long address,
       String role, long start, long end) throws IOException {
-    if (address < start || address >= end || (address & 3) != 0) {
+    if (address < start || address >= end || !target.aligned(address)) {
       throw new IOException(role + " entry outside owning payload");
     }
     entries.computeIfAbsent(address, ignored -> new java.util.LinkedHashSet<>()).add(role);
@@ -665,7 +696,8 @@ public final class DartSnapshotAnalyzer {
         + snapshot.data() + ":" + snapshot.instructions();
     // Older published facts used +24 even for the +20 ARM64 entry prefix.
     // Do not silently retain their stale boundaries, call targets or user edits.
-    if (snapshot.objects().profile.normalEntryOffset(1) == 20) identity += ":arm64-entry20";
+    if (snapshot.entries().equals(EntryLayout.ARM64_SHORT))
+      identity += ":arm64-entry20";
     String previous = program.getOptions(OWNER).getString(option, "");
     if (identity.equals(previous)) {
       DartAotAnalyzer.recoverNoReturns(program, snapshot.units(), monitor, log);
@@ -839,7 +871,7 @@ public final class DartSnapshotAnalyzer {
       detail(facts, object, "kind", "Code");
       detail(facts, object, "object", code);
       if (code.ownerRef > 0) reference(program, object, anchor.add((long) code.ownerRef * 8));
-      Address target = codeTarget(snapshot, code);
+      Address target = snapshot.codeTarget(code);
       if (target != null) reference(program, object, target);
       if (code.exceptionRef > 0) reference(program, object, anchor.add((long) code.exceptionRef * 8));
       if (code.clusterIndex < 0) continue;
@@ -1226,14 +1258,6 @@ public final class DartSnapshotAnalyzer {
     }
   }
 
-  /** Code has no file-backed object address; its payload is a separate image. */
-  private static Address codeTarget(Snapshot snapshot, DartClusterParser.CodeEntry code) {
-    if (code.clusterIndex < 0) return null; // A deferred unit must supply its own image.
-    int slot = code.clusterIndex + snapshot.table().firstEntryWithCode;
-    long pc = snapshot.table().entries.get(slot).pcOffset();
-    return snapshot.instructions().add(pc + snapshot.objects().profile.normalEntryOffset(code.payloadInfo));
-  }
-
   /** File-backed destinations only; serialized identities are not heap addresses.
    * Function entries and Code payloads may share a destination. A class or arbitrary
    * instance deliberately has none: its serialized fields are not an in-place object.
@@ -1252,7 +1276,7 @@ public final class DartSnapshotAnalyzer {
     }
     var codes = new LinkedHashMap<Integer, Address>();
     for (var code : objects.codes) {
-      Address target = codeTarget(snapshot, code);
+      Address target = snapshot.codeTarget(code);
       if (target != null) {
         codes.put(code.refId, target);
         targets.put(code.refId, target);
@@ -1292,7 +1316,7 @@ public final class DartSnapshotAnalyzer {
     }
     Integer nullError = objects.roots.references().get("object_store.dispatch_table_null_error_stub");
     for (var code : objects.codes) {
-      Address target = codeTarget(snapshot, code);
+      Address target = snapshot.codeTarget(code);
       if (target == null) continue; // Deferred Code requires its unit's image.
       long index = old ? (long) code.refId - objects.roots.firstCodeRef()
           : (long) code.clusterIndex + snapshot.table().firstEntryWithCode + 1;
@@ -1304,7 +1328,7 @@ public final class DartSnapshotAnalyzer {
       Integer lazy = objects.codeReference(0, snapshot.table().firstEntryWithCode);
       if (lazy != null) for (var code : objects.codes) {
         if (code.refId == lazy) {
-          Address target = codeTarget(snapshot, code);
+          Address target = snapshot.codeTarget(code);
           if (target != null) targets.put(0L, target);
           break;
         }

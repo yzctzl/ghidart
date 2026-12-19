@@ -105,7 +105,7 @@ public final class DartInstructionsTable {
       if (header.instructionsTableLen != 0) throw new IOException("missing instruction table");
       return fromCodeEntries(List.of());
     }
-    long image = header.snapshotOffset + roundUp(header.totalSize, profile.topLevelCid16 ? 16 : 64);
+    long image = header.snapshotOffset + header.dataImageOffset();
     if (header.instructionTableDataOffset < 0
         || header.instructionTableDataOffset > data.length - image - 32) {
       throw new IOException("instruction table outside data image");
@@ -119,8 +119,7 @@ public final class DartInstructionsTable {
     if (position > image + imageSize - 16) throw new IOException("truncated table object");
     var object = new DartStream(data, (int) position, (int) (image + imageSize - position));
     long tags = object.readInt64();
-    int cid = profile.topLevelCid16 ? (int) ((tags >>> 16) & 0xffff)
-        : (int) ((tags >>> 12) & 0xfffff);
+    int cid = profile.dataLayout.classId(tags);
     long length = object.readInt64();
     if (cid != profile.cids.oneByteString || length < 0 || (length & 1) != 0
         || (length >>> 1) < 16 || (length >>> 1) > object.remaining()) {

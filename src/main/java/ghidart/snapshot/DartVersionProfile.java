@@ -48,13 +48,20 @@ public final class DartVersionProfile {
     return codeEncoding;
   }
 
-  /** SDK Instructions::kPolymorphicEntryOffsetAOT on ARM64.
-   * Before the 2.19 class-id expansion, LoadClassId is one halfword load;
-   * newer SDKs use a load plus extraction. The miss/compare prefix grows by 4.
+  /** Image alignment and the CID bit field describe serialized data. They
+   * changed in the same release as the ARM64 entry prefix but are independent.
    */
-  public int normalEntryOffset(long payloadInfo) {
-    return (payloadInfo & 1) == 0 ? 0 : topLevelCid16 ? 20 : 24;
+  public record DataLayout(int alignment, int cidBits) {
+    int classId(long tags) {
+      return (int) tags >>> (Integer.SIZE - cidBits);
+    }
+
+    int topLevelOffset() {
+      return 1 << cidBits;
+    }
   }
+
+  public final DataLayout dataLayout;
 
   public int aotKind() {
     return preCanonicalSplit || codeFormat() == CodeFormat.MERGED_TABLE ? 2 : 3;
@@ -73,7 +80,6 @@ public final class DartVersionProfile {
   public final boolean oldTypeScalars;
   public final int typeClassIdShift;
   public final int fieldSharedBit;
-  public final boolean topLevelCid16;
   public final boolean oldPoolFormat;
   public final boolean poolTypeSwapped;
   public final boolean oldStringFormat;
@@ -127,7 +133,7 @@ public final class DartVersionProfile {
     this.oldTypeScalars = b.oldTypeScalars;
     this.typeClassIdShift = b.typeClassIdShift;
     this.fieldSharedBit = b.fieldSharedBit;
-    this.topLevelCid16 = b.topLevelCid16;
+    this.dataLayout = b.dataLayout;
     this.oldPoolFormat = b.oldPoolFormat;
     this.poolTypeSwapped = b.poolTypeSwapped;
     this.oldStringFormat = b.oldStringFormat;
@@ -190,7 +196,7 @@ public final class DartVersionProfile {
     b.oldTypeScalars = this.oldTypeScalars;
     b.typeClassIdShift = this.typeClassIdShift;
     b.fieldSharedBit = this.fieldSharedBit;
-    b.topLevelCid16 = this.topLevelCid16;
+    b.dataLayout = this.dataLayout;
     b.oldPoolFormat = this.oldPoolFormat;
     b.poolTypeSwapped = this.poolTypeSwapped;
     b.oldStringFormat = this.oldStringFormat;
@@ -244,7 +250,7 @@ public final class DartVersionProfile {
     boolean oldTypeScalars = false;
     int typeClassIdShift = 4;
     int fieldSharedBit = -1;
-    boolean topLevelCid16 = false;
+    DataLayout dataLayout;
     boolean oldPoolFormat = false;
     boolean poolTypeSwapped = false;
     boolean oldStringFormat = false;
@@ -356,7 +362,7 @@ public final class DartVersionProfile {
     layout.hasTypeParamClassId = true;
     layout.typeParamByteScalars = true;
     layout.oldTypeScalars = true;
-    layout.topLevelCid16 = true;
+    layout.dataLayout = new DataLayout(16, 16);
     layout.oldPoolFormat = true;
     layout.oldStringFormat = true;
     layout.preCanonicalSplit = true;
@@ -458,7 +464,7 @@ public final class DartVersionProfile {
     // SDK 2.19.0: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
     layout.cids = DartClassId.CIDS_V2_19;
     layout.oldTypeScalars = false;
-    layout.topLevelCid16 = false;
+    layout.dataLayout = new DataLayout(64, 20);
     register("2.19.0", layout);
 
     // SDK 3.0.5: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).

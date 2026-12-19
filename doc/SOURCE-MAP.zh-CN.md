@@ -38,6 +38,8 @@
 
 从 [DartElfLoader](../src/main/java/ghidart/importer/DartElfLoader.java) 的 `findSupportedLoadSpecs` 查起。它识别 ARM64 ELF 和 Dart 快照标记，再由 Ghidra 的 ELF Loader 映射文件。[AARCH64dart.opinion](../data/languages/AARCH64dart.opinion) 为这个 Loader 声明可选语言。Mach-O 没有专用 Loader，从 Ghidra 原生导入窗口选好 slice 和 Dart 语言后，才进入相同的分析流程。把容器映射交给 Ghidra，可以同时复用段、符号和地址重定位的处理。
 
+同一个 ARM64 文件，选原生 AArch64 和选 Dart 有什么区别？两者都能把机器码翻成指令，但原生程序里的 x27 未必指向对象池。入口处的 [DartTarget](../src/main/java/ghidart/target/DartTarget.java) 先认 Ghidra 选中的语言。选了 Dart，快照读取器还要核对特征里的架构，导入 b4a 时也会核对文件中的目标架构和入口对齐。这样一来，导错文件不会把另一种架构的分析结果写进来。
+
 已选中 Dart 语言后，从 [AARCH64.ldefs](../data/languages/AARCH64.ldefs) 查它实际挂载的处理器和编译器规格。想核对一条指令的解码或原始 P-code，读 [AARCH64dart.slaspec](../data/languages/AARCH64dart.slaspec) 及其包含的官方 ARM64 源码。想核对寄存器名和角色，读 [AARCH64dart.pspec](../data/languages/AARCH64dart.pspec)。想核对 VMSP、输入输出存储、保留寄存器或 runtime 调用模型，读 [AARCH64dart.cspec](../data/languages/AARCH64dart.cspec)。这样可以先判断问题来自语言定义，还是出在某个函数的分析结果。 [导入步骤](../README.zh-CN.md#分析文件)
 
 ### Loader 到语言模型的交接
@@ -121,7 +123,9 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 分离布局中，完整读取失败后，`readForPublication` 可以重新单独验证 VM 快照。合并布局没有独立的 VM 前缀，但两种布局都可能保有完整的指令表。沿 `recoverTables` 进入 `DartInstructionsTable.independent`，检查表项数量、原始 PC 顺序、栈映射偏移和映像范围。若不同布局给出的范围有冲突，这一映像交给 L1。
 
-检查入口时要多走一步。表里的 PC 指向代码块首字节，可能是分派失败时才用到的跳板。`DartFunctionAnalyzer.normalEntryOffset` 根据 ARM64 入口序列确认偏移，`tableUnits` 再把主入口和备用入口交给同一个 `applyBoundaries`。数据库里的 `InstructionsTable` 表示这条路径，`PARTIAL` 还包括保留 VM 或 `enrich` 中某个展示步骤失败等情况。
+检查入口时要多走一步。表里的 PC 指向代码块首字节，可能是分派失败时才用到的跳板。假如一个 ARM64 代码块从 `0x1000` 开始，带有接收者检查，普通调用可能直接进 `0x1014` 或 `0x1018`。两者相差一条指令，原因是旧版可以直接读出 16 位类 ID，新版要先读对象头再提取类 ID。完整快照下，`EntryLayout` 给出偏移，`Code.payloadInfo` 决定是否要加上它。遇到函数名或分发表引用落错地址，查 `Snapshot.codeTarget`，这里能同时看到指令表槽位、代码块起点和正常入口。
+
+如果只剩指令表，单靠表里的 PC 看不出这段代码有没有接收者检查。`DartFunctionAnalyzer.normalEntryOffset` 根据 ARM64 入口序列确认偏移，`tableUnits` 再把主入口和备用入口交给同一个 `applyBoundaries`。数据库里的 `InstructionsTable` 表示这条路径，`PARTIAL` 还包括保留 VM 或 `enrich` 中某个展示步骤失败等情况。
 
 ## 4. 函数已经存在，参数、字段或伪代码为什么还不对
 
@@ -203,6 +207,8 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 ## 6. 构建、安装和发布的入口
 
 [build.gradle](../build.gradle) 从指定的 Ghidra 安装载入官方构建脚本。它用 [sleighArgs.txt](../data/sleighArgs.txt) 编译上面的 SLEIGH 包装，准备官方 DWARF 映射和指令手册索引，并从通用编译器规格生成旧 ABI 的 x23 变体。修规则时应改语言源文件；下次构建会重建对应产物。[settings.gradle](../settings.gradle) 定义 Gradle 项目名。[gradlew](../gradlew)、[gradlew.bat](../gradlew.bat) 和 [Wrapper 配置](../gradle/wrapper/gradle-wrapper.properties) 让本地构建使用固定版本的 Gradle。Wrapper JAR 是上游提供的引导程序。Ghidra 的模块标记和扩展描述分别在 [Module.manifest](../Module.manifest) 和 [extension.properties](../extension.properties)。
+
+Ghidra 的构建脚本会从项目目录收集文件，Git 忽略的文件也可能装进 ZIP。新增语言资源时要核对 `buildExtension` 的打包清单，再打开生成的 ZIP 检查实际内容。
 
 仓库还保留 Ghidra 模板的[帮助目录](../src/main/help/help/TOC_Source.xml)和[占位主题](../src/main/help/help/topics/ghidart/help.html)。[插件描述模板](../src/main/resources/META-INF/plugin.xml)、[模板图标](../src/main/resources/META-INF/pluginIcon.svg)和[图片占位说明](../src/main/resources/images/README.txt)被构建排除。当前菜单和字段的运行入口在上面的 `DartViewsPlugin`。 [语言资源目录说明](../data/README.txt) · [测试目录占位说明](../src/test/java/README.test.txt)
 

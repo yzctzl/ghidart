@@ -27,8 +27,7 @@ public class VerifyTableRecovery extends GhidraScript {
     // A run of unterminated VLE bytes cannot represent a valid tag or root.
     program.getMemory().setBytes(target.data().add(offset), new byte[16]);
     if (stage.equals("Invalid")) {
-      long image = ghidart.snapshot.DartInstructionsTable.roundUp(header.totalSize,
-          header.profile.topLevelCid16 ? 16 : 64);
+      long image = header.dataImageOffset();
       // The second PC must be strictly after the first one.
       var first = target.data().add(image + header.instructionTableDataOffset + 32);
       program.getMemory().setInt(first.add(8), program.getMemory().getInt(first));

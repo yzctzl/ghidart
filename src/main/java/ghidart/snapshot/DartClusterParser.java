@@ -2640,7 +2640,7 @@ public final class DartClusterParser {
    *   <li>{@code data_image_} starts at {@code roundUp(totalSize, align)} (no extra {@code + align} skip).</li>
    *   <li>Each object offset is accumulated via {@code runningOffset += delta[i] << 4}
    *       ({@code kObjectAlignmentLog2 = 4} on 64-bit ARM64 without compressed pointers).</li>
-   *   <li>Tag CID is at bits 16..31 in Dart <= 2.18 ({@code topLevelCid16}) and bits 12..31 in Dart >= 2.19.</li>
+   *   <li>Tag CID is at bits 16..31 in Dart <= 2.18 and bits 12..31 in Dart >= 2.19.</li>
    * </ul>
    */
   private static void extractRoDataStrings(
@@ -2652,8 +2652,7 @@ public final class DartClusterParser {
     if (profile.compressedPointers || header.totalSize <= 0 || cm.lengths == null) {
       throw new IOException("unsupported read-only string layout");
     }
-    long align = profile.topLevelCid16 ? 16L : 64L;
-    long diStart = header.snapshotOffset + DartInstructionsTable.roundUp(header.totalSize, align);
+    long diStart = header.snapshotOffset + header.dataImageOffset();
     if (diStart <= 0 || diStart > data.length - 16L) {
       throw new IOException("missing read-only string image");
     }
@@ -2671,10 +2670,7 @@ public final class DartClusterParser {
       long objPos = diStart + runningOffset;
       if (objPos > imageEnd - 16) throw new IOException("RO string outside image");
       long tags = readLe64(data, (int) objPos);
-      int cid =
-          profile.topLevelCid16
-              ? (int) ((tags >>> 16) & 0xffffL)
-              : (int) ((tags >>> 12) & 0xfffffL);
+      int cid = profile.dataLayout.classId(tags);
       boolean isOneByte = (cid == ct.oneByteString);
       boolean isTwoByte = (ct.twoByteString != 0 && cid == ct.twoByteString);
       if (!isOneByte && !isTwoByte) throw new IOException("invalid RO string CID: " + cid);
@@ -2708,8 +2704,7 @@ public final class DartClusterParser {
   /** Explicit SDK length headers, not distances to the next RO object. */
   private static void readRoDataBytes(byte[] data, DartSnapshotHeader header,
       ClusterMeta cluster, DartVersionProfile profile, List<ObjectData> objects) throws IOException {
-    int image = Math.toIntExact(header.snapshotOffset
-        + DartInstructionsTable.roundUp(header.totalSize, profile.topLevelCid16 ? 16 : 64));
+    int image = Math.toIntExact(header.snapshotOffset + header.dataImageOffset());
     if (image > data.length - 16) throw new IOException("missing read-only data image");
     long size = readLe64(data, image);
     if (size < 16 || size > data.length - image) throw new IOException("truncated read-only data image");
@@ -2721,8 +2716,7 @@ public final class DartClusterParser {
       long object = image + offset;
       if (object < image || object > end - 16) throw new IOException("RO metadata outside image");
       long tags = readLe64(data, (int) object);
-      int cid = profile.topLevelCid16 ? (int) ((tags >>> 16) & 0xffff)
-          : (int) ((tags >>> 12) & 0xfffff);
+      int cid = profile.dataLayout.classId(tags);
       if (cid != cluster.cid) throw new IOException("RO metadata CID differs from cluster");
       long encoded = readLe64(data, (int) object + 8);
       if (stackMaps) encoded &= 0xffffffffL;
@@ -2918,7 +2912,7 @@ public final class DartClusterParser {
       List<ClassInfo> classesOut,
       List<ObjectData> objects)
       throws IOException {
-    long topLevelOffset = profile.topLevelCid16 ? (1L << 16) : (1L << 20);
+    long topLevelOffset = profile.dataLayout.topLevelOffset();
     int ref = cm.startRef;
     for (int i = 0; i < cm.count; i++) {
       int[] refs = readReferences(s, spec.numRefs, u);

@@ -56,6 +56,11 @@ public final class DartSnapshotHeader {
   public final long instructionTableDataOffset;
   public final int firstClusterOffset;
 
+  /** Relative to the start of this snapshot, even when embedded in a larger file. */
+  public long dataImageOffset() {
+    return DartInstructionsTable.roundUp(totalSize, profile.dataLayout.alignment());
+  }
+
   private DartSnapshotHeader(Builder b) {
     this.length = b.length;
     this.totalSize = b.totalSize;

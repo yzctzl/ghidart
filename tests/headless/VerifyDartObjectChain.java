@@ -124,6 +124,7 @@ public class VerifyDartObjectChain extends GhidraScript {
               x -> x.kind().equals("field-read") && x.site().equals("00001714")),
           "compressed bits were treated as full pointer without HBS");
       verifyDispatch(record);
+      verifyStrippedGetter(record, getter);
       println("DART_COMPRESSED_FIELD_PASS low32 store/read preserves compression; requires actual "
               + "HBS restoration");
       println("DART_OBJECT_CHAIN_PASS " + compiler + " allocation -> framed return summary -> field; store/read "
@@ -187,6 +188,29 @@ public class VerifyDartObjectChain extends GhidraScript {
     req(targets(caller) == 0 && !hasField(caller), "one missing slot cannot prove a singleton");
     req(java.util.Arrays.stream(p.getReferenceManager().getReferencesFrom(a(0x231c)))
         .noneMatch(ref -> ref.getReferenceType().isCall()), "stale computed call survived");
+  }
+
+  void verifyStrippedGetter(Address record, Function getter) throws Exception {
+    var facts = p.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    var method = record.add(144);
+    var info = """
+        {"functionInfo":{"refId":118,"ownerRefId":100,"signatureRefId":1,
+         "hasThis":true,"role":"ImplicitGetter"}}""";
+    facts.add(method, info);
+    DartObjectGraph.link(p, method, getter.getEntryPoint(), RefType.DATA);
+    analyze(getter);
+    var uses = DartValueAnalyzer.objectUses(p, getter);
+    req(uses.stream().anyMatch(x -> x.kind().equals("receiver-input"))
+        && uses.stream().anyMatch(x -> x.kind().equals("field-read")), "stripped getter " + uses);
+    // An identical body may also implement an unrelated method. Its missing
+    // arity must veto the receiver even though the getter still exists.
+    var alias = record.add(152);
+    facts.add(alias, info.replace("118", "119").replace("ImplicitGetter", "RegularFunction"));
+    DartObjectGraph.link(p, alias, getter.getEntryPoint(), RefType.DATA);
+    analyze(getter);
+    req(DartValueAnalyzer.objectUses(p, getter).stream().noneMatch(
+        x -> x.kind().equals("receiver-input") || x.kind().equals("field-read")),
+        "ambiguous shared getter retained its receiver");
   }
 
   // Both implementations ignore this and read only w2. The caller passes

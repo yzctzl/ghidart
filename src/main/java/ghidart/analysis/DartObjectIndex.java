@@ -186,20 +186,16 @@ final class DartObjectIndex {
       monitor.checkCancelled();
       Address identity = entry.getKey();
       var info = entry.getValue().getAsJsonObject("functionInfo");
-      Receiver receiver = null;
       int self = info.get("refId").getAsInt();
       Address owner = relative(identity, info.get("ownerRefId").getAsInt(), self);
-      int signatureRef = info.get("signatureRefId").getAsInt();
-      String signatureJson = signatureRef > 0 ? facts.getString(relative(identity, signatureRef, self)) : null;
-      var signature = signatureJson == null ? null
-          : JsonParser.parseString(signatureJson).getAsJsonObject().getAsJsonObject("signature");
       String role = info.has("role") ? info.get("role").getAsString() : "";
-      if (info.get("hasThis").getAsBoolean() && index.classes.containsKey(owner)
-          && signature != null && signature.get("hasImplicit").getAsBoolean() && !role.isEmpty()) {
-        boolean stackOnly = Set.of("MethodExtractor", "NoSuchMethodDispatcher",
-            "InvokeFieldDispatcher", "DynamicInvocationForwarder", "FieldInitializer").contains(role);
-        receiver = new Receiver(owner, signature.get("numFixed").getAsInt() + 1, stackOnly,
-            signature.get("numOptional").getAsInt());
+      Receiver receiver = null;
+      if (info.get("hasThis").getAsBoolean() && index.classes.containsKey(owner) && !role.isEmpty()) {
+        int signatureRef = info.get("signatureRefId").getAsInt();
+        String raw = signatureRef > 0 ? facts.getString(relative(identity, signatureRef, self)) : null;
+        var signature = raw == null ? null
+            : JsonParser.parseString(raw).getAsJsonObject().getAsJsonObject("signature");
+        receiver = instanceReceiver(owner, role, signature);
       }
       for (var ref : DartObjectGraph.from(program, identity)) {
         Address target = ref.getToAddress();
@@ -220,6 +216,28 @@ final class DartObjectIndex {
     index.conflictingReceivers.forEach(index.receivers::remove);
 
     return index;
+  }
+
+  // The precompiler can drop Function.signature through a weak reference.
+  // Field accessors still have a fixed arity (SetupFieldAccessorFunction).
+  // A live stack slot by itself says nothing about arity in a regular method.
+  private static Receiver instanceReceiver(Address owner, String role, JsonObject signature) {
+    int arity = switch (role) {
+      case "GetterFunction", "ImplicitGetter" -> 1;
+      case "SetterFunction", "ImplicitSetter" -> 2;
+      default -> 0;
+    };
+    if (signature == null) return arity == 0 ? null : new Receiver(owner, arity, false, 0);
+    if (!signature.get("hasImplicit").getAsBoolean()) return null;
+    int fixed = signature.get("numFixed").getAsInt() + 1;
+    int optional = signature.get("numOptional").getAsInt();
+    if (arity != 0 && (fixed != arity || optional != 0)) return null;
+    boolean stackOnly = switch (role) {
+      case "MethodExtractor", "NoSuchMethodDispatcher", "InvokeFieldDispatcher",
+          "DynamicInvocationForwarder", "FieldInitializer" -> true;
+      default -> false;
+    };
+    return new Receiver(owner, fixed, stackOnly, optional);
   }
 
   /** Import only proven layouts and entry contracts; b4a's display strings and

@@ -25,8 +25,13 @@ def runtime_files(jar):
 
 
 def run(name, binary, checks, auto=False):
+    with Path(binary).open("rb") as stream:
+        header = stream.read(20)
+    x64 = ((header.startswith(b"\x7fELF") and header[18:20] == b"\x3e\0")
+           or header.startswith(bytes.fromhex("cffaedfe07000001")))
+    language = "x86:LE:64:dart" if x64 else "AARCH64:LE:64:dart"
     cmd = [str(home / "support/analyzeHeadless"), str(profile), name,
-           "-import", str(binary), "-processor", "AARCH64:LE:64:dart", "-cspec", "dart",
+           "-import", str(binary), "-processor", language, "-cspec", "dart",
            "-scriptPath", str(scripts), "-deleteProject"]
     if not auto:
         cmd.append("-noanalysis")

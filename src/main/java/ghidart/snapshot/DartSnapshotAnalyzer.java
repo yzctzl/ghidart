@@ -1,6 +1,7 @@
 package ghidart.snapshot;
 
 import ghidart.snapshot.DartVersionProfile.EntryLayout;
+import ghidart.analysis.DartX64Entries;
 import ghidart.target.DartTarget;
 import com.google.gson.Gson;
 import ghidart.analysis.DartAnalysisLog;
@@ -312,8 +313,13 @@ public final class DartSnapshotAnalyzer {
     for (var range : table.uniqueRanges) {
       monitor.checkCancelled();
       long start = base + range.pcOffset;
-      int offset = DartFunctionAnalyzer.normalEntryOffset(
-          words, (int) range.pcOffset, (int) range.size, layout.entries().normal());
+      var prefix = layout.entries();
+      int offset = switch (prefix.target()) {
+        case ARM64 -> DartFunctionAnalyzer.normalEntryOffset(
+            words, (int) range.pcOffset, (int) range.size, prefix.normal());
+        case X64 -> DartX64Entries.normalEntryOffset(program, text, words,
+            (int) range.pcOffset, (int) range.size, prefix.monomorphic(), prefix.normal());
+      };
       long entry = start + offset;
       var entries = new ArrayList<DartCodeIndex.Entry>(3);
       if (offset != 0) {

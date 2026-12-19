@@ -78,6 +78,8 @@ public final class DartVersionProfile {
   public EntryLayout entries(DartTarget target) {
     return switch (target) {
       case ARM64 -> arm64Entries;
+      // Instructions::{kMonomorphic,kPolymorphic}EntryOffsetAOT in object.h.
+      case X64 -> new EntryLayout(DartTarget.X64, 8, 22);
     };
   }
 

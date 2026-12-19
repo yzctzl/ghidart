@@ -477,7 +477,8 @@ public final class DartAbiAnalyzer {
       word = DartTarget.wordResult(program);
       var floating = DartTarget.resultStorage(program, DoubleDataType.dataType);
       var pair = DartTarget.resultStorage(program, Undefined.getUndefinedDataType(16));
-      results = java.util.List.of(word, floating, pair);
+      results = pair.isValid() && pair.isCompoundStorage()
+          ? java.util.List.of(word, floating, pair) : java.util.List.of(word, floating);
       for (var storage : results) {
         for (var part : storage.getVarnodes()) {
           var range = storage == pair ? joined : scalar;

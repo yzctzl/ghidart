@@ -32,7 +32,8 @@ public class CodeIndexTest {
     String misaligned = late.replace("0x20", "0x21");
     reject(() -> DartCodeIndex.read(Files.writeString(json, misaligned)));
     reject(() -> index.verifyBinary(Files.writeString(binary, "_abd")));
-    reject(() -> DartCodeIndex.read(Files.writeString(json, DOCUMENT.replace("arm64", "x64"))));
+    DartCodeIndex.read(Files.writeString(json, misaligned.replace("arm64", "x64").replace("0x14", "0x13")));
+    reject(() -> DartCodeIndex.read(Files.writeString(json, DOCUMENT.replace("arm64", "arm"))));
     reject(() -> DartCodeIndex.read(Files.writeString(json, DOCUMENT.replace("0x14", "0x20"))));
     reject(() -> DartCodeIndex.read(Files.writeString(json, DOCUMENT.replace("0x14", "0x13"))));
     reject(() -> DartCodeIndex.read(Files.writeString(json, DOCUMENT.replace("normal", "exception"))));

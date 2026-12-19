@@ -13,13 +13,21 @@ import java.util.Set;
  * spec may vary within one language (for example the older x23 heap base).
  */
 public enum DartTarget {
-  ARM64("AARCH64:LE:64:dart", "arm64", 4);
+  ARM64("AARCH64:LE:64:dart", "arm64", 4, 0),
+  X64("x86:LE:64:dart", "x64", 1, 1);
 
   private final String language;
   private final String arch;
   private final int instructionAlignment;
 
-  DartTarget(String language, String arch, int instructionAlignment) {
+  // The SDK keeps PP tagged on x64. Store offsets relative to the
+  // untagged pool for every consumer, including b4a and the native slot view.
+  private final int poolTag;
+
+  public int poolTag() { return poolTag; }
+
+  DartTarget(String language, String arch, int instructionAlignment, int poolTag) {
+    this.poolTag = poolTag;
     this.language = language;
     this.arch = arch;
     this.instructionAlignment = instructionAlignment;
@@ -55,10 +63,14 @@ public enum DartTarget {
   public ManagedAbi abi() {
     return switch (this) {
       case ARM64 -> ManagedAbi.ARM64;
+      case X64 -> ManagedAbi.X64;
     };
   }
 
   public record ManagedAbi(String receiver, Set<String> positional, int stackStart) {
+    private static final ManagedAbi X64 = new ManagedAbi("RDI",
+        Set.of("RDI", "RSI", "RDX", "RBX", "R8", "R9",
+            "XMM1_Qa", "XMM2_Qa", "XMM3_Qa", "XMM4_Qa", "XMM5_Qa", "XMM6_Qa"), 8);
     private static final ManagedAbi ARM64 = new ManagedAbi("x1",
         Set.of("x1", "x2", "x3", "x5", "x6", "x7", "d0", "d1", "d2", "d3", "d4", "d5"), 0);
   }
@@ -67,6 +79,7 @@ public enum DartTarget {
   // to carry the barrier mask, so the two roles must not be interchanged.
   public static Register heapBase(Program program) {
     return switch (of(program)) {
+      case X64 -> null; // Compressed pointers use a load from Thread.
       case ARM64 -> program.getRegister(
           program.getCompilerSpec().getCompilerSpecID().toString().equals("dart-r23") ? "x23" : "HBS");
     };
@@ -86,6 +99,7 @@ public enum DartTarget {
   public long dispatchSlot(long displacement) {
     return switch (this) {
       case ARM64 -> 4096 + displacement / 8;
+      case X64 -> 16 + displacement / 8;
     };
   }
 

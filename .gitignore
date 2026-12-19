@@ -10,6 +10,8 @@
 /.project
 /.antProperties.xml
 /data/languages/*.sla
+/data/languages/x64dart.pspec
+/data/languages/x86-64.dwarf
 /data/languages/AARCH64.dwarf
 /data/manuals/AARCH64.idx
 /gradle.properties

@@ -21,6 +21,34 @@ def officialAarch64Dir = new File(
     ghidraInstallDir, 'Ghidra/Processors/AARCH64/data/languages')
 def officialAarch64ManualDir = new File(
     ghidraInstallDir, 'Ghidra/Processors/AARCH64/data/manuals')
+// x64 needs no custom decoder. Preserve the stock processor context and
+// physical register names, adding only the Dart roles used by shared analysis.
+def prepareX64Language = tasks.register('prepareX64Language') {
+    def x86 = new File(ghidraInstallDir, 'Ghidra/Processors/x86/data/languages')
+    def assets = ['x86-64.sla', 'x86-64.dwarf']
+    def source = new File(x86, 'x86-64.pspec')
+    def spec = new File(languageDir, 'x64dart.pspec')
+    inputs.file(source)
+    inputs.files(assets.collect { new File(x86, it) })
+    outputs.file(spec)
+    outputs.files(assets.collect { new File(languageDir, it) })
+    doLast {
+        copy {
+            from x86
+            include assets
+            into languageDir
+        }
+        def xml = new groovy.xml.XmlParser(false, false).parse(source)
+        ['Stack', 'x86 Constant Reference Analyzer'].each { name ->
+            xml.properties[0].appendNode('property', [key: "Analyzers.${name}", value: 'false'])
+        }
+        [R14: 'THR', R15: 'PP', R10: 'ARGS', R12: 'CODE_REG'].each { reg, role ->
+            xml.register_data[0].appendNode('register', [name: reg, alias: role])
+        }
+        spec.setText(groovy.xml.XmlUtil.serialize(xml), 'UTF-8')
+    }
+}
+
 def prepareAarch64Language = tasks.register('prepareAarch64Language') {
     group = 'build'
     description = 'Stage the official ARM64 register mappings and manual index.'
@@ -105,11 +133,12 @@ def verifySources = tasks.register('verifySources') {
 
 tasks.named('buildExtension') {
     includeEmptyDirs = false
-    dependsOn verifySources, prepareAarch64Language, prepareDartCompilerSpecs, compileDartLanguage
+    dependsOn verifySources, prepareX64Language, prepareAarch64Language, prepareDartCompilerSpecs, compileDartLanguage
     // Ghidra copies the project directory, including ignored local files.
     // Ship only the declared extension files and the languages built here.
     include 'extension.properties', 'Module.manifest', 'LICENSE', 'NOTICE', 'README*.md', 'doc/*.md',
         'ghidart.jar', 'ghidart-src.zip', 'data/README.txt', 'data/sleighArgs.txt',
+        'data/languages/x64dart.*', 'data/languages/x86-64.sla', 'data/languages/x86-64.dwarf',
         'data/languages/AARCH64.ldefs', 'data/languages/AARCH64.dwarf', 'data/manuals/AARCH64.idx',
         'data/languages/AARCH64dart.*', 'data/languages/AARCH64dart-r23.cspec'
 }

@@ -116,7 +116,7 @@ public final class DartFunctionAnalyzer {
     if (!configuredEntries.isEmpty()) {
       for (String text : configuredEntries.split("[\\s,]+")) {
         Address entry = program.getAddressFactory().getAddress(text);
-        if (entry == null || entry.getOffset() % 4 != 0 || !region.contains(entry)) {
+        if (entry == null || !DartTarget.of(program).aligned(entry.getOffset()) || !region.contains(entry)) {
           log.appendMsg(getName(), "Invalid confirmed entry in the selected region: " + text);
           return false;
         }
@@ -147,12 +147,15 @@ public final class DartFunctionAnalyzer {
     prepareInstructionSnapshots(program, region, monitor);
     var discovery = new Discovery(program, region, monitor);
     AddressSet callbackBodies = new AddressSet();
-    if (scan) {
+    if (scan && discovery.target == DartTarget.ARM64) {
       callbackBodies = prepareCallbackTables(program, discovery.region, monitor, log);
     }
     discovery.addEntries(seeds);
     if (scan) {
-      discovery.candidates.add(scanCandidates(program, discovery.region, monitor));
+      discovery.candidates.add(switch (discovery.target) {
+        case ARM64 -> scanCandidates(program, discovery.region, monitor);
+        case X64 -> DartX64Entries.frames(program, discovery.region, monitor);
+      });
       // Decode in one bounded official traversal instead of one command for
       // every instruction of a multi-million-instruction AOT image.
       AddressSet starts = new AddressSet(discovery.candidates);
@@ -442,7 +445,10 @@ public final class DartFunctionAnalyzer {
     private int recoveredSwitches;
     private final LinkedHashMap<Address, Trace> traces = new LinkedHashMap<>();
 
+    private final DartTarget target;
+
     Discovery(Program program, AddressSet region, TaskMonitor monitor) {
+      target = DartTarget.of(program);
       this.program = program;
       this.region = region;
       this.monitor = monitor;
@@ -462,7 +468,7 @@ public final class DartFunctionAnalyzer {
       while (iterator.hasNext()) {
         monitor.checkCancelled();
         Address entry = iterator.next();
-        if (region.contains(entry) && entry.getOffset() % 4 == 0 && entries.add(entry)) {
+        if (region.contains(entry) && target.aligned(entry.getOffset()) && entries.add(entry)) {
           schedule(entry);
         }
       }
@@ -488,6 +494,29 @@ public final class DartFunctionAnalyzer {
       }
     }
 
+    private void scanAfterNoReturns() {
+      for (Address noReturn : noReturns) {
+        var references = program.getReferenceManager().getReferencesTo(noReturn);
+        while (references.hasNext()) {
+          var reference = references.next();
+          if (reference.getReferenceType().isCall()) {
+            Address next = reference.getFromAddress().add(4);
+            if (region.contains(next, next.add(3))) {
+              try {
+                int word = program.getMemory().getInt(next);
+                // A no-return sentinel is not the next function. The normal
+                // terminal scan already resumes after trap/alignment padding.
+                if (word != 0 && word != 0xd503201f
+                    && (word & 0xffe0001f) != 0xd4200000) candidates.add(next);
+              } catch (MemoryAccessException ignored) {
+                // The selected region may have become unreadable.
+              }
+            }
+          }
+        }
+      }
+    }
+
     void run(MessageLog log) throws CancelledException {
       // SDK monomorphic entries branch back to a THR miss trampoline and
       // otherwise fall into the unchecked entry. The payload start is not
@@ -497,7 +526,7 @@ public final class DartFunctionAnalyzer {
       while (scanned.hasNext()) {
         monitor.checkCancelled();
         Address checked = scanned.next();
-        Address normal = checkedEntry(checked);
+        Address normal = target == DartTarget.ARM64 ? checkedEntry(checked) : null;
         if (normal != null) {
           checkedEntries.add(checked);
           AddressSet pair = new AddressSet(checked);
@@ -525,26 +554,7 @@ public final class DartFunctionAnalyzer {
             addEntries(trace.calls());
           }
         }
-        for (Address noReturn : noReturns) {
-          var references = program.getReferenceManager().getReferencesTo(noReturn);
-          while (references.hasNext()) {
-            var reference = references.next();
-            if (reference.getReferenceType().isCall()) {
-              Address next = reference.getFromAddress().add(4);
-              if (region.contains(next, next.add(3))) {
-                try {
-                  int word = program.getMemory().getInt(next);
-                  // A no-return sentinel is not the next function. The normal
-                  // terminal scan already resumes after trap/alignment padding.
-                  if (word != 0 && word != 0xd503201f
-                      && (word & 0xffe0001f) != 0xd4200000) candidates.add(next);
-                } catch (MemoryAccessException ignored) {
-                  // The selected region may have become unreadable.
-                }
-              }
-            }
-          }
-        }
+        if (target == DartTarget.ARM64) scanAfterNoReturns();
         // Do not re-walk every suffix/internal frame of an already traversed
         // CFG. A later direct call still promotes that entry and reopens it.
         AddressSet covered = new AddressSet();
@@ -561,7 +571,7 @@ public final class DartFunctionAnalyzer {
             if (requiresCallerFrame(entry)) {
               continue;
             }
-            Address tail = allocationThunk(entry);
+            Address tail = target == DartTarget.ARM64 ? allocationThunk(entry) : null;
             if (tail != null) addEntries(new AddressSet(tail));
             Trace trace = resolveSwitches(entry, trace(entry));
             traces.put(entry, trace);
@@ -635,7 +645,8 @@ public final class DartFunctionAnalyzer {
           continue;
         }
         // Finish cancellable proof work before publishing a new function.
-        boolean tailCalls = traces.get(entry).complete() && threadTails(item.getValue());
+        boolean tailCalls = target == DartTarget.ARM64 && traces.get(entry).complete()
+            && threadTails(item.getValue());
         monitor.checkCancelled();
         try {
           // Do not use CreateFunctionCmd: its thunk inference can create an
@@ -756,8 +767,8 @@ public final class DartFunctionAnalyzer {
         if (++count > 100000) {
           return new Trace(body, calls, failure | BUDGET, true);
         }
-        if (address.getOffset() % 4 != 0 || !region.contains(address, address.add(3))
-            || boundary != null && !boundary.contains(address, address.add(3))) {
+        if (!target.aligned(address.getOffset()) || !region.contains(address)
+            || boundary != null && !boundary.contains(address)) {
           failure |= OUTSIDE;
           continue;
         }
@@ -776,7 +787,7 @@ public final class DartFunctionAnalyzer {
         Instruction instruction = program.getListing().getInstructionAt(address);
         if (instruction == null && boundary == null) {
           var command = new DisassembleCommand(address,
-              new AddressSet(address, address.add(3)), false);
+              new AddressSet(address, region.getRangeContaining(address).getMaxAddress()), false);
           command.enableCodeAnalysis(false);
           command.applyTo(program, monitor);
           instruction = program.getListing().getInstructionAt(address);
@@ -785,9 +796,17 @@ public final class DartFunctionAnalyzer {
           failure |= UNDECODABLE;
           continue;
         }
+        if (!region.contains(address, instruction.getMaxAddress())
+            || boundary != null && !boundary.contains(address, instruction.getMaxAddress())) {
+          failure |= OUTSIDE;
+          continue;
+        }
         body.add(instruction.getMinAddress(), instruction.getMaxAddress());
         var flow = instruction.getFlowType();
-        boolean trap = instruction.getMnemonicString().equalsIgnoreCase("brk");
+        boolean trap = switch (target) {
+          case ARM64 -> instruction.getMnemonicString().equalsIgnoreCase("brk");
+          case X64 -> instruction.getMnemonicString().equals("INT3");
+        };
         if (flow.isJump() && !trap) {
           if ((flow.isComputed() && !switchBranches.contains(address))
               || instruction.getFlows().length == 0) {
@@ -822,7 +841,7 @@ public final class DartFunctionAnalyzer {
           work.add(instruction.getFallThrough());
         }
       }
-      if ((failure & ~(INDIRECT | FALLTHROUGH_ENTRY)) == 0) {
+      if (target == DartTarget.ARM64 && (failure & ~(INDIRECT | FALLTHROUGH_ENTRY)) == 0) {
         // Only a stack-neutral prefix can fall into a separately known entry.
         if (frameFree(body)) {
           failure &= ~FALLTHROUGH_ENTRY;
@@ -886,7 +905,7 @@ public final class DartFunctionAnalyzer {
         AddressSet destinations = new AddressSet();
         boolean valid = true;
         for (Address target : targets) {
-          valid &= target.getOffset() % 4 == 0 && region.contains(target, target.add(3));
+          valid &= this.target.aligned(target.getOffset()) && region.contains(target);
           var owner = hasExistingFunctions
               ? program.getFunctionManager().getFunctionContaining(target) : null;
           valid &= owner == null || owner.getEntryPoint().equals(entry);
@@ -958,6 +977,7 @@ public final class DartFunctionAnalyzer {
     }
 
     private boolean isFrame(Address entry) {
+      if (target == DartTarget.X64) return candidates.contains(entry);
       var range = region.getRangeContaining(entry);
       if (range == null || range.getMaxAddress().subtract(entry) < 7) {
         return false;
@@ -1068,7 +1088,7 @@ public final class DartFunctionAnalyzer {
      * candidates must not consume a frame that they have not established.
      */
     private boolean requiresCallerFrame(Address entry) throws CancelledException {
-      if (isFrame(entry)) {
+      if (target == DartTarget.X64 || isFrame(entry)) {
         return false;
       }
       var frame = program.getRegister("x29");
@@ -1382,7 +1402,7 @@ public final class DartFunctionAnalyzer {
       var flow = instruction.getFlowType();
       if (flow.isCall() && !flow.isComputed()) {
         for (Address target : instruction.getFlows()) {
-          if (region.contains(target) && target.getOffset() % 4 == 0) {
+          if (region.contains(target) && this.target.aligned(target.getOffset())) {
             calls.add(target);
           }
         }

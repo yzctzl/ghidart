@@ -63,6 +63,8 @@ final class DartRuntimeCalls {
 
   static int recover(Program program, Function function, int timeoutSeconds, TaskMonitor monitor)
       throws CancelledException, InvalidInputException {
+    // This NativeArguments lowering describes AAPCS64 only.
+    if (ghidart.target.DartTarget.of(program) != ghidart.target.DartTarget.ARM64) return 0;
     var objects = new LinkedHashMap<Address, DataType>();
     var locals = new ArrayList<Variable>();
     var overrides = new ArrayList<Address>();

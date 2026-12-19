@@ -1,5 +1,5 @@
 /**
- * Select the Dart ARM64 language for recognized AOT ELF images.
+ * Select the matching Dart language for recognized AOT ELF images.
  *
  * Detection checks the snapshot symbols and data magic through ELF load
  * segments, since a symbol value is a virtual address rather than a file offset.

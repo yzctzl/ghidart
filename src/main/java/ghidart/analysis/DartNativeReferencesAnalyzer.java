@@ -23,6 +23,12 @@ import ghidra.util.task.TaskMonitor;
 public final class DartNativeReferencesAnalyzer extends AbstractAnalyzer {
   private final ConstantPropagationAnalyzer nativeReferences = new ConstantPropagationAnalyzer();
 
+  private final ConstantPropagationAnalyzer x86 = new ghidra.app.plugin.core.analysis.X86Analyzer();
+
+  private ConstantPropagationAnalyzer delegate(Program program) {
+    return DartTarget.of(program) == DartTarget.X64 ? x86 : nativeReferences;
+  }
+
   public DartNativeReferencesAnalyzer() {
     super("Dart Native References", "Run native constant references outside recovered Dart functions.",
         AnalyzerType.INSTRUCTION_ANALYZER);
@@ -33,18 +39,19 @@ public final class DartNativeReferencesAnalyzer extends AbstractAnalyzer {
 
   @Override
   public boolean canAnalyze(Program program) {
-    nativeReferences.canAnalyze(program);
-    return DartTarget.supports(program);
+    if (!DartTarget.supports(program)) return false;
+    delegate(program).canAnalyze(program);
+    return true;
   }
 
   @Override
   public void registerOptions(Options options, Program program) {
-    nativeReferences.registerOptions(options, program);
+    delegate(program).registerOptions(options, program);
   }
 
   @Override
   public void optionsChanged(Options options, Program program) {
-    nativeReferences.optionsChanged(options, program);
+    delegate(program).optionsChanged(options, program);
   }
 
   @Override
@@ -55,6 +62,6 @@ public final class DartNativeReferencesAnalyzer extends AbstractAnalyzer {
     for (var entry : entries.getAddresses(true)) {
       bodies.add(program.getFunctionManager().getFunctionAt(entry).getBody());
     }
-    return bodies.isEmpty() || nativeReferences.added(program, bodies, monitor, log);
+    return bodies.isEmpty() || delegate(program).added(program, bodies, monitor, log);
   }
 }

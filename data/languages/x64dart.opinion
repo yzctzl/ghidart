@@ -1,0 +1,5 @@
+<opinions>
+  <constraint loader="Dart AOT ELF" compilerSpecID="dart">
+    <constraint primary="62" processor="x86" endian="little" size="64" variant="dart"/>
+  </constraint>
+</opinions>

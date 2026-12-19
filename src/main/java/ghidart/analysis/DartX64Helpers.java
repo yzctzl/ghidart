@@ -1,0 +1,71 @@
+package ghidart.analysis;
+
+import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.VoidDataType;
+import ghidra.program.model.lang.Register;
+import ghidra.program.model.listing.Function;
+import ghidra.program.model.listing.Instruction;
+import ghidra.program.model.listing.Program;
+import ghidra.program.model.scalar.Scalar;
+import java.util.List;
+
+/** SDK x64 operations that use an indirect load from Thread. Offsets vary by build. */
+final class DartX64Helpers implements DartThreadCalls.Helpers {
+  private record StackCheck() implements DartThreadCalls.Contract {
+    public String name() { return "__dart_stack_check"; }
+    public List<String> parameters() { return List.of(); }
+    public DataType returnType() { return VoidDataType.dataType; }
+    public boolean noReturn() { return false; }
+    public String prototype(Program program) { return null; }
+  }
+
+  public boolean isSharedTail(Function tail) {
+    return false;
+  }
+
+  // CheckStackOverflowInstr branches to a slow path that preserves live
+  // inputs and rejoins the exact fallthrough of the original guard.
+  public DartThreadCalls.Contract recognize(Function caller, Instruction call) {
+    if (!is(call, "CALL") || threadOffset(call, 0) < 0) return null;
+    var resume = call.getNext();
+    if (!is(resume, "JMP") || !resume.getAddress().equals(call.getFallThrough())
+        || !caller.getBody().contains(resume.getAddress())) return null;
+    var refs = call.getProgram().getReferenceManager().getReferencesTo(call.getAddress());
+    if (!refs.hasNext() || call.getFallFrom() != null) return null;
+    var listing = caller.getProgram().getListing();
+    var branch = listing.getInstructionAt(refs.next().getFromAddress());
+    if (refs.hasNext() || !is(branch, "JBE") || !caller.getBody().contains(branch.getAddress())
+        || !branch.getFallThrough().equals(resume.getAddress(0))) return null;
+    var cmp = branch.getPrevious();
+    if (!is(cmp, "CMP") || !branch.getAddress().equals(cmp.getFallThrough())
+        || !caller.getBody().contains(cmp.getAddress()) || threadOffset(cmp, 1) < 0
+        || !caller.getProgram().getRegister("RSP").equals(cmp.getRegister(0))) return null;
+    return new StackCheck();
+  }
+
+  // EmitDispatchTableCall loads the biased table into a temporary, then
+  // calls [temp + cid * wordSize + selector]. SSA must agree on the slot.
+  static boolean dispatch(Instruction call, String origin) {
+    if (!is(call, "CALL")) return false;
+    var load = call.getPrevious();
+    if (!is(load, "MOV") || !call.getAddress().equals(load.getFallThrough())) return false;
+    long offset = threadOffset(load, 1);
+    if (offset < 0 || !("THR_TABLE:" + Long.toHexString(offset)).equals(origin)) return false;
+    var operands = call.getOpObjects(0);
+    return (operands.length == 3 || operands.length == 4)
+        && operands[0].equals(load.getRegister(0)) && operands[1] instanceof Register
+        && operands[2] instanceof Scalar scale && scale.getValue() == 8;
+  }
+
+  static long threadOffset(Instruction ins, int operand) {
+    var parts = ins.getOpObjects(operand);
+    if (parts.length != 2 || !ins.getProgram().getRegister("THR").equals(parts[0])
+        || !(parts[1] instanceof Scalar offset)) return -1;
+    long bytes = offset.getSignedValue();
+    return bytes > 0 && bytes % 8 == 0 ? bytes : -1;
+  }
+
+  private static boolean is(Instruction ins, String mnemonic) {
+    return ins != null && mnemonic.equals(ins.getMnemonicString());
+  }
+}

@@ -84,6 +84,7 @@ public final class DartPoolReferences {
   /** Scan bounded payloads known to use the global PP, regardless of the metadata source. */
   public static int scan(Program program, List<Range> ranges, Access access, TaskMonitor monitor)
       throws CancelledException {
+    var base = new Value(true, ghidart.target.DartTarget.of(program).poolTag());
     var pp = program.getRegister("PP");
     var ppKey = new Key(pp.getAddress(), pp.getMinimumByteSize());
     AddressSet incomingFlow = incomingFlow(program, ranges, monitor);
@@ -114,7 +115,7 @@ public final class DartPoolReferences {
         monitor.checkCancelled();
         if (!instruction.getAddress().equals(previous) || incomingFlow.contains(instruction.getAddress())) values.clear();
         values.keySet().removeIf(k -> k.address().isUniqueAddress());
-        values.put(ppKey, new Value(true, 0));
+        values.put(ppKey, base);
         for (var op : instruction.getPcode()) {
           int opcode = op.getOpcode();
           if (opcode == PcodeOp.LOAD || opcode == PcodeOp.STORE) {

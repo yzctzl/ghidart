@@ -46,7 +46,14 @@ final class DartSsaValues {
     var load = target.getDef();
     if (load == null || load.getOpcode() != PcodeOp.LOAD) return false;
     var addresses = read(load.getInput(1));
-    return !addresses.isEmpty() && addresses.stream().allMatch(t -> "GDT".equals(t.origin()));
+    return !addresses.isEmpty() && addresses.stream().allMatch(t -> dispatchBase(load, t));
+  }
+
+  private boolean dispatchBase(PcodeOp load, Term term) {
+    if (architecture == DartTarget.ARM64) return "GDT".equals(term.origin());
+    if (term.origin() == null || !term.origin().startsWith("THR_TABLE:")) return false;
+    var call = function.getProgram().getListing().getInstructionAt(load.getSeqnum().getTarget());
+    return DartX64Helpers.dispatch(call, term.origin());
   }
 
   DartSsaValues(Program program, Function function, TaskMonitor monitor) {
@@ -114,7 +121,7 @@ final class DartSsaValues {
             && (op.getOpcode() == PcodeOp.LOAD || op.getOpcode() == PcodeOp.INDIRECT))) {
       String source = op == null ? "input@" + function.getEntryPoint()
           : "definition@" + op.getSeqnum();
-      return Set.of(new Term("PP:" + source, 0));
+      return Set.of(new Term("PP:" + source, architecture.poolTag()));
     }
     if (node.isInput() && node.getSize() == 8) {
       if (node.getAddress().equals(dispatch)) {
@@ -133,7 +140,7 @@ final class DartSsaValues {
       var addresses = read(op.getInput(1));
       var result = new LinkedHashSet<Term>();
       for (var address : addresses) {
-        if ("GDT".equals(address.origin()) && tables != null && address.value() % 8 == 0) {
+        if (tables != null && dispatchBase(op, address) && address.value() % 8 == 0) {
           // The serialized table is indexed from its start, not GDT itself.
           Address target = tables.dispatchTarget(op.getSeqnum().getTarget(), architecture.dispatchSlot(address.value()));
           if (target == null) return Set.of();

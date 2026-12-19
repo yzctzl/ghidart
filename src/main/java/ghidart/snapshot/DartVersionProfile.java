@@ -120,11 +120,18 @@ public final class DartVersionProfile {
   public final int typeParamNumRefs;
   public final boolean typeParamWideScalars;
   public final int typeRefNumRefs;
-  public final int codeNumRefs;
-  public final int codeDiscardedBit;
+  /** CodeSerializationCluster moved state_bits twice. Its position determines
+   * whether the reader can omit references for discarded Code objects. */
+  enum CodeState { FILL_END, AFTER_STACK_MAPS, ALLOC }
+
+  record CodeLayout(CodeState state, int references, int discardedBit) {
+    boolean discarded(int bits) {
+      return (bits & (1 << discardedBit)) != 0;
+    }
+  }
+
+  final CodeLayout codeLayout;
   public final boolean codeTextOffsetDelta;
-  public final int codeStateBitsAfterRef;
-  public final boolean codeStateBitsAtEnd;
   public final int closureDataNumRefs;
   public final int namespaceNumRefs;
   public final boolean unitPoolPatches;
@@ -173,11 +180,8 @@ public final class DartVersionProfile {
     this.typeParamNumRefs = b.typeParamNumRefs;
     this.typeParamWideScalars = b.typeParamWideScalars;
     this.typeRefNumRefs = b.typeRefNumRefs;
-    this.codeNumRefs = b.codeNumRefs;
-    this.codeDiscardedBit = b.codeDiscardedBit;
-    this.codeTextOffsetDelta = b.codeTextOffsetDelta;
-    this.codeStateBitsAfterRef = b.codeStateBitsAfterRef;
-    this.codeStateBitsAtEnd = b.codeStateBitsAtEnd;
+    this.codeLayout = b.codeLayout;
+    this.codeTextOffsetDelta = codeEncoding == CodeFormat.BARE_OFFSETS;
     this.closureDataNumRefs = b.closureDataNumRefs;
     this.namespaceNumRefs = b.namespaceNumRefs;
     this.unitPoolPatches = b.unitPoolPatches;
@@ -237,11 +241,7 @@ public final class DartVersionProfile {
     b.typeParamNumRefs = this.typeParamNumRefs;
     b.typeParamWideScalars = this.typeParamWideScalars;
     b.typeRefNumRefs = this.typeRefNumRefs;
-    b.codeNumRefs = this.codeNumRefs;
-    b.codeDiscardedBit = this.codeDiscardedBit;
-    b.codeTextOffsetDelta = this.codeTextOffsetDelta;
-    b.codeStateBitsAfterRef = this.codeStateBitsAfterRef;
-    b.codeStateBitsAtEnd = this.codeStateBitsAtEnd;
+    b.codeLayout = this.codeLayout;
     b.closureDataNumRefs = this.closureDataNumRefs;
     b.namespaceNumRefs = this.namespaceNumRefs;
     b.unitPoolPatches = this.unitPoolPatches;
@@ -293,11 +293,7 @@ public final class DartVersionProfile {
     int typeParamNumRefs = 3;
     boolean typeParamWideScalars = false;
     int typeRefNumRefs = 2;
-    int codeNumRefs = 6;
-    int codeDiscardedBit = 3;
-    boolean codeTextOffsetDelta = false;
-    int codeStateBitsAfterRef = 0;
-    boolean codeStateBitsAtEnd = false;
+    CodeLayout codeLayout;
     int closureDataNumRefs = 2;
     int namespaceNumRefs = 4;
     boolean unitPoolPatches = false;
@@ -398,9 +394,7 @@ public final class DartVersionProfile {
     layout.typeClassIdIsRef = true;
     layout.typeHasTokenPos = true;
     layout.typeParamNumRefs = 5;
-    layout.codeNumRefs = 7;
-    layout.codeTextOffsetDelta = true;
-    layout.codeStateBitsAtEnd = true;
+    layout.codeLayout = new CodeLayout(CodeState.FILL_END, 7, 3);
     layout.scriptHasLineCol = true;
     layout.scriptHasFlags = true;
     layout.codeEncoding = CodeFormat.BARE_OFFSETS;
@@ -418,8 +412,6 @@ public final class DartVersionProfile {
     layout.typeHasTokenPos = false;
     layout.funcTypeOldScalars = true;
     layout.typeParamWideScalars = true;
-    layout.codeStateBitsAfterRef = 0;
-    layout.codeStateBitsAtEnd = true;
     layout.closureDataNumRefs = 4;
     layout.scriptHasFlags = false;
     // SDK 2.12 has split canonical clusters but rebuilds canonical sets after loading.
@@ -428,8 +420,7 @@ public final class DartVersionProfile {
 
     // 2.13 moves Code state_bits after compressed_stackmaps, packs ClosureData
     // metadata, narrows Namespace to target_ and adds deferred pool patches.
-    layout.codeStateBitsAfterRef = 1;
-    layout.codeStateBitsAtEnd = false;
+    layout.codeLayout = new CodeLayout(CodeState.AFTER_STACK_MAPS, 7, 3);
     layout.closureDataNumRefs = 3;
     layout.namespaceNumRefs = 1;
     // num_bracket_expressions leaves RegExp's pointer range in 2.13.
@@ -440,6 +431,7 @@ public final class DartVersionProfile {
 
     // SDK 2.14.0: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
     layout.tagStyle = TagStyle.CID_SHIFT_1;
+    layout.codeLayout = new CodeLayout(CodeState.ALLOC, 7, 3);
     layout.compressedPointers = true;
     layout.splitCanonical = false;
     layout.classNumRefs = 13;
@@ -450,7 +442,6 @@ public final class DartVersionProfile {
     layout.funcTypeOldScalars = false;
     layout.typeParamNumRefs = 3;
     layout.typeParamWideScalars = false;
-    layout.codeStateBitsAfterRef = 0;
     layout.closureDataNumRefs = 2;
     layout.scriptHasLineCol = false;
     register("2.14.0", layout);
@@ -464,8 +455,7 @@ public final class DartVersionProfile {
 
     // SDK 2.16.0: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
     layout.headerFields = 6;
-    layout.codeNumRefs = 6;
-    layout.codeTextOffsetDelta = false;
+    layout.codeLayout = new CodeLayout(CodeState.ALLOC, 6, 3);
     layout.codeEncoding = CodeFormat.INSTRUCTIONS_TABLE;
     register("2.16.0", layout);
 
@@ -552,7 +542,7 @@ public final class DartVersionProfile {
 
     // SDK 3.14.2: new LocalVarDescriptor CID; merged Code framing is unchanged.
     // Code::CanBeDeoptimizedBit shifts AliveBit and DiscardedBit in object.h.
-    layout.codeDiscardedBit = 4;
+    layout.codeLayout = new CodeLayout(CodeState.ALLOC, 6, 4);
     register("3.14.2", layout);
   }
 

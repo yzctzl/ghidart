@@ -152,7 +152,6 @@ public final class DartClusterParser {
     public int nextFieldOffsetInWords;
     public int instanceSizeInWords;
     public long mainCount;
-    public Set<Long> discardedCodes;
     public int[] codeStateBits;
     public long[] lengths;
     public long[] predefCids;
@@ -1276,7 +1275,7 @@ public final class DartClusterParser {
       for (int i = 0; i < clusters.size(); i++) {
         ClusterMeta cm = clusters.get(i);
         int before = objects.size();
-        FillSpec spec = getFillSpec(cm.cid, cm, profile);
+        FillSpec spec = getFillSpec(cm.cid, profile);
         // SDK non-root units serialize strings inline, even without pointer compression.
         if (header.isLoadingUnit && profile.cids.isString(cm.cid)) {
           spec = new FillSpec(FillKind.STRING);
@@ -1823,40 +1822,8 @@ public final class DartClusterParser {
         cm.mainCount = predefined;
         return predefined + newCount;
       }
-      case CODE: {
-        long count = readCount(s);
-        boolean stateBitsInAlloc = profile.tagStyle != DartVersionProfile.TagStyle.CID_INT32;
-        if (stateBitsInAlloc) {
-          cm.codeStateBits = new int[(int) count];
-          for (int i = 0; i < count; i++) {
-            int sb = s.readTagged32();
-            cm.codeStateBits[i] = sb;
-            if (((sb >>> profile.codeDiscardedBit) & 1) != 0) {
-              if (cm.discardedCodes == null) {
-                cm.discardedCodes = new HashSet<>();
-              }
-              cm.discardedCodes.add((long) i);
-            }
-          }
-        }
-        cm.mainCount = count;
-        long deferred = readCount(s);
-        if (stateBitsInAlloc) {
-          if (count + deferred > MAX_STEPS) throw new IOException("too many Code objects");
-          cm.codeStateBits = java.util.Arrays.copyOf(cm.codeStateBits, (int) (count + deferred));
-          for (int i = 0; i < deferred; i++) {
-            int sb = s.readTagged32();
-            cm.codeStateBits[(int) count + i] = sb;
-            if (((sb >>> profile.codeDiscardedBit) & 1) != 0) {
-              if (cm.discardedCodes == null) {
-                cm.discardedCodes = new HashSet<>();
-              }
-              cm.discardedCodes.add(count + i);
-            }
-          }
-        }
-        return count + deferred;
-      }
+      case CODE:
+        return readCodeAlloc(s, cm, profile.codeLayout);
       case RODATA:
         return skipRoDataAlloc(s, cm,
             rootUnit && cm.isCanonical && profile.serializedCanonicalSets, !profile.splitCanonical);
@@ -1924,7 +1891,7 @@ public final class DartClusterParser {
     return count;
   }
 
-  public static FillSpec getFillSpec(int cid, ClusterMeta cm, DartVersionProfile profile) {
+  public static FillSpec getFillSpec(int cid, DartVersionProfile profile) {
     DartClassId.Table ct = profile.cids;
     if (cid <= 0) return new FillSpec(FillKind.UNKNOWN);
     boolean u = profile.fillRefUnsigned;
@@ -2901,7 +2868,27 @@ public final class DartClusterParser {
     }
   }
 
-  private static void readFillCode(
+  // The two groups share a reference space. Only the first group has
+  // instructions here. The second group will get PCs in a loading unit.
+  static int readCodeAlloc(DartStream s, ClusterMeta cm, DartVersionProfile.CodeLayout layout)
+      throws IOException {
+    boolean inAlloc = layout.state() == DartVersionProfile.CodeState.ALLOC;
+    int local = (int) readCount(s);
+    cm.mainCount = local;
+    if (inAlloc) {
+      cm.codeStateBits = new int[local];
+      for (int i = 0; i < local; i++) cm.codeStateBits[i] = s.readTagged32();
+    }
+    int total = local + (int) readCount(s);
+    if (total > MAX_STEPS) throw new IOException("too many Code objects");
+    if (inAlloc && total > local) {
+      cm.codeStateBits = java.util.Arrays.copyOf(cm.codeStateBits, total);
+      for (int i = local; i < total; i++) cm.codeStateBits[i] = s.readTagged32();
+    }
+    return total;
+  }
+
+  static void readFillCode(
       DartStream s,
       ClusterMeta cm,
       DartVersionProfile profile,
@@ -2911,8 +2898,7 @@ public final class DartClusterParser {
       List<ObjectData> objects)
       throws IOException {
     boolean u = profile.fillRefUnsigned;
-    int numRefs = profile.codeNumRefs > 0 ? profile.codeNumRefs : 6;
-    int stateBitsAfterRef = profile.codeStateBitsAfterRef;
+    var layout = profile.codeLayout;
     int ref = cm.startRef;
     int instrIdx = instrIdxBase;
     if (profile.codeFormat() == DartVersionProfile.CodeFormat.MERGED_TABLE) {
@@ -2930,61 +2916,38 @@ public final class DartClusterParser {
       long payloadInfo = 0;
       long textOff = 0;
       int clusterIndex = -1;
-      boolean discarded = cm.discardedCodes != null && cm.discardedCodes.contains(i);
-      int stateBits = cm.codeStateBits == null ? 0 : cm.codeStateBits[(int) i];
-      var references = new ArrayList<Integer>(numRefs);
-
       if (i < cm.mainCount) {
         if (profile.codeTextOffsetDelta) {
-          long delta = s.readUnsigned();
-          runningTextOffset[0] = advanceTextOffset(runningTextOffset[0], delta);
+          runningTextOffset[0] = advanceTextOffset(runningTextOffset[0], s.readUnsigned());
           textOff = runningTextOffset[0];
         }
         payloadInfo = s.readUnsigned();
         clusterIndex = instrIdx++;
-        if (discarded && stateBitsAfterRef == 0) {
-          references.add((int) s.readRef(u)); // compressed_stackmaps inside ReadInstructions
-        }
       }
 
-      int ownerRef = 0;
-      int exceptionRef = 0;
-      if (stateBitsAfterRef > 0) {
-        // Dart 2.13: first N refs -> state_bits -> [if !discarded: remaining refs]
-        for (int j = 0; j < stateBitsAfterRef; j++) {
-          references.add((int) s.readRef(u));
-        }
+      // In 2.13 the stack map precedes state_bits, even for discarded Code.
+      // From 2.14 a discarded local Code has just its stack map, while a
+      // discarded deferred Code has no local instructions or references.
+      int stateBits = 0;
+      int prefix = 0;
+      int stackMap = 0;
+      if (layout.state() == DartVersionProfile.CodeState.ALLOC) {
+        stateBits = cm.codeStateBits[(int) i];
+      } else if (layout.state() == DartVersionProfile.CodeState.AFTER_STACK_MAPS) {
+        stackMap = (int) s.readRef(u);
+        prefix = 1;
         stateBits = s.readTagged32();
-        discarded = ((stateBits >>> profile.codeDiscardedBit) & 1) != 0;
-        if (!discarded) {
-          for (int j = stateBitsAfterRef; j < numRefs; j++) {
-            int r = (int) s.readRef(u);
-            references.add(r);
-            if (j == stateBitsAfterRef) {
-              ownerRef = r;
-            } else if (j == stateBitsAfterRef + 1) {
-              exceptionRef = r;
-            }
-          }
-        }
-      } else if (!discarded) {
-        for (int j = 0; j < numRefs; j++) {
-          int r = (int) s.readRef(u);
-          references.add(r);
-          if (j == 0) {
-            ownerRef = r;
-          } else if (j == 1) {
-            exceptionRef = r;
-          }
-        }
       }
+      boolean discarded = layout.discarded(stateBits);
+      int count = discarded ? (i < cm.mainCount ? 1 : prefix) : layout.references();
+      int[] references = new int[count];
+      if (prefix != 0) references[0] = stackMap;
+      for (int j = prefix; j < count; j++) references[j] = (int) s.readRef(u);
+      if (layout.state() == DartVersionProfile.CodeState.FILL_END) stateBits = s.readTagged32();
 
-      if (profile.codeStateBitsAtEnd) {
-        stateBits = s.readTagged32();
-      }
-      objects.add(new ObjectData(ref, cm.cid,
-          references.stream().mapToInt(Integer::intValue).toArray(),
-          new long[] {stateBits}, -1, 0));
+      int ownerRef = discarded ? 0 : references[prefix];
+      int exceptionRef = discarded ? 0 : references[prefix + 1];
+      objects.add(new ObjectData(ref, cm.cid, references, new long[] {stateBits}, -1, 0));
       out.add(new CodeEntry(ref++, ownerRef, clusterIndex, payloadInfo, textOff, exceptionRef));
     }
   }

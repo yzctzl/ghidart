@@ -24,7 +24,7 @@ public class SnapshotLayoutTest {
         require(DartClusterParser.classifyAlloc(ids.numPredefinedCids, ids)
             == DartClusterParser.AllocKind.INSTANCE, version);
         for (int cid : new int[] {ids.float32x4, ids.int32x4, ids.float64x2}) {
-          require(DartClusterParser.getFillSpec(cid, null, profile).kind
+          require(DartClusterParser.getFillSpec(cid, profile).kind
               == DartClusterParser.FillKind.SIMD128, version);
         }
         require(profile.entries(DartTarget.ARM64).equals(
@@ -35,8 +35,37 @@ public class SnapshotLayoutTest {
     var current = DartVersionProfile.forVersion("3.14.2").cids;
     require(old.localVarDescriptor == 0 && old.exceptionHandlers == 28, "pre-3.14");
     require(current.localVarDescriptor == 28 && current.exceptionHandlers == 29, "3.14");
+    // Alloc | local payload | references and optional state. Marker 0xc0
+    // encodes signed zero, 0x80 unsigned zero. In 3.14 the two helper refs
+    // precede the payload and bit 4 replaces bit 3 as the discard flag.
+    code("2.12.0", "8180 8481 82838485868788c0", 2, 3, 0);
+    code("2.13.0", "8180 8481 84c085868788898a", 5, 6, 0);
+    code("2.13.0", "8180 8481 84c8", 0, 0, 8);
+    code("2.14.0", "81c880 8481 84", 0, 0, 8);
+    code("2.16.0", "81c881c8 83 84", 0, 0, 8);
+    code("3.14.2", "81d081d0 8182 83 84", 0, 0, 16);
+    code("3.14.2", "81c880 8181 83 848586878889", 4, 5, 8);
     entries("2.18.0", 16, 20);
     entries("2.19.0", 20, 24);
+  }
+
+  private static void code(String version, String bytes, int owner, int exception, int bits)
+      throws Exception {
+    var profile = DartVersionProfile.forVersion(version);
+    var stream = new DartStream(java.util.HexFormat.of().parseHex(bytes.replace(" ", "")));
+    var cluster = new DartClusterParser.ClusterMeta(0, profile.cids.code, false, false, 1, 0);
+    cluster.count = DartClusterParser.readCodeAlloc(stream, cluster, profile.codeLayout);
+    cluster.stopRef = 1 + (int) cluster.count;
+    var codes = new java.util.ArrayList<CodeEntry>();
+    var objects = new java.util.ArrayList<DartClusterParser.ObjectData>();
+    DartClusterParser.readFillCode(stream, cluster, profile, 7, new long[1], codes, objects);
+    var first = codes.getFirst();
+    require(!stream.hasRemaining() && first.clusterIndex == 7 && first.ownerRef == owner
+        && first.exceptionRef == exception && objects.getFirst().scalars()[0] == bits, version);
+    if (cluster.count == 2) {
+      require(codes.getLast().clusterIndex == -1 && objects.getLast().references().length == 0
+          && objects.getLast().scalars()[0] == bits, "deferred " + version);
+    }
   }
 
   private static void entries(String version, int bits, int normal) throws Exception {

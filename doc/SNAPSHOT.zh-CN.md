@@ -42,7 +42,11 @@ Dart 用两遍读写处理这种前向引用。第一遍叫 Alloc，读完就知
 
 到了 Fill，`getFillSpec` 根据 CID 选择读法，`fillOneCluster` 依次读字段引用、标量或原始字节。某些格式在 Alloc 和 Fill 都保存数组长度，两处应当相等。这样的重复信息很有用，它能让读取器在刚刚错位时就发现问题。
 
-[字节读取](../src/main/java/ghidart/snapshot/DartStream.java) · [CID 表](../src/main/java/ghidart/snapshot/DartClassId.java) · [Alloc 和 Fill](../src/main/java/ghidart/snapshot/DartClusterParser.java)
+Code 是个容易读错的例子。编译器可以保留机器码，却省掉对应 Code 对象的部分引用。读取器需要先知道哪些引用还在，才能找到下一条记录。Dart 2.12 把状态字写在引用之后，读到它时这一组引用已经读完了。2.13 先写栈映射引用，再写状态字，剩余引用是否出现要看状态字。到了 2.14，状态字已经移到 Alloc，读取 Fill 前就知道该读多少项。若把 2.13 的首项当作函数所属对象，得到的引用号很可能合法，指向的却是栈映射。
+
+这就是 [CodeLayout](../src/main/java/ghidart/snapshot/DartVersionProfile.java) 单独记录状态字位置、引用数和丢弃标志位的原因。调整 CID 编号不会改变这三个值。改动读取顺序时，可以用 [SnapshotLayoutTest](../tests/offline/SnapshotLayoutTest.java) 里的短字节序列分别检查所属对象、异常处理表和最后的读取位置。
+
+[字节读取](../src/main/java/ghidart/snapshot/DartStream.java) · [CID 表](../src/main/resources/ghidart/class-ids.txt) · [Alloc 和 Fill](../src/main/java/ghidart/snapshot/DartClusterParser.java)
 
 ### 字符串前面多出来的一个字节
 

@@ -38,6 +38,7 @@ final class DartSsaValues {
   private final Function function;
   final TaskMonitor monitor;
   private final Map<Varnode, Set<Term>> cache = new HashMap<>();
+  private final Set<Varnode> classIds = new HashSet<>();
   private final Set<Varnode> pending = new HashSet<>();
 
   private final Dispatch tables;
@@ -53,7 +54,7 @@ final class DartSsaValues {
     if (architecture == DartTarget.ARM64) return "GDT".equals(term.origin());
     if (term.origin() == null || !term.origin().startsWith("THR_TABLE:")) return false;
     var call = function.getProgram().getListing().getInstructionAt(load.getSeqnum().getTarget());
-    return DartX64Helpers.dispatch(call, term.origin());
+    return DartX64Helpers.dispatch(call, term.origin(), load.getInput(1), classIds);
   }
 
   DartSsaValues(Program program, Function function, TaskMonitor monitor) {
@@ -77,6 +78,7 @@ final class DartSsaValues {
   void bindClassIds(Varnode node, Set<Integer> ids) {
     var terms = new LinkedHashSet<Term>();
     for (int id : ids) terms.add(new Term(null, id));
+    classIds.add(node);
     cache.put(node, Set.copyOf(terms));
   }
 

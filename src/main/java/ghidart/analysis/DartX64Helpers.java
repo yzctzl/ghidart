@@ -8,9 +8,12 @@ import ghidra.program.model.lang.Register;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.pcode.PcodeOp;
+import ghidra.program.model.pcode.Varnode;
 import ghidra.program.model.scalar.Scalar;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** x64 SDK call contracts from Code identities or machine-only slow paths. */
 final class DartX64Helpers implements DartThreadCalls.Helpers {
@@ -75,7 +78,7 @@ final class DartX64Helpers implements DartThreadCalls.Helpers {
 
   // EmitDispatchTableCall loads the biased table into a temporary, then
   // calls [temp + cid * wordSize + selector]. SSA must agree on the slot.
-  static boolean dispatch(Instruction call, String origin) {
+  static boolean dispatch(Instruction call, String origin, Varnode address, Set<Varnode> classIds) {
     if (!is(call, "CALL")) return false;
     var load = call.getPrevious();
     if (!is(load, "MOV") || !call.getAddress().equals(load.getFallThrough())) return false;
@@ -84,7 +87,31 @@ final class DartX64Helpers implements DartThreadCalls.Helpers {
     var operands = call.getOpObjects(0);
     return (operands.length == 3 || operands.length == 4)
         && operands[0].equals(load.getRegister(0)) && operands[1] instanceof Register
-        && operands[2] instanceof Scalar scale && scale.getValue() == 8;
+        && operands[2] instanceof Scalar scale && scale.getValue() == 8
+        && indexedByClass(address, classIds, 0);
+  }
+
+  // Unlike ARM64's reserved GDT register, any Thread pointer could be the
+  // base here. Follow the scaled SSA index back to a proved tag extraction.
+  private static boolean indexedByClass(Varnode node, Set<Varnode> classIds, int depth) {
+    if (depth >= 8 || node.getDef() == null) return false;
+    var op = node.getDef();
+    return switch (op.getOpcode()) {
+      case PcodeOp.COPY, PcodeOp.CAST -> indexedByClass(op.getInput(0), classIds, depth + 1);
+      case PcodeOp.INT_ADD, PcodeOp.PTRSUB ->
+          indexedByClass(op.getInput(0), classIds, depth + 1)
+              || indexedByClass(op.getInput(1), classIds, depth + 1);
+      case PcodeOp.PTRADD -> scaledClass(op.getInput(1), op.getInput(2), classIds);
+      case PcodeOp.INT_MULT -> scaledClass(op.getInput(0), op.getInput(1), classIds);
+      default -> false;
+    };
+  }
+
+  private static boolean scaledClass(Varnode index, Varnode scale, Set<Varnode> classIds) {
+    if (!scale.isConstant() || scale.getOffset() != 8) return false;
+    var op = index.getDef();
+    if (op != null && op.getOpcode() == PcodeOp.INT_ZEXT) index = op.getInput(0);
+    return classIds.contains(index);
   }
 
   static long threadOffset(Instruction ins, int operand) {

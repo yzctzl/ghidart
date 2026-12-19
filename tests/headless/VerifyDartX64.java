@@ -1,5 +1,6 @@
 import ghidart.analysis.DartAbiAnalyzer;
 import ghidart.analysis.DartFunctionAnalyzer;
+import ghidart.analysis.DartValueAnalyzer;
 import ghidart.analysis.DartPoolReferences;
 import ghidart.importer.B4aFacts;
 import ghidart.target.DartTarget;
@@ -142,6 +143,16 @@ public class VerifyDartX64 extends GhidraScript {
     require(overrideName(0x1307) == null && "__dart_array_barrier".equals(overrideName(0x1310)),
         "reanalysis must withdraw only the unsupported contract");
     require(decompile(caller).contains(barrier.getName() + "("), "stale non-returning call");
+
+    // MOV ECX,3; MOV RAX,[THR+0x60]; CALL [RAX+RCX*8]. The slot
+    // happens to exist in the Dart dispatch table, but 3 is not a proved CID.
+    facts.add(record.add(32), "{\"kind\":\"DispatchCodeIndex\",\"index\":19,\"target\":\""
+        + mint.getEntryPoint() + "\"}");
+    var indexed = discover(0x1350, "554889e5b903000000498b4660ff14c85dc3");
+    require(new DartValueAnalyzer().analyzeFunction(p, indexed, monitor, log), log.toString());
+    var uses = DartValueAnalyzer.savedValues(p, indexed).uses();
+    require(uses.stream().noneMatch(u -> u.kind().equals("call-target") && u.origin() == null)
+        && !indexed.getCalledFunctions(monitor).contains(mint), "false dispatch: " + uses);
   }
 
   private String overrideName(long site) {

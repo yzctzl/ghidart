@@ -376,7 +376,8 @@ public final class DartSnapshotAnalyzer {
       Address data = symbol(program, "kDartVmSnapshotData");
       if (data == null) throw rejected; // Merged snapshots have no independent prefix.
       var envelope = DartSnapshotHeader.inspect(clusteredBytes(program, data), 0, true);
-      Supplier<List<String>> stubs = () -> DartEngineStubs.read(program.getExecutablePath(), envelope.snapshotHash);
+      Supplier<List<String>> stubs = () -> DartEngineStubs.read(
+          program.getExecutablePath(), envelope.snapshotHash, DartTarget.of(program));
       Snapshot selected = null;
       String meaning = null;
       for (var profile : DartVersionProfile.candidates(envelope)) {
@@ -428,7 +429,8 @@ public final class DartSnapshotAnalyzer {
     if (data == null) data = symbol(program, "kDartSnapshotData");
     if (data == null) return List.of();
     var envelope = DartSnapshotHeader.inspect(clusteredBytes(program, data), 0, false);
-    Supplier<List<String>> stubs = () -> DartEngineStubs.read(program.getExecutablePath(), envelope.snapshotHash);
+    Supplier<List<String>> stubs = () -> DartEngineStubs.read(
+        program.getExecutablePath(), envelope.snapshotHash, DartTarget.of(program));
     List<Snapshot> selected = null;
     String interpretation = null;
     var failures = new ArrayList<String>();

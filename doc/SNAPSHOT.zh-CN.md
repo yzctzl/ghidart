@@ -76,7 +76,7 @@ Code 是个容易读错的例子。编译器可以保留机器码，却省掉对
 
 分发表中重复的目标可以只写一次，后续条目也可以回引近期值。解码器把它们展开为 Code 索引。读完 Roots 后，游标应恰好停在头部声明的流末尾（在已观测到的 Dart 3.13.7 合并版 Shorebird 快照中，分发表末尾还会多出一个编码为 `0x80` 的零字节，解析器仅对该特定尾部放行）。后面的对齐填充和只读数据映像另算。[根布局配置](../src/main/resources/ghidart/snapshot-roots.json)
 
-遇到自定义引擎或 Shorebird 这类变体时，预定义符号或 Stub 的数量可能与标准 SDK 不同。解析器不会按固定下标硬套名字：对于预定义符号区，它借助紧随其后的 256 个连续单字符对象（`0x00`–`0xFF`）定位终点；对于合并快照中的 Stub 表，则沿 Code 引用一直读到 `true` / `false` / `null` 三个 API 句柄为止，再结合 Fill 阶段独立记下的 `LazyCompile` 和 `UnknownDartCode` 核对顺序。Stub 数量变化时，槽位会如实保留为编号；只有预定义符号数发生偏移时，解析器才会尝试读取同目录下 snapshot hash 匹配的 ARM64 `libflutter.so`，提取引擎自身的 Stub 名表完成对齐。[引擎 Stub 对齐](../src/main/java/ghidart/snapshot/DartEngineStubs.java)
+遇到自定义引擎或 Shorebird 这类变体时，预定义符号或 Stub 的数量可能与标准 SDK 不同。解析器不会按固定下标硬套名字：对于预定义符号区，它借助紧随其后的 256 个连续单字符对象（`0x00`–`0xFF`）定位终点；对于合并快照中的 Stub 表，则沿 Code 引用一直读到 `true` / `false` / `null` 三个 API 句柄为止，再结合 Fill 阶段独立记下的 `LazyCompile` 和 `UnknownDartCode` 核对顺序。Stub 数量变化时，槽位会如实保留为编号；只有预定义符号数发生偏移时，解析器才会尝试读取同目录下 架构和 snapshot hash 都匹配的 `libflutter.so`，提取引擎自身的 Stub 名表完成对齐。[引擎 Stub 对齐](../src/main/java/ghidart/snapshot/DartEngineStubs.java)
 
 ### 把 Code 换算成指令地址
 

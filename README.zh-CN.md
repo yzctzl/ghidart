@@ -25,7 +25,7 @@ export GHIDRA_INSTALL_DIR=/path/to/ghidra_12.2_PUBLIC
 
 ## 分析文件
 
-Android 通常只需 `libapp.so`。如果快照里的预定义符号数量发生变化，插件会尝试从同目录的配套 ARM64 `libflutter.so` 读取 Stub 表，核对变化后的根引用。
+Android 通常只需 `libapp.so`。如果快照里的预定义符号数量发生变化，插件会尝试从同目录的同架构 `libflutter.so` 读取 Stub 表，核对变化后的根引用。
 
 1. ELF 选择 **Dart AOT ELF**。Mach-O 使用 Ghidra 原生加载器，选择对应架构的切片。ARM64 使用 `AARCH64:LE:64:dart`，x64 使用 `x86:LE:64:dart`，编译器都选 `dart`。对已确认用 x23 作为独立堆基址的 Dart 2.13 时代样本，选 `dart-r23`。ELF 的快照标记经过修改时，可以在原生 ELF 加载器中手动选择 Dart 语言。
 2. 在 CodeBrowser 中打开程序，接受 Ghidra 的分析提示，保持 **Dart Program Analysis** 开启。它先读取快照对象和函数范围，再从匹配的 `b4a.json` 补充名称和布局。快照解码失败时仍可使用导出的边界。两者都无法提供边界时，插件先检查独立指令表，再对剩余的 Dart 代码做机器码分析。**Dart Native Stack** 和 **Dart Native References** 单独处理原生函数。在 **Dart → Analysis Status** 和 Console 查看结果。

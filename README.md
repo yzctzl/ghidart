@@ -31,7 +31,7 @@ An ordinary window reload can retain the stale Gradle import settings.
 
 ## Analyze a file
 
-On Android, `libapp.so` normally suffices. If the predefined symbol count changes, ghi-dart can check the shifted roots against a matching ARM64 `libflutter.so` in the same directory.
+On Android, `libapp.so` normally suffices. If the predefined symbol count changes, ghi-dart can check the shifted roots against a matching `libflutter.so` for the same CPU in the same directory.
 
 1. For ELF, select **Dart AOT ELF**. For Mach-O, use Ghidra's loader, select the
    matching slice and choose `AARCH64:LE:64:dart` for ARM64 or `x86:LE:64:dart`

@@ -7,12 +7,15 @@ import ghidra.program.model.address.AddressSpace;
 import ghidra.program.model.address.GenericAddressSpace;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 /** No database or SDK needed. Exercise both sides of independent format changes. */
 public class SnapshotLayoutTest {
   public static void main(String[] args) throws Exception {
+    enginePairing();
     try (var stream = SnapshotLayoutTest.class.getResourceAsStream("/ghidart/snapshot-roots.json");
          var reader = new InputStreamReader(stream, StandardCharsets.UTF_8)) {
       var layouts = JsonParser.parseReader(reader).getAsJsonObject().getAsJsonObject("layouts");
@@ -91,6 +94,28 @@ public class SnapshotLayoutTest {
     } catch (IOException expected) {
       require(expected.getMessage().contains("unaligned"), expected.getMessage());
     }
+  }
+
+  private static void enginePairing() {
+    var bytes = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN);
+    bytes.putInt(0x464c457f).put((byte) 2).put((byte) 1);
+    String hash = "a".repeat(32);
+    bytes.position(64).put(hash.getBytes(StandardCharsets.US_ASCII));
+    var names = List.of("JumpToFrame", "WriteBarrier", "AllocateArray",
+        "StackOverflowSharedWithFPURegs", "UnknownDartCode");
+    bytes.position(320);
+    for (int i = 0; i < names.size(); i++) {
+      int rela = 128 + 24 * i;
+      bytes.putLong(rela, 0x1000 + i * 16).putLong(rela + 8, 8).putLong(rela + 16, bytes.position());
+      bytes.put(names.get(i).getBytes(StandardCharsets.US_ASCII)).put((byte) 0);
+    }
+    bytes.putShort(18, (short) 62);
+    require(DartEngineStubs.decode(bytes.array(), hash, DartTarget.X64).equals(names), "x64 Rela");
+    require(DartEngineStubs.decode(bytes.array(), hash, DartTarget.ARM64).isEmpty(), "wrong CPU");
+    bytes.putShort(18, (short) 183);
+    require(DartEngineStubs.decode(bytes.array(), hash, DartTarget.ARM64).isEmpty(), "wrong Rela");
+    for (int i = 0; i < names.size(); i++) bytes.putLong(136 + 24 * i, 1027);
+    require(DartEngineStubs.decode(bytes.array(), hash, DartTarget.ARM64).equals(names), "ARM64 Rela");
   }
 
   private static void require(boolean ok, String subject) {

@@ -1,5 +1,6 @@
 package ghidart.snapshot;
 
+import ghidart.target.DartTarget;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -22,10 +23,10 @@ public class EngineRootsTest {
       var data = Arrays.copyOfRange(image, start, image.length);
       boolean vm = bytes.contains("_kDartVmSnapshotData");
       var header = DartSnapshotHeader.inspect(data, 0, vm);
-      var names = DartEngineStubs.read(file, header.snapshotHash);
+      var names = DartEngineStubs.read(file, header.snapshotHash, DartTarget.ARM64);
       if (names.isEmpty()) throw new AssertionError("engine not recognized " + file);
       for (String other : args) {
-        if (!other.equals(file) && !DartEngineStubs.read(other, header.snapshotHash).isEmpty())
+        if (!other.equals(file) && !DartEngineStubs.read(other, header.snapshotHash, DartTarget.ARM64).isEmpty())
           throw new AssertionError("unrelated engine accepted " + other);
       }
       var profile = DartVersionProfile.forVersion(vm ? "3.11.5" : "3.13.3");

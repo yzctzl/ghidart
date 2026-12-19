@@ -206,7 +206,7 @@ Dart 快照里 `Class`、`Function`、`Code` 互相循环引用，且按类分�
 
 - **预定义符号区用 256 个单字符对象锁死终点**：Dart 序列化预定义符号末尾固定跟着 ASCII `0x00..0xFF` 的 256 个单字符对象。`readSymbols` 沿字符串引用读到第一个非字符串对象停下，倒数 256 项逐一校验值等于 `0..255`，前面增删多少符号都不会错位。
 - **合并快照 Stub 表用三个已读 API 句柄锁死终点，再用 Fill 锚点复核顺序**：合并快照 Stub 表紧挨着 `true_api_handle`/`false_api_handle`/`null_api_handle`，而 `true_obj`/`false_obj`/`null_obj` 早在前面读出来了。`readMergedStubs` 沿 Code cluster 引用一直读到连续撞上 `(true_obj, false_obj, null_obj)` 三连击，精准切出边界，保住后面的 `global_object_pool` 和分发表。更狠的一条规则是：**就算 Stub 总数碰巧和官方 SDK 一样，也绝不盲信顺序**，必须核对 Fill 阶段独立记进 Code cluster 的 `LazyCompile` 和 `UnknownDartCode` 两个 `refId` 是否落在对应槽位；数量变了或锚点对不上，就老实留作 `stub[0]`、`stub[1]`…。
-- **仅当预定义符号真的漂移时，才读同目录 `libflutter.so` 校准**：`DartEngineStubs` 先用 `snapshotHash + "\0"` 精确配对同目录的 ARM64 `libflutter.so`，再自动识别引擎内的 `StubNames` 表（同时兼容新版 `uint32` 表内偏移 + 紧邻 C 字符串，和旧版 `R_AARCH64_RELATIVE` 重定位项），验证必含 `JumpToFrame`/`WriteBarrier`/`AllocateArray`/`StackOverflowSharedWithFPURegs` 且以 `UnknownDartCode` 结尾，再过 `LazyCompile`/`UnknownDartCode` 核对才绑定真实 Stub 名。
+- **仅当预定义符号真的漂移时，才读同目录 `libflutter.so` 校准**：`DartEngineStubs` 先用 `snapshotHash + "\0"` 精确配对同目录的同架构 `libflutter.so`，再自动识别引擎内的 `StubNames` 表（同时兼容新版 `uint32` 表内偏移 + 紧邻 C 字符串，和旧版的 `R_AARCH64_RELATIVE` 或 `R_X86_64_RELATIVE` 重定位项），验证必含 `JumpToFrame`/`WriteBarrier`/`AllocateArray`/`StackOverflowSharedWithFPURegs` 且以 `UnknownDartCode` 结尾，再过 `LazyCompile`/`UnknownDartCode` 核对才绑定真实 Stub 名。
 - **尾部 `0x80` 最小化放行**：只在“合并快照 + 存在分发表 + 恰好剩 1 字节且等于 `0x80`”时跳过，不放过任何其他多余字节。
 
 目前 Shorebird 的真实支持情况很明确：**ARM64 基线 `libapp.so`（分离 VM/Isolate 对，以及标准/变动 Stub 数的 Dart 3.13.7 合并快照）可以完整跑通 L2 解析、对象池、字符串与原生反编译；但热更下发的 `.vmcode` / 解释器补丁包本身暂未解析，也不会自动证明每个 Shorebird 自定义 runtime helper 的调用约定。**
@@ -402,7 +402,7 @@ return (ulong)ADJ(object_Frozen)->text_8 + (HBS << 0x20);
 项目地址：<https://github.com/yzctzl/ghidart>
 
 1. 从 Releases 下载对应 Ghidra 版本的 ZIP，在 Ghidra 中通过 **File → Install Extensions** 安装并重启。
-2. Android ELF 导入选 **Dart AOT ELF**（遇到自定义或 Shorebird 引擎提示预定义符号漂移时，把同版本 ARM64 `libflutter.so` 放同目录即可）；Mach-O 用原生加载器选 ARM64 slice，手动选语言 `AARCH64:LE:64:dart` 和编译器 `dart`（仅 Dart 2.13 时代 `x23` 堆基址老样本选 `dart-r23`）。
+2. Android ELF 导入选 **Dart AOT ELF**（遇到自定义或 Shorebird 引擎提示预定义符号漂移时，把同版本、同架构的 `libflutter.so` 放同目录即可）；Mach-O 用原生加载器选 ARM64 slice，手动选语言 `AARCH64:LE:64:dart` 和编译器 `dart`（仅 Dart 2.13 时代 `x23` 堆基址老样本选 `dart-r23`）。
 3. 在 CodeBrowser 打开程序，保持 **Dart Program Analysis** 开启（如有匹配的 `b4a.json` 可在 **Dart → Settings…** 指定，没有也没关系）。定位到目标函数打开 Decompiler 后，运行 **Dart → Analyze Functions…** 做按需 ABI 和值流恢复，配合 **Dart → Browse Dart Records** 查对象图与值链。
 
 如果手里有解析报错的版本安装包或者 `libapp.so` 和 `libflutter.so`、魔改引擎样本，或者遇到反编译把参数/字段推歪的案例，欢迎带样本下载链接、复现步骤和 Console 报错来提 Issue，一起把各个环节的边界越补越严实。

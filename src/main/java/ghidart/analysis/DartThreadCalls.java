@@ -72,29 +72,8 @@ final class DartThreadCalls {
       }
       // Body edits and instruction removal can hide old call sites from the
       // instruction iterator. Inspect our namespace facts before visiting code.
-      var space = ghidra.program.model.pcode.HighFunction.findOverrideSpace(caller);
-      if (space != null) {
-        var stale = new ArrayList<Address>();
-        var symbols = program.getSymbolTable().getSymbols(space);
-        while (symbols.hasNext()) {
-          monitor.checkCancelled();
-          var symbol = symbols.next();
-          Address address = symbol.getAddress();
-          String fingerprint = ownedFingerprint(generated, caller, address);
-          if (fingerprint == null) {
-            continue;
-          }
-          var signature = DartRuntimeCalls.callSignature(program, caller, address);
-          var instruction = program.getListing().getInstructionAt(address);
-          if (signature != null && fingerprint.equals(fingerprint(signature))
-              && (!callBody.contains(address) || instruction == null)) {
-            stale.add(address);
-          }
-        }
-        for (Address address : stale) {
-          clearContract(program, caller, address, generated);
-        }
-      }
+      removeOwned(program, caller, generated, (site, signature) ->
+          !callBody.contains(site) || program.getListing().getInstructionAt(site) == null);
       var instructions = program.getListing().getInstructions(callBody, true);
       while (instructions.hasNext()) {
         monitor.checkCancelled();
@@ -158,17 +137,7 @@ final class DartThreadCalls {
           }
           signature.setArguments(
               parameters.toArray(ghidra.program.model.data.ParameterDefinition[] ::new));
-          // writeOverride(clearold=true) deletes other functions' symbols at
-          // this address. Dart shared tails legitimately have several owners.
-          var namespace = ghidra.program.model.pcode.HighFunction.findCreateOverrideSpace(caller);
-          new ghidra.program.model.pcode.DataTypeSymbol(signature, "prt",
-              ghidra.program.model.pcode.HighFunctionDBUtil.AUTO_CAT).writeSymbol(
-                  program.getSymbolTable(), call.getAddress(), namespace,
-                  program.getDataTypeManager(), false);
-          var written = DartRuntimeCalls.callSignature(program, caller, call.getAddress());
-          if (written != null) {
-            saveFingerprint(generated, caller, call.getAddress(), fingerprint(written));
-          }
+          install(program, caller, call.getAddress(), signature);
           recovered++;
         } catch (ghidra.util.exception.InvalidInputException | ghidra.framework.store.LockException
             | org.xml.sax.SAXException | ghidra.xml.XmlParseException e) {
@@ -178,6 +147,52 @@ final class DartThreadCalls {
       }
     }
     return recovered;
+  }
+
+  static void install(Program program, Function caller, Address site,
+      ghidra.program.model.data.FunctionDefinitionDataType signature) throws InvalidInputException {
+    var generated = program.getUsrPropertyManager().getStringPropertyMap(HELPER_CALLS);
+    // writeOverride(clearold=true) deletes other functions' symbols at
+    // this address. Dart shared tails legitimately have several owners.
+    var namespace = ghidra.program.model.pcode.HighFunction.findCreateOverrideSpace(caller);
+    new ghidra.program.model.pcode.DataTypeSymbol(signature, "prt",
+        ghidra.program.model.pcode.HighFunctionDBUtil.AUTO_CAT).writeSymbol(
+            program.getSymbolTable(), site, namespace,
+            program.getDataTypeManager(), false);
+    var written = DartRuntimeCalls.callSignature(program, caller, site);
+    if (written != null) {
+      saveFingerprint(generated, caller, site, fingerprint(written));
+    }
+  }
+
+  // Dispatch contracts depend on the caller's SSA. Withdraw them along
+  // with value facts, even if the next run skips the ABI pass.
+  static void clearDispatch(Program program, Function caller) {
+    var generated = program.getUsrPropertyManager().getStringPropertyMap(HELPER_CALLS);
+    if (generated == null) return;
+    var convention = program.getCompilerSpec().getDefaultCallingConvention().getName();
+    removeOwned(program, caller, generated, (site, signature) ->
+        convention.equals(signature.getCallingConventionName()));
+  }
+
+  private static void removeOwned(Program program, Function caller,
+      ghidra.program.model.util.StringPropertyMap generated,
+      java.util.function.BiPredicate<Address, ghidra.program.model.listing.FunctionSignature> stale) {
+    var space = ghidra.program.model.pcode.HighFunction.findOverrideSpace(caller);
+    if (space == null) return;
+    var sites = new java.util.HashSet<Address>();
+    for (var symbol : program.getSymbolTable().getSymbols(space)) {
+      var site = symbol.getAddress();
+      if (ownedFingerprint(generated, caller, site) != null) sites.add(site);
+    }
+    for (var site : sites) {
+      discardShadowedContract(program, caller, site, generated);
+      var signature = DartRuntimeCalls.callSignature(program, caller, site);
+      if (signature != null && stale.test(site, signature)
+          && fingerprint(signature).equals(ownedFingerprint(generated, caller, site))) {
+        clearContract(program, caller, site, generated);
+      }
+    }
   }
 
   /** A shared tail has one instruction address but several caller namespaces.
@@ -283,12 +298,7 @@ final class DartThreadCalls {
       symbol.delete();
     }
     saveFingerprint(generated, caller, address, null);
-    boolean automatic = caller.getSignatureSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)
-        && caller.getReturn().getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS);
-    for (var parameter : caller.getParameters()) {
-      automatic &= parameter.getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS);
-    }
-    if (automatic) {
+    if (DartAbiAnalyzer.automatic(caller)) {
       caller.setSignatureSource(SourceType.DEFAULT);
       try {
         caller.setReturnType(ghidra.program.model.data.DataType.DEFAULT, SourceType.DEFAULT);

@@ -163,7 +163,11 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 例如 `create(flag).fetch(arg).text`，如果 `create` 的两条分支分别从对象池取出 `One` 和 `Two`，我们就知道该用哪两个类 ID 查表。仅知道它们都实现了 `Source` 还不够，别的类也可以实现这个接口。先看 `DartObjectUses.returnedObject` 能否解释每一条返回路径，再看 `bindClassIds` 识别到的对象头读取。这里只给提取出的类 ID 赋值，对象头里其余的位仍然未知。后面的下标运算交给 `DartSsaValues`，所以编译器换了表里存放方法的位置，计算过程也会跟着变。
 
-找到两个 `fetch` 之后，还剩一个问题。它们返回的对象上，同一个偏移是否都指向 `text`？在 **Analyze Functions** 中，`DartValueAnalyzer.dispatchReader` 会按需反编译候选方法，单个调用者最多追加 8 个目标，只跟一层。`DartObjectUses.dispatchResult` 检查各自的返回值。两边都返回 `Box` 时，`DartFunctionFacts.name` 可以从调用指令开始把返回寄存器单独定义为 `Box`，这样调用前的 `One` 或 `Two` 不会被一起改成 `Box`。如果方法都找到了，但有一边的返回值还无法解释，交叉引用仍然有效，伪代码会保留原始偏移。跟踪这两种结果可以从 [VerifyDartObjectChain.verifyDispatch](../tests/headless/VerifyDartObjectChain.java) 开始。
+有时候找到了两个 `fetch`，反编译窗口里却只看到一对空括号。比如 `holder.source.fetch(flag)`，两个实现都只检查 `flag`，根本用不到 `this`。单独反编译它们时，Ghidra 能看到的第一个参数在 `w2`。如果把它当成第一个位置参数，调用者就会把 `x1` 中的接收者错当成 `flag`。更麻烦的是，当调用者收到 `flag` 后直接传下去，漏掉这一次读取，连调用者自己的参数表里也看不到它了。
+
+`DartDispatchCalls.commonInputs` 把这两件事分开判断。快照保留的实例方法标志说明这里需要接收者。其余参数看每个实现实际读取的寄存器，再用当前调用约定检查这些位置能否连续排出来。两个实现都读 `w2`，就可以让 Ghidra 在这个调用点按 `x1, w2` 重新分析调用者。此时我们只知道它读了低 32 位，单凭这一点还不能把参数写成 `bool`。如果目标有分歧，或者用户已指定调用原型，就保留原来的调用。这个判断只影响调用点，两个实现的签名仍然各自独立。
+
+找到两个 `fetch` 之后，还剩一个问题。它们返回的对象上，同一个偏移是否都指向 `text`？在 **Analyze Functions** 中，[DartDispatchCalls](../src/main/java/ghidart/analysis/DartDispatchCalls.java) 会按需反编译候选方法，单个调用者最多追加 8 个目标，只跟一层。`DartObjectUses.dispatchResult` 检查各自的返回值。两边都返回 `Box` 时，`DartFunctionFacts.name` 可以从调用指令开始把返回寄存器单独定义为 `Box`，这样调用前的 `One` 或 `Two` 不会被一起改成 `Box`。如果方法都找到了，但有一边的返回值还无法解释，交叉引用仍然有效，伪代码会保留原始偏移。跟踪这两种结果可以从 [VerifyDartObjectChain.verifyDispatch](../tests/headless/VerifyDartObjectChain.java) 开始。
 
 手里只有机器码时，还能用 [DartMemoryShapes](../src/main/java/ghidart/analysis/DartMemoryShapes.java) 查看某个参数上已观察到的字节偏移。先确认 ABI 已恢复该参数，再查为什么访问被接纳或拒绝。这里生成的结构用于阅读这些内存访问，无法由偏移推回原始类名。
 

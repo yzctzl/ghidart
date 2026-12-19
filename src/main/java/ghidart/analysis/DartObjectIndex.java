@@ -36,6 +36,9 @@ final class DartObjectIndex {
   private final Map<Address, Address> strings = new HashMap<>();
   private final Map<Address, Address> exportedPoolClasses = new HashMap<>();
   record Receiver(Address owner, int parameters, boolean stackOnly, int optional) {}
+  // A stripped signature can lose the parameter count while the function
+  // kind and instance flag still establish a managed method entry.
+  private final Set<Address> methods = new HashSet<>();
   private final Map<Address, Receiver> receivers = new HashMap<>();
   private final Set<Address> conflictingReceivers = new HashSet<>();
 
@@ -178,6 +181,7 @@ final class DartObjectIndex {
     // DedupInstructions shares one Code between unrelated Function declarations.
     // Code.owner is only a representative; all aliases must agree on a receiver
     // contract before a shared physical entry acquires an implementation layout.
+    var nonMethods = new HashSet<Address>();
     for (var entry : functionFacts.entrySet()) {
       monitor.checkCancelled();
       Address identity = entry.getKey();
@@ -200,6 +204,9 @@ final class DartObjectIndex {
       for (var ref : DartObjectGraph.from(program, identity)) {
         Address target = ref.getToAddress();
         if (program.getFunctionManager().getFunctionAt(target) == null) continue;
+        if (info.get("hasThis").getAsBoolean() && role.equals("RegularFunction")) {
+          index.methods.add(target);
+        } else nonMethods.add(target);
         if (receiver == null) {
           index.conflictingReceivers.add(target);
         } else {
@@ -208,6 +215,7 @@ final class DartObjectIndex {
         }
       }
     }
+    index.methods.removeAll(nonMethods);
     index.conflictingAllocations.forEach(index.allocations::remove);
     index.conflictingReceivers.forEach(index.receivers::remove);
 
@@ -275,6 +283,7 @@ final class DartObjectIndex {
   ClassInfo layout(Address type) { return classes.get(type); }
   Address allocation(Address site) { return allocations.get(site); }
   Address nativeClass(String path) { return nativeClasses.get(path); }
+  boolean instanceMethod(Address entry) { return methods.contains(entry); }
   Receiver receiver(Address entry) { return receivers.get(entry); }
   InstanceFact instance(Address identity) { return instanceFacts.get(identity); }
   Address instanceType(Address identity) { return instances.get(identity); }

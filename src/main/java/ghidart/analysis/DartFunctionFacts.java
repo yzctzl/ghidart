@@ -143,6 +143,7 @@ final class DartFunctionFacts implements AutoCloseable {
   static void invalidate(Program program, Function function) {
     // Generated types and locals must both be gone before ABI recovery.
     DartTypeContracts.restore(function);
+    DartThreadCalls.clearDispatch(program, function);
     clear(program, function);
   }
 

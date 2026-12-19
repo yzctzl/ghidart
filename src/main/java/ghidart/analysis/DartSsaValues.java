@@ -42,6 +42,13 @@ final class DartSsaValues {
 
   private final Dispatch tables;
 
+  boolean dispatchLoad(Varnode target) throws CancelledException {
+    var load = target.getDef();
+    if (load == null || load.getOpcode() != PcodeOp.LOAD) return false;
+    var addresses = read(load.getInput(1));
+    return !addresses.isEmpty() && addresses.stream().allMatch(t -> "GDT".equals(t.origin()));
+  }
+
   DartSsaValues(Program program, Function function, TaskMonitor monitor) {
     this(program, function, monitor, null);
   }

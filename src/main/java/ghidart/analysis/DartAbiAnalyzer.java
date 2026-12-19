@@ -207,12 +207,7 @@ public final class DartAbiAnalyzer {
     // native recovery may revise it. Preserve imported/user signatures completely.
     for (Function function : bottomUp) {
       monitor.checkCancelled();
-      boolean automatic = function.getSignatureSource() == SourceType.ANALYSIS
-          && function.getReturn().getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS);
-      for (Parameter parameter : function.getParameters()) {
-        automatic &= parameter.getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS);
-      }
-      if (automatic) {
+      if (function.getSignatureSource() == SourceType.ANALYSIS && automatic(function)) {
         function.setSignatureSource(SourceType.DEFAULT);
         if (!function.getReturnType().isEquivalent(ghidra.program.model.data.VoidDataType.dataType)) {
           try {
@@ -273,6 +268,16 @@ public final class DartAbiAnalyzer {
     }
     log.appendMsg(getName(), "Native parameter recovery completed; " + recovered
         + " managed return contracts recovered. User/imported signatures were preserved.");
+    return true;
+  }
+
+  // A user may have edited only one parameter or the return type.
+  static boolean automatic(Function function) {
+    if (function.getSignatureSource().isHigherPriorityThan(SourceType.ANALYSIS)
+        || function.getReturn().getSource().isHigherPriorityThan(SourceType.ANALYSIS)) return false;
+    for (var parameter : function.getParameters()) {
+      if (parameter.getSource().isHigherPriorityThan(SourceType.ANALYSIS)) return false;
+    }
     return true;
   }
 

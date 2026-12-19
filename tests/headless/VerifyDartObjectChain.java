@@ -172,6 +172,7 @@ public class VerifyDartObjectChain extends GhidraScript {
     analyze(caller);
     req(decompile(caller).contains("->child"), "repeat analysis lost the common field");
     verifyNestedDispatch(record);
+    verifyDispatchInputs(record);
     DartObjectGraph.unlink(p, a(0x2200), record.add(64), RefType.READ);
     DartObjectGraph.link(p, a(0x2200), record.add(72), RefType.READ);
     analyze(caller);
@@ -186,6 +187,66 @@ public class VerifyDartObjectChain extends GhidraScript {
     req(targets(caller) == 0 && !hasField(caller), "one missing slot cannot prove a singleton");
     req(java.util.Arrays.stream(p.getReferenceManager().getReferencesFrom(a(0x231c)))
         .noneMatch(ref -> ref.getReferenceType().isCall()), "stale computed call survived");
+  }
+
+  // Both implementations ignore this and read only w2. The caller passes
+  // w2 straight through; without a call contract it disappears from C.
+  void verifyDispatchInputs(Address record) throws Exception {
+    var facts = p.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    var caller = fn(0x2500, "forward_flag", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "cbz x1,0x2514", "ldr x1,[x27,#16]", "b 0x2518", "ldr x1,[x27,#24]",
+        "ldur x0,[x1,#-1]", "ubfx x0,x0,#12,#20", "ldr x30,[x21,x0,LSL #3]",
+        "blr x30", "ldp x29,x30,[x15],#16", "ret");
+    var site = a(0x2524);
+    var original = List.of(facts.getString(record.add(80)), facts.getString(record.add(88)));
+    for (int i = 0; i < 2; i++) {
+      int entry = 0x2600 + i * 256;
+      fn(entry, "flag_" + i, "tbnz w2,#4,0x" + Integer.toHexString(entry + 12),
+          "ldr x0,[x27,#16]", "ret", "ldr x0,[x27,#24]", "ret");
+      DartObjectGraph.link(p, a(0x250c + i * 8), record.add(64 + i * 8), RefType.READ);
+      var method = record.add(128 + i * 8);
+      facts.add(method, """
+          {"functionInfo":{"refId":%d,"ownerRefId":100,"signatureRefId":0,
+           "hasThis":true,"role":"RegularFunction"}}""".formatted(116 + i));
+      DartObjectGraph.link(p, method, a(entry), RefType.DATA);
+      facts.add(record.add(80 + i * 8), original.get(i).replace(
+          a(0x2100 + i * 256).toString(), a(entry).toString()));
+    }
+    for (int pass = 0; pass < 2; pass++) {
+      analyze(caller);
+      var code = decompile(caller);
+      req(caller.getParameterCount() == 2 && code.contains("param_2)"), "lost live flag: " + code);
+      req(DartValueAnalyzer.savedValues(p, caller).calls().stream().anyMatch(
+          c -> c.site().equals(site.toString()) && c.input() == 1 && c.width() == 4), "stale call inputs");
+    }
+    fn(0x2800, "other_flag", "tbnz w3,#4,0x280c", "ldr x0,[x27,#16]", "ret",
+        "ldr x0,[x27,#24]", "ret");
+    DartObjectGraph.link(p, record.add(136), a(0x2800), RefType.DATA);
+    String second = facts.getString(record.add(88));
+    facts.add(record.add(88), second.replace(a(0x2700).toString(), a(0x2800).toString()));
+    analyze(caller);
+    req(targets(caller) == 2, "lost targets when argument registers disagree");
+    req(caller.getParameterCount() == 1, "disagreeing targets kept stale flag: " + decompile(caller));
+    facts.add(record.add(88), second);
+    analyze(caller);
+    var manual = new ghidra.program.model.data.FunctionDefinitionDataType("manual", p.getDataTypeManager());
+    manual.setCallingConvention("__dart");
+    manual.setReturnType(DoubleDataType.dataType);
+    ghidra.program.model.pcode.HighFunctionDBUtil.writeOverride(caller, site, manual);
+    analyze(caller);
+    int remaining = 0;
+    var space = ghidra.program.model.pcode.HighFunction.findOverrideSpace(caller);
+    for (var symbol : p.getSymbolTable().getSymbols(site)) {
+      if (!symbol.getParentNamespace().equals(space)) continue;
+      var override = ghidra.program.model.pcode.HighFunctionDBUtil.readOverride(symbol);
+      if (override == null) continue;
+      remaining++;
+      var signature = (ghidra.program.model.listing.FunctionSignature) override.getDataType();
+      req(signature.getReturnType().isEquivalent(DoubleDataType.dataType), "manual return overwritten");
+    }
+    req(remaining == 1, "manual dispatch prototype lost or duplicated");
+    facts.add(record.add(80), original.get(0));
+    facts.add(record.add(88), original.get(1));
   }
 
   void verifyNestedDispatch(Address record) throws Exception {

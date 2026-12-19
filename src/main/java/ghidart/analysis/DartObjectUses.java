@@ -293,16 +293,6 @@ final class DartObjectUses {
     return common == null ? null : common.at(1, width == 4);
   }
 
-  private boolean hasCallOverride(Function caller, Address site) {
-    var space = HighFunction.findOverrideSpace(caller);
-    if (space == null) return false;
-    for (var symbol : program.getSymbolTable().getSymbols(space)) {
-      if (symbol.getAddress().equals(site)
-          && ghidra.program.model.pcode.HighFunctionDBUtil.readOverride(symbol) != null) return true;
-    }
-    return false;
-  }
-
   // SDK UntaggedObject::ClassIdTag occupies the high bits of the low
   // header word. The load must start at offset zero of an exact object.
   // Supply just this leaf to the ordinary SSA evaluator: selector bias,
@@ -351,15 +341,11 @@ final class DartObjectUses {
     return common;
   }
 
-  @FunctionalInterface
-  interface Callee {
-    HighFunction decompile(Address entry) throws CancelledException;
-  }
-
-  private void collectResults(Values values, Map<Address, Set<Address>> calls, Callee callee,
+  private void collectResults(Values values, Map<Address, Set<Address>> calls, DartDispatchCalls callee,
       TaskMonitor monitor) throws CancelledException {
     var targets = new HashMap<Address, ObjectValue>();
     for (var call : calls.entrySet()) {
+      if (!callee.accepts(call.getKey())) continue;
       ObjectValue common = null;
       for (var entry : call.getValue()) {
         if (!targets.containsKey(entry)) {
@@ -376,7 +362,7 @@ final class DartObjectUses {
   }
 
   Result collect(Function function, HighFunction high, Map<Address, Set<Address>> calls,
-      Callee callee, TaskMonitor monitor) throws CancelledException {
+      DartDispatchCalls callee, TaskMonitor monitor) throws CancelledException {
     var uses = new ArrayList<ObjectUse>();
     var names = new IdentityHashMap<Varnode, String>();
     var values = new Values();
@@ -590,13 +576,12 @@ final class DartObjectUses {
             case PcodeOp.CALLIND -> {
               var site = op.getSeqnum().getTarget();
               if (cache.dispatchResults.containsKey(site) && DartFunctionFacts.indirectResult(node)
-                  && wordResult.getFirstVarnode().getAddress().equals(node.getAddress())
-                  && !hasCallOverride(high.getFunction(), site))
+                  && wordResult.getFirstVarnode().getAddress().equals(node.getAddress()))
                 result = cache.dispatchResults.get(site);
             }
             case PcodeOp.CALL -> {
               if (node.getSize() != 8) break;
-              if (hasCallOverride(high.getFunction(), op.getSeqnum().getTarget())) break;
+              if (DartRuntimeCalls.hasOverride(program, high.getFunction(), op.getSeqnum().getTarget())) break;
               Address target = op.getInput(0).getAddress();
               Address type = index.allocation(target);
               var callee = program.getFunctionManager().getFunctionAt(target);

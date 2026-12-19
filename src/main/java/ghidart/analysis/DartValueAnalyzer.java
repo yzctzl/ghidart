@@ -321,7 +321,10 @@ public final class DartValueAnalyzer {
 
   private boolean analyzeSelected(Program program, AddressSetView entries, DartDispatchTable tables,
       boolean interactive, TaskMonitor monitor, MessageLog log) throws CancelledException {
-    var objects = new DartObjectUses(program, DartObjectIndex.read(program, monitor));
+    var index = DartObjectIndex.read(program, monitor);
+    var objects = new DartObjectUses(program, index);
+    boolean refineCalls = interactive && recoverAbi
+        && !DartOptions.functionOptions(program).getBoolean(DartOptions.MEMORY_OPTION, false);
     var decompiler = ssaDecompiler();
     int functions = 0;
     int uses = 0;
@@ -386,12 +389,23 @@ public final class DartValueAnalyzer {
             continue;
           }
           monitor.setMessage(current + ": collecting SSA uses");
-          var values = new DartSsaValues(program, function, monitor, tables::dispatchTarget);
-          objects.bindClassIds(result.getHighFunction(), values, tables.classIdBits(), monitor);
-          var facts = collect(program, function, result.getHighFunction(), monitor, values);
+          var high = result.getHighFunction();
+          var dispatch = interactive
+              ? new DartDispatchCalls(function, decompiler, timeoutSeconds, monitor) : null;
+          var pass = analyzeCalls(program, high, objects, tables, monitor);
+          if (refineCalls && dispatch.recover(high, pass.values(), pass.facts().targets(), index, log)) {
+            high = dispatch.reanalyze();
+            if (high != null) pass = analyzeCalls(program, high, objects, tables, monitor);
+            if (high == null || !dispatch.stable(pass.facts().targets())) {
+              DartThreadCalls.clearDispatch(program, function);
+              log.appendMsg(getName(), "Unstable dispatch inputs at " + function.getEntryPoint());
+              failed++;
+              continue;
+            }
+          }
+          var facts = pass.facts();
           monitor.setMessage(current + ": saving references and names");
-          var semantics = objects.collect(function, result.getHighFunction(), facts.targets(),
-              interactive ? dispatchReader(program, decompiler, monitor) : null, monitor);
+          var semantics = objects.collect(function, high, facts.targets(), dispatch, monitor);
           var semanticLinks = new ArrayList<>(facts.links());
           for (var use : semantics.uses()) {
             semanticLinks.add(new Link(use.site(), use.declaration(), "declaration"));
@@ -408,7 +422,6 @@ public final class DartValueAnalyzer {
               throw new IllegalStateException("Cannot publish indirect THR access", e);
             }
           }
-          var high = result.getHighFunction();
           try (var writer = new DartFunctionFacts(program, function)) {
             links += writer.link(semanticLinks);
             semantics.publishNames(writer);
@@ -443,25 +456,14 @@ public final class DartValueAnalyzer {
     return true;
   }
 
-  // Only the selected function may request additional dispatch bodies.
-  // Read one level, with a shared budget across all its indirect calls.
-  private DartObjectUses.Callee dispatchReader(Program program, DecompInterface decompiler,
-      TaskMonitor monitor) {
-    return new DartObjectUses.Callee() {
-      int remaining = ALTERNATIVES;
-      final long deadline = System.nanoTime() + 30_000_000_000L;
+  private record Pass(DartSsaValues values, Facts facts) {}
 
-      public HighFunction decompile(Address entry) throws CancelledException {
-        var target = program.getFunctionManager().getFunctionAt(entry);
-        if (target == null || target.isExternal() || target.isThunk() || target.hasNoReturn()
-            || DartFunctionAnalyzer.incomplete(target) || remaining-- <= 0) return null;
-        long seconds = (deadline - System.nanoTime()) / 1_000_000_000L;
-        if (seconds <= 0) return null;
-        var result = decompiler.decompileFunction(target, (int) Math.min(timeoutSeconds, seconds), monitor);
-        monitor.checkCancelled();
-        return result.decompileCompleted() ? result.getHighFunction() : null;
-      }
-    };
+  private static Pass analyzeCalls(Program program, HighFunction high, DartObjectUses objects,
+      DartDispatchTable tables, TaskMonitor monitor) throws CancelledException {
+    var function = high.getFunction();
+    var values = new DartSsaValues(program, function, monitor, tables::dispatchTarget);
+    objects.bindClassIds(high, values, tables.classIdBits(), monitor);
+    return new Pass(values, collect(program, function, high, monitor, values));
   }
 
   private static Facts collect(Program program, Function function, HighFunction high,
@@ -651,13 +653,7 @@ public final class DartValueAnalyzer {
     // A call-site override has its own formal storage; do not bind it to the
     // function's ordinary contract merely because a native XREF names it.
     var caller = program.getFunctionManager().getFunctionContaining(op.getSeqnum().getTarget());
-    if (caller != null) {
-      var space = HighFunction.findOverrideSpace(caller);
-      if (space != null) for (var symbol : program.getSymbolTable().getSymbols(space)) {
-        if (symbol.getAddress().equals(op.getSeqnum().getTarget())
-            && ghidra.program.model.pcode.HighFunctionDBUtil.readOverride(symbol) != null) return null;
-      }
-    }
+    if (caller != null && DartRuntimeCalls.hasOverride(program, caller, op.getSeqnum().getTarget())) return null;
     var targets = new LinkedHashSet<Address>();
     if (op.getOpcode() == PcodeOp.CALL) targets.add(op.getInput(0).getAddress());
     else {

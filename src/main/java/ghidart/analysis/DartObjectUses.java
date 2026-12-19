@@ -54,10 +54,10 @@ final class DartObjectUses {
   // carry kHeapObjectTag=1; adding an encoded field displacement removes it.
   // An implementation owner proves which fields exist, but a subclass can
   // dispatch elsewhere. Only allocations and concrete objects prove a CID.
-  private record ObjectValue(Set<Address> candidates, long displacement, Address instance,
+  private record ObjectValue(Set<Address> candidates, long displacement, Set<Address> instances,
       boolean compressed, boolean exact) {
     ObjectValue(Address type, Address instance, boolean exact) {
-      this(Set.of(type), 1, instance, false, exact);
+      this(Set.of(type), 1, instance == null ? Set.of() : Set.of(instance), false, exact);
     }
 
     Address type() {
@@ -65,7 +65,7 @@ final class DartObjectUses {
     }
 
     ObjectValue at(long offset, boolean narrow) {
-      return new ObjectValue(candidates, offset, instance, narrow, exact);
+      return new ObjectValue(candidates, offset, instances, narrow, exact);
     }
 
     // The same join applies to SSA merges, multiple returns and saved PHIs.
@@ -75,12 +75,18 @@ final class DartObjectUses {
       var types = new HashSet<>(candidates);
       types.addAll(other.candidates);
       if (types.size() > 4) return null;
-      var common = java.util.Objects.equals(instance, other.instance) ? instance : null;
-      return new ObjectValue(Set.copyOf(types), displacement, common, compressed, exact && other.exact);
+      // A missing identity on either path rules out reading a constant field.
+      Set<Address> objects = Set.of();
+      if (!instances.isEmpty() && !other.instances.isEmpty()) {
+        var union = new HashSet<>(instances);
+        union.addAll(other.instances);
+        if (union.size() <= DartSsaValues.ALTERNATIVES) objects = Set.copyOf(union);
+      }
+      return new ObjectValue(Set.copyOf(types), displacement, objects, compressed, exact && other.exact);
     }
   }
 
-  private static final ObjectValue CYCLE = new ObjectValue(Set.of(), 0, null, false, false);
+  private static final ObjectValue CYCLE = new ObjectValue(Set.of(), 0, Set.of(), false, false);
   private static final class Values extends IdentityHashMap<Varnode, ObjectValue> {
     final Map<Address, ObjectValue> dispatchResults = new HashMap<>();
     boolean cyclic;
@@ -259,6 +265,34 @@ final class DartObjectUses {
     return pool == null ? null : new ObjectValue(pool.type(), pool.instance(), true);
   }
 
+  /** Follow every immutable alternative at the same physical offset. A
+   * mutable instance or an unboxed slot invalidates the whole lookup. */
+  private Set<Address> fieldTargets(ObjectValue base, int width) {
+    if (base.compressed || base.instances.isEmpty()) return Set.of();
+    var targets = new HashSet<Address>();
+    for (var address : base.instances) {
+      var instance = index.instance(address);
+      if (instance == null || !instance.isImmutable()
+          || index.layout(instance.type()).word() != width) return Set.of();
+      var slot = instance.slots().get(base.displacement);
+      if (slot == null || slot.targetAddress() == null || slot.unboxed() != null) return Set.of();
+      targets.add(slot.targetAddress());
+    }
+    return targets;
+  }
+
+  private ObjectValue fieldValue(ObjectValue base, int width) {
+    ObjectValue common = null;
+    for (var target : fieldTargets(base, width)) {
+      var type = index.instanceType(target);
+      if (type == null) return null;
+      var object = new ObjectValue(type, index.immutable(target) ? target : null, true);
+      common = common == null ? object : common.merge(object);
+      if (common == null) return null;
+    }
+    return common == null ? null : common.at(1, width == 4);
+  }
+
   private boolean hasCallOverride(Function caller, Address site) {
     var space = HighFunction.findOverrideSpace(caller);
     if (space == null) return false;
@@ -364,17 +398,11 @@ final class DartObjectUses {
           uses.add(new ObjectUse(site.toString(), kind, commonField.toString(), ""));
           if (op.getOpcode() == PcodeOp.LOAD) {
             names.put(op.getOutput(), "field_" + name(commonField));
-            if (object.instance != null) {
-              var fact = index.instance(object.instance);
-              if (fact != null && fact.isImmutable()) {
-                var slot = fact.slots().get(object.displacement);
-                if (slot != null && slot.targetAddress() != null) {
-                  Address payload = index.characters(slot.targetAddress());
-                  if (payload != null) {
-                    uses.add(new ObjectUse(site.toString(), "string-read", payload.toString(), ""));
-                  }
-                }
-              }
+            var targets = fieldTargets(object, width);
+            if (targets.size() == 1) {
+              var payload = index.characters(targets.iterator().next());
+              if (payload != null)
+                uses.add(new ObjectUse(site.toString(), "string-read", payload.toString(), ""));
             }
           }
         }
@@ -557,21 +585,7 @@ final class DartObjectUses {
 
               // 2. Field load on immutable instance
               var base = value(op.getInput(1), high, cache, active, depth + 1, monitor);
-              if (base != null && base != CYCLE && base.instance != null
-                  && !base.compressed && base.type() != null && index.layout(base.type()).word() == node.getSize()) {
-                var fact = index.instance(base.instance);
-                if (fact != null && fact.isImmutable()) {
-                  var slot = fact.slots().get(base.displacement);
-                  if (slot != null && slot.targetAddress() != null) {
-                    Address targetType = index.instanceType(slot.targetAddress());
-                    if (targetType != null) {
-                      boolean targetImm = index.immutable(slot.targetAddress());
-                      result = new ObjectValue(Set.of(targetType), 1,
-                          targetImm ? slot.targetAddress() : null, node.getSize() == 4, true);
-                    }
-                  }
-                }
-              }
+              if (base != null) result = fieldValue(base, node.getSize());
             }
             case PcodeOp.CALLIND -> {
               var site = op.getSeqnum().getTarget();

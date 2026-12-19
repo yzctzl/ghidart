@@ -171,6 +171,7 @@ public class VerifyDartObjectChain extends GhidraScript {
     req(decompile(caller).contains("->child"), "native C lost the common field");
     analyze(caller);
     req(decompile(caller).contains("->child"), "repeat analysis lost the common field");
+    verifyNestedDispatch(record);
     DartObjectGraph.unlink(p, a(0x2200), record.add(64), RefType.READ);
     DartObjectGraph.link(p, a(0x2200), record.add(72), RefType.READ);
     analyze(caller);
@@ -185,6 +186,30 @@ public class VerifyDartObjectChain extends GhidraScript {
     req(targets(caller) == 0 && !hasField(caller), "one missing slot cannot prove a singleton");
     req(java.util.Arrays.stream(p.getReferenceManager().getReferencesFrom(a(0x231c)))
         .noneMatch(ref -> ref.getReferenceType().isCall()), "stale computed call survived");
+  }
+
+  void verifyNestedDispatch(Address record) throws Exception {
+    var facts = p.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    var nested = fn(0x2400, "nested", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "cbz x1,0x2414", "ldr x0,[x27,#32]", "b 0x2418", "ldr x0,[x27,#40]",
+        "ldur x1,[x0,#7]", "ldur x0,[x1,#-1]", "ubfx x0,x0,#12,#20",
+        "ldr x30,[x21,x0,LSL #3]", "blr x30", "ldur x0,[x0,#7]", "ldp x29,x30,[x15],#16", "ret");
+    for (int i = 0; i < 2; i++) {
+      var holder = record.add(96 + i * 8);
+      var slot = record.add(112 + i * 8);
+      facts.add(holder, """
+          {"serialized":{"refId":%d,"cid":100},"immutable":true,
+           "instanceSlots":[{"byteOffset":8,"targetRef":%d}]}""".formatted(112 + i, 106 + i));
+      facts.add(slot, facts.getString(record.add(64)));
+      DartObjectGraph.link(p, slot, holder, RefType.DATA);
+      DartObjectGraph.link(p, a(0x240c + i * 8), slot, RefType.READ);
+    }
+    analyze(nested);
+    req(targets(nested) == 2, "merged holders lost a receiver");
+    var second = record.add(104);
+    facts.add(second, facts.getString(second).replace("true", "false"));
+    analyze(nested);
+    req(targets(nested) == 0, "mutable branch was folded as a constant");
   }
 
   String decompile(Function caller) throws Exception {

@@ -97,7 +97,7 @@ public final class DartAbiAnalyzer {
   /** Prepare a small caller neighbourhood for interactive analysis, not the whole App.
    * Ghidra's dependency builder orders only the supplied entries; it does not
    * include their callees. Unprepared callees otherwise lose live call inputs.
-   * Existing contracts are reused. Limits are reported, never called complete.
+   * Refresh our provisional callees, preserving independently analyzed functions.
    */
   public static AddressSet localCallGraph(Program program, Function root,
       TaskMonitor monitor, MessageLog log) throws CancelledException {
@@ -112,8 +112,8 @@ public final class DartAbiAnalyzer {
         monitor.checkCancelled();
         for (var callee : caller.getCalledFunctions(monitor)) {
           if (!callee.isExternal() && !callee.isThunk()
-              && callee.getSignatureSource() == SourceType.DEFAULT
-              && !entries.contains(callee.getEntryPoint())) {
+              && !entries.contains(callee.getEntryPoint()) && automatic(callee)
+              && DartFunctionFacts.needsPreparation(program, callee)) {
             next.put(callee.getEntryPoint(), callee);
           }
         }
@@ -133,7 +133,7 @@ public final class DartAbiAnalyzer {
     log.appendMsg("Dart ABI", "Interactive scope: " + entries.getNumAddresses()
         + " functions, up to " + depthLimit + " callee levels. "
         + (bounded ? "Unprepared callees remain outside this scope; select them for deeper analysis."
-            : "Known callee contracts are reused."));
+            : "Full callee analyses and explicit signatures are preserved."));
     return entries;
   }
 

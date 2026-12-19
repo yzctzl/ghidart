@@ -1,3 +1,4 @@
+import ghidart.analysis.DartAbiAnalyzer;
 import ghidart.analysis.DartValueAnalyzer;
 import ghidart.snapshot.DartObjectGraph;
 import ghidart.target.DartTarget;
@@ -125,6 +126,7 @@ public class VerifyDartObjectChain extends GhidraScript {
           "compressed bits were treated as full pointer without HBS");
       verifyDispatch(record);
       verifyStrippedGetter(record, getter);
+      verifyRefreshScope(root, forward);
       println("DART_COMPRESSED_FIELD_PASS low32 store/read preserves compression; requires actual "
               + "HBS restoration");
       println("DART_OBJECT_CHAIN_PASS " + compiler + " allocation -> framed return summary -> field; store/read "
@@ -316,6 +318,26 @@ public class VerifyDartObjectChain extends GhidraScript {
   boolean hasField(Function caller) {
     return DartValueAnalyzer.objectUses(p, caller).stream().anyMatch(
         x -> x.kind().equals("field-read") && x.site().equals("00002320"));
+  }
+
+  void verifyRefreshScope(Function root, Function callee) throws Exception {
+    var log = new ghidra.app.util.importer.MessageLog();
+    var entry = callee.getEntryPoint();
+    req(DartValueAnalyzer.savedValues(p, callee).status() == DartValueAnalyzer.ValueStatus.SUMMARY,
+        "expected a provisional callee");
+    req(DartAbiAnalyzer.localCallGraph(p, root, monitor, log).contains(entry),
+        "reanalysis reused a provisional callee");
+    var prior = callee.getSignatureSource();
+    callee.setSignatureSource(SourceType.USER_DEFINED);
+    req(!DartAbiAnalyzer.localCallGraph(p, root, monitor, log).contains(entry),
+        "reanalysis scheduled a user signature");
+    callee.setSignatureSource(prior);
+    analyze(callee);
+    req(!DartAbiAnalyzer.localCallGraph(p, root, monitor, log).contains(entry),
+        "reanalysis scheduled an independently analyzed callee");
+    analyze(root);
+    req(DartValueAnalyzer.savedValues(p, callee).status() == DartValueAnalyzer.ValueStatus.FULL,
+        "reanalysis lost the full callee result");
   }
 
   void analyze(Function f) throws Exception {

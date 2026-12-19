@@ -65,6 +65,19 @@ final class DartFunctionFacts implements AutoCloseable {
     return json == null ? List.of() : List.of(JSON.fromJson(json, ObjectUse[].class));
   }
 
+  // Only a full pass owns object uses and native presentation. A summary
+  // can be rebuilt with its caller; do not invalidate a separately analyzed
+  // callee or a prototype supplied by another analyzer.
+  static boolean needsPreparation(Program program, Function function) {
+    var manager = program.getUsrPropertyManager();
+    var facts = manager.getStringPropertyMap(PROPERTY);
+    var full = manager.getStringPropertyMap(OBJECT_USES);
+    var entry = function.getEntryPoint();
+    if (full != null && full.hasProperty(entry)) return false;
+    return function.getSignatureSource() == SourceType.DEFAULT
+        || (facts != null && facts.hasProperty(entry));
+  }
+
   static SavedValues values(Program program, Function function) {
     var row = read(program, function);
     if (row == null) return new SavedValues(List.of(), List.of(), List.of(), List.of(), ValueStatus.NONE);

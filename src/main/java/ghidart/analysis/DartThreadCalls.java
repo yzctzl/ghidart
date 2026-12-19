@@ -123,7 +123,7 @@ final class DartThreadCalls {
             var effect = callee == null ? null : frameEffect(program, callee);
             updateFrameFixup(program, callee, effect);
             targets.put(target, effect == null ? sharedAt(program, target, monitor)
-                : new Contract(effect.init() ? "__dart_call_init" : "__dart_call_suspend",
+                : new Contract(effect.convention(),
                     effect.typed() ? List.of("x0", "x1") : List.of("x0"), true, false, 0));
           }
           contract = targets.get(target);
@@ -149,6 +149,7 @@ final class DartThreadCalls {
         }
         String name = contract.name();
         if (owned && name.equals(existing.getCallingConventionName())
+            && contract.inputs().size() == existing.getArguments().length
             && contract.noReturn() == existing.hasNoReturn()) {
           continue;
         }
@@ -403,7 +404,14 @@ final class DartThreadCalls {
     return xml.append("</unaffected></prototype>").toString();
   }
 
-  record FrameEffect(long slot, boolean init, boolean typed) {}
+  record FrameEffect(long slot, boolean init, boolean typed) {
+    // Compiler models are global to the program. Both Await stubs may be
+    // present, and older databases can bind either shape to __dart_call_suspend.
+    String convention() {
+      if (init) return "__dart_call_init";
+      return typed ? "__dart_call_suspend_typed" : "__dart_call_suspend_value";
+    }
+  }
 
   /** Identify caller-frame writes independently of THR offsets and heap layout.
    * Init is a complete straight-line helper. Suspend also has the frame-size

@@ -53,6 +53,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
       require(!ghidart.analysis.DartStartupAnalyzer.hasResults(p), "unexpected initial facts");
       verifyTarget();
       verifyFallback();
+      verifySuspendCalls();
       var target = fn(0x1800, "real_target", "mov x0,x1", "ret");
       target.setReturn(ghidra.program.model.data.Undefined8DataType.dataType,
           new ghidra.program.model.listing.VariableStorage(p, p.getRegister("x0")),
@@ -212,6 +213,56 @@ public class VerifyDartTaskFlow extends GhidraScript {
       p.endTransaction(tx, false);
       p.release(this);
     }
+  }
+
+  // GenerateAwaitStub and GenerateAwaitWithTypeCheckStub both save the
+  // caller frame. Only the latter also takes SuspendStubABI::kTypeArgsReg.
+  private void verifySuspendCalls() throws Exception {
+    var calls = new AddressSet();
+    for (int i = 0; i < 2; i++) {
+      long helper = 0x2100 + i * 0x100;
+      fn(helper, "suspend_" + i, "ldur x3,[x29,#-8]", "mov x2,x29", "sub x2,x2,x15",
+          "stp x29,x30,[x15,#-16]!", "mov x29,x15", i == 0 ? "nop" : "str x1,[x15,#-8]!",
+          "ldr x1,[x29]", "stur x3,[x1,#-8]", "nop", "nop", "mov x15,x29",
+          "ldp x29,x30,[x15],#16", "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+      var caller = fn(0x2300 + i * 0x100, "await_" + i, "stp x29,x30,[x15,#-16]!",
+          "mov x29,x15", "bl 0x" + Long.toHexString(helper), "ldp x29,x30,[x15],#16", "ret");
+      calls.add(caller.getEntryPoint());
+    }
+    var log = new MessageLog();
+    var abi = new ghidart.analysis.DartAbiAnalyzer();
+    for (int pass = 0; pass < 2; pass++) {
+      require(abi.added(p, calls, monitor, log), log.toString());
+      for (int i = 0; i < 2; i++) {
+        int found = 0;
+        for (var symbol : p.getSymbolTable().getSymbols(a(0x2308 + i * 0x100))) {
+          var override = ghidra.program.model.pcode.HighFunctionDBUtil.readOverride(symbol);
+          if (override == null) continue;
+          var signature = (ghidra.program.model.listing.FunctionSignature) override.getDataType();
+          require(signature.getArguments().length == 1 + i, "wrong suspend arity");
+          found++;
+        }
+        require(found == 1, "suspend variant " + i + " has " + found + " contracts: " + log);
+      }
+    }
+
+    var site = a(0x2308);
+    var caller = p.getFunctionManager().getFunctionAt(a(0x2300));
+    var manual = new ghidra.program.model.data.FunctionDefinitionDataType(
+        "manual", p.getDataTypeManager());
+    manual.setReturnType(ghidra.program.model.data.IntegerDataType.dataType);
+    ghidra.program.model.pcode.HighFunctionDBUtil.writeOverride(caller, site, manual);
+    require(abi.added(p, calls, monitor, log), log.toString());
+    int found = 0;
+    for (var symbol : p.getSymbolTable().getSymbols(site)) {
+      var override = ghidra.program.model.pcode.HighFunctionDBUtil.readOverride(symbol);
+      if (override == null) continue;
+      var signature = (ghidra.program.model.listing.FunctionSignature) override.getDataType();
+      require(signature.getArguments().length == 0 && signature.getReturnType().getLength() == 4,
+          "user override replaced during reanalysis");
+      found++;
+    }
+    require(found == 1, "lost manual override");
   }
 
   // Only a bounded instruction image is available. Its header and adjacent

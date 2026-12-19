@@ -8,6 +8,8 @@ It needs no Dart SDK, b4a export or downloaded app.
 
 | What changed | Gradle task | Test code | Inputs |
 | --- | --- | --- | --- |
+| Extension contents and language dependencies | `verifyExtension` | [Build](../build.gradle) | Built ZIP and language declarations, in `check` |
+| SDK class IDs, deferred code and entry offsets | `testSnapshotLayouts` | [Layout checks](offline/SnapshotLayoutTest.java) | Synthetic, in `check` |
 | Image identity, slice offsets, entry roles or invalid ranges | `testCodeIndex` | [CodeIndexTest](offline/CodeIndexTest.java) | Synthetic, in `check` via `test` |
 | Analysis lifecycle, dispatch, field access or literals | `integrationTest` | [Task flow](headless/VerifyDartTaskFlow.java), [object chain](headless/VerifyDartObjectChain.java) | Synthetic, in `check` |
 | Binary and b4a pairing | `verifySamples` | [VerifyB4a](offline/VerifyB4a.java) | Sample directories |

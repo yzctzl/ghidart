@@ -1,5 +1,6 @@
 package ghidart.snapshot;
 
+import ghidart.target.DartTarget;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -73,15 +74,15 @@ public final class DartInstructionsTable {
     stubRanges = slots.stream().filter(r -> r.isStub).toList();
   }
 
-  public DartInstructionsTable withInstructionLimit(long limit) throws IOException {
+  public DartInstructionsTable withInstructionLimit(long limit, DartTarget target) throws IOException {
     for (var entry : entries) {
-      if (entry.pcOffset() <= 0 || (entry.pcOffset() & 3) != 0 || entry.pcOffset() >= limit) {
+      if (entry.pcOffset() <= 0 || !target.aligned(entry.pcOffset()) || entry.pcOffset() >= limit) {
         throw new IOException(String.format(
             "instruction table slot %d offset 0x%x outside aligned image payload [0, 0x%x)",
             entry.slot(), entry.pcOffset(), limit));
       }
     }
-    if ((limit & 3) != 0) throw new IOException("unaligned instruction image end");
+    if (!target.aligned(limit)) throw new IOException("unaligned instruction image end");
     return new DartInstructionsTable(entries, firstEntryWithCode, limit);
   }
 
@@ -161,7 +162,7 @@ public final class DartInstructionsTable {
   /** The first PC independently identifies the section alignment. Choosing the
    * wrong alignment also moves the last endpoint, even if every PC is in bounds. */
   static DartInstructionsTable independent(byte[] data, DartSnapshotHeader header,
-      byte[] text) throws IOException {
+      byte[] text, DartTarget target) throws IOException {
     var profile = header.profile;
     var table = parse(data, header, profile, true);
     long start = payloadStart(text, 0, profile);
@@ -169,7 +170,7 @@ public final class DartInstructionsTable {
     if (table.length == 0 || start < 0 || table.entries.getFirst().pcOffset() != start) {
       throw new IOException("instruction table does not start at the text payload");
     }
-    return table.withInstructionLimit(end);
+    return table.withInstructionLimit(end, target);
   }
 
   private static long payloadStart(byte[] bytes, int offset, DartVersionProfile profile)

@@ -1,5 +1,6 @@
 package ghidart.snapshot;
 
+import ghidart.target.DartTarget;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
@@ -62,6 +63,23 @@ public final class DartVersionProfile {
   }
 
   public final DataLayout dataLayout;
+
+  /** SDK Instructions entry offsets are codegen properties. The independent
+   * instruction-table fallback additionally checks the machine prefix. */
+  public record EntryLayout(DartTarget target, int monomorphic, int normal) {
+    long normalOffset(long payloadInfo) {
+      return (payloadInfo & 1) == 0 ? 0 : normal;
+    }
+  }
+
+  static final EntryLayout ARM64_SHORT = new EntryLayout(DartTarget.ARM64, 8, 20);
+  private final EntryLayout arm64Entries;
+
+  public EntryLayout entries(DartTarget target) {
+    return switch (target) {
+      case ARM64 -> arm64Entries;
+    };
+  }
 
   public int aotKind() {
     return preCanonicalSplit || codeFormat() == CodeFormat.MERGED_TABLE ? 2 : 3;
@@ -134,6 +152,7 @@ public final class DartVersionProfile {
     this.typeClassIdShift = b.typeClassIdShift;
     this.fieldSharedBit = b.fieldSharedBit;
     this.dataLayout = b.dataLayout;
+    this.arm64Entries = b.arm64Entries;
     this.oldPoolFormat = b.oldPoolFormat;
     this.poolTypeSwapped = b.poolTypeSwapped;
     this.oldStringFormat = b.oldStringFormat;
@@ -197,6 +216,7 @@ public final class DartVersionProfile {
     b.typeClassIdShift = this.typeClassIdShift;
     b.fieldSharedBit = this.fieldSharedBit;
     b.dataLayout = this.dataLayout;
+    b.arm64Entries = this.arm64Entries;
     b.oldPoolFormat = this.oldPoolFormat;
     b.poolTypeSwapped = this.poolTypeSwapped;
     b.oldStringFormat = this.oldStringFormat;
@@ -241,7 +261,7 @@ public final class DartVersionProfile {
     boolean supported = true;
     int headerFields = 5;
     TagStyle tagStyle = TagStyle.OBJECT_HEADER;
-    DartClassId.Table cids = DartClassId.CIDS_V3_9;
+    DartClassId.Table cids;
     boolean compressedPointers = true;
     boolean fillRefUnsigned = false;
     boolean preV32Format = false;
@@ -251,6 +271,7 @@ public final class DartVersionProfile {
     int typeClassIdShift = 4;
     int fieldSharedBit = -1;
     DataLayout dataLayout;
+    EntryLayout arm64Entries = ARM64_SHORT;
     boolean oldPoolFormat = false;
     boolean poolTypeSwapped = false;
     boolean oldStringFormat = false;
@@ -345,6 +366,9 @@ public final class DartVersionProfile {
     KNOWN_HASHES.put("0451907c2eaa8467e848c0067bfe8ed4", "3.13.3");
 
     initProfiles();
+    for (String version : DartClassId.versions()) {
+      if (!PROFILES.containsKey(version)) throw new IllegalStateException("Unused CID layout " + version);
+    }
   }
 
   private static void initProfiles() {
@@ -355,7 +379,6 @@ public final class DartVersionProfile {
     // SDK 2.10.0: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
     layout.headerFields = 4;
     layout.tagStyle = TagStyle.CID_INT32;
-    layout.cids = DartClassId.CIDS_V2_10;
     layout.compressedPointers = false;
     layout.fillRefUnsigned = true;
     layout.preV32Format = true;
@@ -385,7 +408,6 @@ public final class DartVersionProfile {
 
     // SDK 2.12.0: vm/clustered_snapshot.cc.
     layout.headerFields = 5;
-    layout.cids = DartClassId.CIDS_V2_12;
     layout.splitCanonical = true;
     layout.preCanonicalSplit = false;
     layout.classNumRefs = 15;
@@ -413,13 +435,11 @@ public final class DartVersionProfile {
     // num_bracket_expressions leaves RegExp's pointer range in 2.13.
     layout.regExpNumRefs = 10;
     layout.unitPoolPatches = true;
-    layout.cids = DartClassId.CIDS_V2_13;
     layout.serializedCanonicalSets = true;
     register("2.13.0", layout);
 
     // SDK 2.14.0: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
     layout.tagStyle = TagStyle.CID_SHIFT_1;
-    layout.cids = DartClassId.CIDS_V2_14;
     layout.compressedPointers = true;
     layout.splitCanonical = false;
     layout.classNumRefs = 13;
@@ -436,7 +456,6 @@ public final class DartVersionProfile {
     register("2.14.0", layout);
 
     // SDK 2.15.0: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
-    layout.cids = DartClassId.CIDS_V2_15;
     // StringSerializationCluster already combines width and length in 2.15.
     layout.oldStringFormat = false;
     layout.typeNumRefs = 3;
@@ -445,37 +464,32 @@ public final class DartVersionProfile {
 
     // SDK 2.16.0: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
     layout.headerFields = 6;
-    layout.cids = DartClassId.CIDS_V2_16;
     layout.codeNumRefs = 6;
     layout.codeTextOffsetDelta = false;
     layout.codeEncoding = CodeFormat.INSTRUCTIONS_TABLE;
     register("2.16.0", layout);
 
     // SDK 2.17.6: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
-    layout.cids = DartClassId.CIDS_V2_17;
     register("2.17.6", layout);
 
     // SDK 2.18.0: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
     layout.headerFields = 5;
-    layout.cids = DartClassId.CIDS_V2_18;
     layout.fillRefUnsigned = false;
     register("2.18.0", layout);
 
     // SDK 2.19.0: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
-    layout.cids = DartClassId.CIDS_V2_19;
     layout.oldTypeScalars = false;
     layout.dataLayout = new DataLayout(64, 20);
+    layout.arm64Entries = new EntryLayout(DartTarget.ARM64, 8, 24);
     register("2.19.0", layout);
 
     // SDK 3.0.5: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
-    layout.cids = DartClassId.CIDS_V3_0;
     layout.typeParamByteScalars = false;
     // ContextScope::VariableDesc adds kernel_offset; type/value share a union slot.
     layout.contextScopeVariableRefs = 9;
     register("3.0.5", layout);
 
     // SDK 3.1.0: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
-    layout.cids = DartClassId.CIDS_V3_1;
     layout.hasTypeParamClassId = false;
     register("3.1.0", layout);
 
@@ -493,7 +507,6 @@ public final class DartVersionProfile {
 
     // SDK 3.4.3: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
     layout.tagStyle = TagStyle.OBJECT_HEADER;
-    layout.cids = DartClassId.CIDS_V3_4;
     // External-string RegExp entries are no longer serialized.
     layout.regExpNumRefs = 6;
     register("3.4.3", layout);
@@ -508,7 +521,6 @@ public final class DartVersionProfile {
     register("3.5.0", layout);
 
     // SDK 3.6.2: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
-    layout.cids = DartClassId.CIDS_V3_6;
     register("3.6.2", layout);
 
     // SDK 3.7.0: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
@@ -518,7 +530,6 @@ public final class DartVersionProfile {
     register("3.8.1", layout);
 
     // SDK 3.9.2: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
-    layout.cids = DartClassId.CIDS_V3_9;
     register("3.9.2", layout);
 
     // SDK 3.10.7: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
@@ -536,12 +547,10 @@ public final class DartVersionProfile {
     register("3.12.0", layout);
 
     // SDK 3.13.3: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
-    layout.cids = DartClassId.CIDS_V3_13;
     layout.codeEncoding = CodeFormat.MERGED_TABLE;
     register("3.13.3", layout);
 
     // SDK 3.14.2: new LocalVarDescriptor CID; merged Code framing is unchanged.
-    layout.cids = DartClassId.CIDS_V3_14;
     // Code::CanBeDeoptimizedBit shifts AliveBit and DiscardedBit in object.h.
     layout.codeDiscardedBit = 4;
     register("3.14.2", layout);
@@ -549,6 +558,8 @@ public final class DartVersionProfile {
 
   private static void register(String version, Builder layout) {
     layout.dartVersion = version;
+    layout.cids = DartClassId.forVersion(version, layout.cids);
+    if (layout.cids == null) throw new IllegalStateException("Missing initial CID layout " + version);
     PROFILES.put(version, layout.build());
   }
 

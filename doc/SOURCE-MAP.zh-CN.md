@@ -102,7 +102,7 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 | 问题 | 对应源码和要核对的中间结果 |
 | --- | --- |
-| 快照起点、特征或格式候选不对 | [DartSnapshotHeader](../src/main/java/ghidart/snapshot/DartSnapshotHeader.java) 读头、特征和流范围；[DartVersionProfile](../src/main/java/ghidart/snapshot/DartVersionProfile.java) 集中实际格式差异；[DartClassId](../src/main/java/ghidart/snapshot/DartClassId.java) 解释该格式里的 CID。先确定这些，才能判断后续字段和长度应当怎么读。 |
+| 快照起点、特征或格式候选不对 | [DartSnapshotHeader](../src/main/java/ghidart/snapshot/DartSnapshotHeader.java) 读头、特征和流范围；[DartVersionProfile](../src/main/java/ghidart/snapshot/DartVersionProfile.java) 集中实际格式差异；[DartClassId](../src/main/java/ghidart/snapshot/DartClassId.java) 从[编号表](../src/main/resources/ghidart/class-ids.txt)读取该版本的 CID。每列从表头标注的版本开始生效，直到下一次重编号。0 表示该版本没有这个类。先确定这些，才能判断后续字段和长度应当怎么读。 |
 | Alloc、Fill 或 Roots 卡住 | [DartStream](../src/main/java/ghidart/snapshot/DartStream.java) 实现定宽与变长数、引用和游标操作；[DartClusterParser](../src/main/java/ghidart/snapshot/DartClusterParser.java) 决定何时读取这些值。先判断是底层读数错误，还是某种对象的字段顺序不匹配。根的布局见 [snapshot-roots.json](../src/main/resources/ghidart/snapshot-roots.json)，因为根在流中的位置有含义，表项错位会让全局池或运行时角色指向错误对象。 |
 | Stub 只有编号，或运行时函数名错位 | [DartEngineStubs](../src/main/java/ghidart/snapshot/DartEngineStubs.java) 仅在预定义符号数量改变时才从同目录的 ARM64 `libflutter.so` 读取旧版重定位表或新版相对偏移表。正常解析遇到不同长度的 Stub 表会保留编号，单凭编号不能认定函数角色。快照 hash 用于排除不匹配的引擎。先核对表长与 Roots 的 Code 引用数，再对合并快照核对 Fill 里的 LazyCompile 和 UnknownDartCode。若预定义符号数量改变，DartClusterParser 会用连续的 256 个单字符对象确认符号区终点。两侧对齐后，DartSnapshotSymbols 和 DartStubContracts 才能沿同一份根引用找到函数。 |
 | 单独打开按需加载的文件失败 | [DartLoadingUnits](../src/main/java/ghidart/snapshot/DartLoadingUnits.java) 查找并读取父单元，再把父引用表交给当前解析。先核对父链和程序身份，因为子文件中的引用号可以指向祖先。 |
@@ -141,7 +141,7 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 按默认设置运行函数分析时，先在 [DartAbiAnalyzer](../src/main/java/ghidart/analysis/DartAbiAnalyzer.java) 的 `prepareSelection` 设断点。这里会把一部分还没有原型的被调用函数纳入分析，让反编译器知道调用会用到哪些参数。脚本直接调用 `added` 时只处理传入范围。如果菜单和脚本结果不同，先比较它们实际分析了哪些函数。
 
-遇到 `Dart: incomplete CFG`，先回查函数体和控制流。范围正确时，检查手工或导入的原型是否已生效。自动推断会先用 [DartThreadCalls](../src/main/java/ghidart/analysis/DartThreadCalls.java) 和 RuntimeEntry 识别器补充辅助调用的约定，再调用 Ghidra 的 `DecompilerParameterIdCmd`，最后根据函数返回路径补上托管返回值的位置。
+遇到 `Dart: incomplete CFG`，先回查函数体和控制流。范围正确时，检查手工或导入的原型是否已生效。自动推断会先用 [DartThreadCalls](../src/main/java/ghidart/analysis/DartThreadCalls.java) 和 RuntimeEntry 识别器补充辅助调用的约定，再调用 Ghidra 的 `DecompilerParameterIdCmd`，最后根据函数返回路径补上托管返回值的位置。比如调用后写了 x1，x0 里的单个返回值还在，但 x0、x1 组成的双返回值就不完整了。`ReturnContracts` 向当前编译器规格查询三种返回位置，再检查每条路径上写过哪些字节。只有完整的整数返回位置才会用来传播 Dart 对象。
 
 如果多出来的参数恰好出现在进入 VM 的调用之后，查 [DartRuntimeCalls.recover](../src/main/java/ghidart/analysis/DartRuntimeCalls.java) 识别到的 Thread 访问、参数准备和栈对象。[DartPcodeInjectLibrary](../src/main/java/ghidart/analysis/DartPcodeInjectLibrary.java) 的 `RuntimeStub.getPcode` 只有在调用点设有对应的原生调用约定时才会展开运行时行为，否则保留普通调用。即使知道一个辅助例程会保存哪些寄存器，也未必能从文件中读出 THR 槽在进程里的地址。
 

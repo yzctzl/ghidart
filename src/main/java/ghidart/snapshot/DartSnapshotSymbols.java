@@ -99,13 +99,12 @@ final class DartSnapshotSymbols {
     var scopedFunctions = new HashSet<Address>();
     for (var code : objects.codes) {
       monitor.checkCancelled();
-      if (code.clusterIndex < 0) continue;
+      var function = snapshot.codeTarget(code).map(program.getFunctionManager()::getFunctionAt).orElse(null);
+      if (function == null) continue;
       // UnknownDartCode may have a synthetic <optimized_out> Function owner.
       // Its runtime role is more specific than that placeholder.
       var declaration = "Stub".equals(objects.ownerKindByCodeSlot.get(code.clusterIndex))
           ? null : objects.named(code.ownerRef);
-      var function = program.getFunctionManager().getFunctionAt(snapshot.codeTarget(code));
-      if (function == null) continue;
       String old = function.getName();
       SourceType source = function.getSymbol().getSource();
       if (source == SourceType.USER_DEFINED || source == SourceType.IMPORTED) continue;
@@ -198,8 +197,7 @@ final class DartSnapshotSymbols {
     // from executable entries. Clicking an identity still exposes its retained fields.
     for (var code : objects.codes) {
       monitor.checkCancelled();
-      if (code.clusterIndex < 0) continue;
-      var function = program.getFunctionManager().getFunctionAt(snapshot.codeTarget(code));
+      var function = snapshot.codeTarget(code).map(program.getFunctionManager()::getFunctionAt).orElse(null);
       if (function == null) continue;
       DartObjectGraph.name(program, identity(code.refId), "Code " + function.getName(true));
       var declaration = objects.named(code.ownerRef);

@@ -114,6 +114,38 @@ tasks.named('buildExtension') {
         'data/languages/AARCH64dart.*', 'data/languages/AARCH64dart-r23.cspec'
 }
 
+// Check the shipped artifact against the source language declarations.
+tasks.register('verifyExtension') {
+    group = 'verification'
+    dependsOn tasks.named('buildExtension')
+    doLast {
+        def archive = tasks.named('buildExtension').get().archiveFile.get().asFile
+        new java.util.zip.ZipFile(archive).withCloseable { zip ->
+            def required = ['extension.properties', 'Module.manifest', 'lib/ghidart.jar']
+            fileTree(languageDir).matching { include '*.ldefs' }.each { file ->
+                required << "data/languages/${file.name}"
+                new groovy.xml.XmlParser(false, false).parse(file).language.each { lang ->
+                    def assets = [lang.@slafile, lang.@processorspec, lang.@manualindexfile]
+                    assets += lang.compiler.collect { it.@spec }
+                    assets += lang.external_name.findAll {
+                        it.@tool == 'DWARF.register.mapping.file'
+                    }.collect { it.@name }
+                    assets.findAll().each { asset ->
+                        required << new URI("data/languages/${asset}").normalize().toString()
+                    }
+                }
+            }
+            required.each { path ->
+                if (!zip.getEntry("ghidart/${path}")) throw new GradleException("Missing ${path} in extension")
+            }
+            zip.entries().each { entry ->
+                if (entry.name.tokenize('/').any { it in ['local', 'samples', 'tests'] || it.startsWith('.') })
+                    throw new GradleException("Unexpected workspace file in extension: ${entry.name}")
+            }
+        }
+    }
+}
+
 // Replace files atomically: an already-running JVM may still hold the old JAR.
 // Overwriting that JAR in place breaks its lazy class loading.
 tasks.register('installExtension') {
@@ -181,6 +213,7 @@ def offline = { suite, entry, summary ->
         mainClass = entry
     }
 }
+offline('testSnapshotLayouts', 'ghidart.snapshot.SnapshotLayoutTest', 'Check SDK class IDs and code entry rules.')
 offline('testCodeIndex', 'CodeIndexTest', 'Check b4a image identity and code ranges on synthetic inputs.')
 offline('verifySamples', 'VerifyB4a', 'Check local b4a exports against their original binaries.').configure {
     maxHeapSize = '512m'
@@ -209,5 +242,5 @@ offline('engineTest', 'ghidart.snapshot.EngineRootsTest', 'Check paired Flutter 
     }
 }
 
-tasks.named('test') { dependsOn 'testCodeIndex' }
-tasks.named('check') { dependsOn 'integrationTest' }
+tasks.named('test') { dependsOn 'testCodeIndex', 'testSnapshotLayouts' }
+tasks.named('check') { dependsOn 'integrationTest', 'verifyExtension' }

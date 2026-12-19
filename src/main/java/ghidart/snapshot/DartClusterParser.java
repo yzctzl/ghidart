@@ -1369,23 +1369,12 @@ public final class DartClusterParser {
   private static RootData readRoots(byte[] data, DartStream s, DartSnapshotHeader header,
       DartVersionProfile profile, List<ClusterMeta> clusters, List<CodeEntry> codes,
       Result vmResult, Supplier<List<String>> engineStubs, List<ParsedString> strings) throws IOException {
-    com.google.gson.JsonObject layout;
-    com.google.gson.JsonArray names;
-    com.google.gson.JsonArray basePrefix;
-    com.google.gson.JsonArray baseSuffix;
-    try (var input = DartClusterParser.class.getResourceAsStream("/ghidart/snapshot-roots.json")) {
-      if (input == null) throw new IOException("missing SDK root descriptors");
-      var layouts = com.google.gson.JsonParser.parseReader(
-          new java.io.InputStreamReader(input, StandardCharsets.UTF_8)).getAsJsonObject();
-      layout = layouts.getAsJsonObject("layouts").getAsJsonObject(profile.dartVersion);
-      if (layout == null) return null;
-      String group = layout.get(header.isVm ? "vm" : "program").getAsString();
-      names = layouts.getAsJsonObject("groups").getAsJsonArray(group);
-      basePrefix = layouts.getAsJsonObject("groups").getAsJsonArray(
-          layout.get("basePrefix").getAsString());
-      baseSuffix = layouts.getAsJsonObject("groups").getAsJsonArray(
-          layout.get("baseSuffix").getAsString());
-    }
+    var layout = SdkLayouts.ALL.getAsJsonObject("layouts").getAsJsonObject(profile.dartVersion);
+    if (layout == null) return null;
+    var groups = SdkLayouts.ALL.getAsJsonObject("groups");
+    var names = groups.getAsJsonArray(layout.get(header.isVm ? "vm" : "program").getAsString());
+    var basePrefix = groups.getAsJsonArray(layout.get("basePrefix").getAsString());
+    var baseSuffix = groups.getAsJsonArray(layout.get("baseSuffix").getAsString());
     var refs = new java.util.LinkedHashMap<String, Integer>();
     var baseIdentities = new java.util.LinkedHashMap<String, Integer>();
     boolean merged = !header.isVm
@@ -1704,129 +1693,33 @@ public final class DartClusterParser {
   }
 
   public static AllocKind classifyAlloc(int cid, DartClassId.Table ct) {
-    if (ct.isString(cid)) {
-      return AllocKind.STRING;
-    }
-    if (cid == ct.mint) {
-      return AllocKind.MINT;
-    }
-    if (cid == ct.doubleCid
-        || cid == ct.float32x4
-        || cid == ct.int32x4
-        || cid == ct.float64x2) {
-      return AllocKind.SIMPLE;
-    }
-    if (cid == ct.array || cid == ct.immutableArray) {
-      return AllocKind.ARRAY;
-    }
-    if (ct.weakArray != 0 && cid == ct.weakArray) {
-      return AllocKind.WEAK_ARRAY;
-    }
-    if (cid == ct.typeArguments) {
-      return AllocKind.TYPE_ARGUMENTS;
-    }
-    if (cid == ct.type
-        || (ct.functionType != 0 && cid == ct.functionType)
-        || cid == ct.typeParameter
-        || (ct.recordType != 0 && cid == ct.recordType)) {
+    // Zero denotes an absent class in older tables. Never compare it with
+    // optional CIDs. User classes all use the Instance allocation encoding.
+    if (cid <= 0) return AllocKind.UNKNOWN;
+    if (cid >= ct.numPredefinedCids || cid == ct.instance) return AllocKind.INSTANCE;
+    if (ct.isString(cid)) return AllocKind.STRING;
+    if (cid == ct.mint) return AllocKind.MINT;
+    if (cid == ct.array || cid == ct.immutableArray) return AllocKind.ARRAY;
+    if (cid == ct.weakArray) return AllocKind.WEAK_ARRAY;
+    if (cid == ct.typeArguments) return AllocKind.TYPE_ARGUMENTS;
+    if (cid == ct.type || cid == ct.functionType || cid == ct.typeParameter || cid == ct.recordType)
       return AllocKind.CANONICAL_SET;
-    }
-    if (cid == ct.clazz) {
-      return AllocKind.CLASS;
-    }
-    if (cid == ct.code) {
-      return AllocKind.CODE;
-    }
-    if (cid == ct.objectPool) {
-      return AllocKind.OBJECT_POOL;
-    }
-    if (cid == ct.pcDescriptors || cid == ct.codeSourceMap || cid == ct.compressedStackMaps) {
+    if (cid == ct.clazz) return AllocKind.CLASS;
+    if (cid == ct.code) return AllocKind.CODE;
+    if (cid == ct.objectPool) return AllocKind.OBJECT_POOL;
+    if (cid == ct.pcDescriptors || cid == ct.codeSourceMap || cid == ct.compressedStackMaps)
       return AllocKind.RODATA;
-    }
-    if (ct.localVarDescriptor != 0 && cid == ct.localVarDescriptor) return AllocKind.SIMPLE;
     if (cid == ct.localVarDescriptors) return AllocKind.LOCAL_VARIABLES;
-    if (cid == ct.exceptionHandlers) {
-      return AllocKind.EXCEPTION_HANDLERS;
-    }
-    if (cid == ct.context) {
-      return AllocKind.CONTEXT;
-    }
-    if (cid == ct.contextScope) {
-      return AllocKind.CONTEXT_SCOPE;
-    }
-    if (cid == ct.map || cid == ct.constMap || cid == ct.set || cid == ct.constSet) {
-      return AllocKind.SIMPLE;
-    }
-    if (ct.typedData != 0 && cid == ct.typedData) {
+    if (cid == ct.exceptionHandlers) return AllocKind.EXCEPTION_HANDLERS;
+    if (cid == ct.context) return AllocKind.CONTEXT;
+    if (cid == ct.contextScope) return AllocKind.CONTEXT_SCOPE;
+    if (cid == ct.record) return AllocKind.RECORD;
+    if (cid == ct.weakSerializationReference) return AllocKind.EMPTY;
+    if (cid == ct.typedData || cid == ct.nativePointerCid || ct.isTypedDataInternal(cid))
       return AllocKind.TYPED_DATA;
-    }
-    if (cid == ct.typedDataView || ct.isTypedDataViewInternal(cid)
-        || cid == ct.externalTypedData || cid == ct.growableObjectArray) {
-      return AllocKind.SIMPLE;
-    }
-    if (ct.record != 0 && cid == ct.record) {
-      return AllocKind.RECORD;
-    }
-    if (ct.weakSerializationReference != 0 && cid == ct.weakSerializationReference) {
-      return AllocKind.EMPTY;
-    }
-
-    int[] simples = {
-      ct.function,
-      ct.closureData,
-      ct.field,
-      ct.script,
-      ct.library,
-      ct.namespace,
-      ct.kernelProgramInfo,
-      ct.closure,
-      ct.unlinkedCall,
-      ct.icData,
-      ct.megamorphicCache,
-      ct.subtypeTestCache,
-      ct.loadingUnit,
-      ct.weakProperty,
-      ct.weakReference,
-      ct.libraryPrefix,
-      ct.languageError,
-      ct.unhandledException,
-      ct.regExp,
-      ct.patchClass,
-      ct.ffiTrampolineData,
-      ct.typeParameters,
-      ct.sentinel,
-      ct.signatureData,
-      ct.singleTargetCache,
-      ct.monomorphicSmiableCall,
-      ct.callSiteData,
-      ct.sendPort,
-      ct.stackTrace,
-      ct.capability,
-      ct.receivePort,
-      ct.futureOr,
-      ct.transferableTypedData,
-      ct.userTag,
-      ct.suspendState,
-      ct.typeRef
-    };
-    for (int sc : simples) {
-      if (sc != 0 && cid == sc) {
-        return AllocKind.SIMPLE;
-      }
-    }
-
-    if (ct.nativePointerCid != 0 && cid == ct.nativePointerCid) {
-      return AllocKind.TYPED_DATA;
-    }
-    if (ct.isTypedDataInternal(cid)) return AllocKind.TYPED_DATA;
-    if (ct.isTypedDataAnyRange(cid)) return AllocKind.SIMPLE;
-    if (cid == ct.instance || cid >= ct.numPredefinedCids) {
-      return AllocKind.INSTANCE;
-    }
-    if (ct.numPredefinedCids != 0 && cid > 0 && cid < ct.numPredefinedCids) {
-      return AllocKind.SIMPLE;
-    }
-    return AllocKind.UNKNOWN;
+    // Other predefined clusters allocate by count alone. Fill still requires
+    // a known schema before any object can be published.
+    return AllocKind.SIMPLE;
   }
 
   private static long readAllocCluster(
@@ -2033,6 +1926,7 @@ public final class DartClusterParser {
 
   public static FillSpec getFillSpec(int cid, ClusterMeta cm, DartVersionProfile profile) {
     DartClassId.Table ct = profile.cids;
+    if (cid <= 0) return new FillSpec(FillKind.UNKNOWN);
     boolean u = profile.fillRefUnsigned;
     boolean preV32 = profile.preV32Format;
     if (cid == ct.apiError) return new FillSpec(FillKind.REFS, 1, null, -1, -1);
@@ -2843,7 +2737,7 @@ public final class DartClusterParser {
     long kindTag = object.scalars()[object.scalars().length - 1];
     var layout = functionLayout(profile);
     int kind = (int) (kindTag & 0x1f);
-    var kinds = FunctionLayouts.ALL.getAsJsonObject("groups").getAsJsonArray(
+    var kinds = SdkLayouts.ALL.getAsJsonObject("groups").getAsJsonArray(
         layout.get("functionKinds").getAsString());
     if (kind >= kinds.size()) throw new IOException("unknown Function kind: " + kind);
     String role = kinds.get(kind).getAsString();
@@ -2859,21 +2753,21 @@ public final class DartClusterParser {
         named.signatureRefId, kind, isStatic, hasThis, role);
   }
 
-  private static final class FunctionLayouts {
+  private static final class SdkLayouts {
     static final com.google.gson.JsonObject ALL = load();
     private static com.google.gson.JsonObject load() {
       try (var input = DartClusterParser.class.getResourceAsStream("/ghidart/snapshot-roots.json")) {
-        if (input == null) throw new IOException("missing SDK function descriptors");
+        if (input == null) throw new IOException("missing SDK layout descriptors");
         return com.google.gson.JsonParser.parseReader(new java.io.InputStreamReader(
             input, StandardCharsets.UTF_8)).getAsJsonObject();
       } catch (IOException e) {
-        throw new IllegalStateException("Cannot read SDK function descriptors", e);
+        throw new IllegalStateException("Cannot read SDK layout descriptors", e);
       }
     }
   }
 
   private static com.google.gson.JsonObject functionLayout(DartVersionProfile profile) throws IOException {
-    var layout = FunctionLayouts.ALL.getAsJsonObject("layouts").getAsJsonObject(profile.dartVersion);
+    var layout = SdkLayouts.ALL.getAsJsonObject("layouts").getAsJsonObject(profile.dartVersion);
     if (layout == null || !layout.has("functionKinds")) {
       throw new IOException("missing Function role layout: " + profile.dartVersion);
     }

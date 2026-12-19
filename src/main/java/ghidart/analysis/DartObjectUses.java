@@ -37,29 +37,52 @@ import java.util.Set;
  * Compressed values remain integers; no runtime heap address is fabricated.
  */
 final class DartObjectUses {
-  record Result(List<ObjectUse> uses, Map<Varnode, String> names, Map<Varnode, DataType> types) {}
-  // displacement is relative to the untagged object base. Runtime object values
-  // carry kHeapObjectTag=1; adding an encoded field displacement removes it.
-  private record ObjectValue(Address type, Set<Address> candidates, long displacement, Address instance,
-      boolean compressed) {
-    ObjectValue(Address type, Set<Address> candidates, long displacement, Address instance) {
-      this(type, candidates, displacement, instance, false);
-    }
-    @SuppressWarnings("unused")
-    ObjectValue(Address type, long displacement) {
-      this(type, type == null ? Set.of() : Set.of(type), displacement, null);
-    }
-    ObjectValue(Address type, long displacement, Address instance) {
-      this(type, type == null ? Set.of() : Set.of(type), displacement, instance);
-    }
-    @SuppressWarnings("unused")
-    ObjectValue(Set<Address> candidates, long displacement) {
-      this(candidates.size() == 1 ? candidates.iterator().next() : null, candidates, displacement, null);
+  record Result(List<ObjectUse> uses, Map<Varnode, String> names, Map<Varnode, DataType> types) {
+    // Ghidra may reuse one register for the object and the field loaded from
+    // it. Prefer the proved object type over a cosmetic field name. Break
+    // ties in instruction order, independent of Varnode identity hash codes.
+    void publishNames(DartFunctionFacts writer) {
+      var locals = new ArrayList<>(names.keySet());
+      locals.removeIf(node -> node.isInput() || node.getDef() == null);
+      locals.sort(java.util.Comparator.comparing((Varnode node) -> !types.containsKey(node))
+          .thenComparing(node -> node.getDef().getSeqnum()));
+      for (var node : locals) writer.name(node, names.get(node), types.get(node));
     }
   }
 
-  private static final ObjectValue CYCLE = new ObjectValue(null, Set.of(), 0, null);
+  // displacement is relative to the untagged object base. Runtime object values
+  // carry kHeapObjectTag=1; adding an encoded field displacement removes it.
+  // An implementation owner proves which fields exist, but a subclass can
+  // dispatch elsewhere. Only allocations and concrete objects prove a CID.
+  private record ObjectValue(Set<Address> candidates, long displacement, Address instance,
+      boolean compressed, boolean exact) {
+    ObjectValue(Address type, Address instance, boolean exact) {
+      this(Set.of(type), 1, instance, false, exact);
+    }
+
+    Address type() {
+      return candidates.size() == 1 ? candidates.iterator().next() : null;
+    }
+
+    ObjectValue at(long offset, boolean narrow) {
+      return new ObjectValue(candidates, offset, instance, narrow, exact);
+    }
+
+    // The same join applies to SSA merges, multiple returns and saved PHIs.
+    // Distinct instances still share a layout. Never retain one branch's identity.
+    ObjectValue merge(ObjectValue other) {
+      if (displacement != other.displacement || compressed != other.compressed) return null;
+      var types = new HashSet<>(candidates);
+      types.addAll(other.candidates);
+      if (types.size() > 4) return null;
+      var common = java.util.Objects.equals(instance, other.instance) ? instance : null;
+      return new ObjectValue(Set.copyOf(types), displacement, common, compressed, exact && other.exact);
+    }
+  }
+
+  private static final ObjectValue CYCLE = new ObjectValue(Set.of(), 0, null, false, false);
   private static final class Values extends IdentityHashMap<Varnode, ObjectValue> {
+    final Map<Address, ObjectValue> dispatchResults = new HashMap<>();
     boolean cyclic;
     int remaining = 100_000;
   }
@@ -181,12 +204,9 @@ final class DartObjectUses {
     return -1;
   }
 
-  /** Carry a proved caller layout through a saved parameter-return summary.
-   * Unlike the raw COPY-only leaf shortcut, this also handles framed functions
-   * and unanimous branch returns. A field read is not a parameter identity and
-   * cannot borrow the receiver's Class. No heap value is guessed here.
-   */
-  private ObjectValue returnedParameter(Function callee, PcodeOp call, HighFunction high,
+  /** Bind verified parameter and stable pool returns to this call. A field
+   * or arbitrary memory read cannot borrow the class of its base pointer. */
+  private ObjectValue returnedObject(Function callee, PcodeOp call, HighFunction high,
       Values cache, Set<Varnode> active, int depth, TaskMonitor monitor) throws CancelledException {
     if (call.getNumInputs() != callee.getParameterCount() + 1) return null;
     var returned = DartFunctionFacts.values(program, callee).returns();
@@ -194,20 +214,27 @@ final class DartObjectUses {
     ObjectValue common = null;
     for (var item : returned) {
       if (item.width() != 8 || !DartFunctionFacts.contract(callee).equals(item.contract())) return null;
-      var incoming = summaryParameter(item.tree(), callee, call, high, cache, active, depth, monitor);
+      var incoming = summaryObject(item.tree(), callee, call, high, cache, active, depth, monitor);
       if (incoming == null || incoming == CYCLE || incoming.compressed || incoming.displacement != 1) return null;
-      if (common == null) common = incoming;
-      else if (!common.candidates.equals(incoming.candidates)) return null;
-      else if (!java.util.Objects.equals(common.instance, incoming.instance))
-        common = new ObjectValue(common.type, common.candidates, 1, null);
+      common = common == null ? incoming : common.merge(incoming);
+      if (common == null) return null;
     }
     return common;
   }
 
-  private ObjectValue summaryParameter(DartValueAnalyzer.ValueExpression tree, Function callee,
+  private ObjectValue summaryObject(DartValueAnalyzer.ValueExpression tree, Function callee,
       PcodeOp call, HighFunction high, Values cache, Set<Varnode> active, int depth,
       TaskMonitor monitor) throws CancelledException {
     if (tree == null || tree.width() != 8 || depth >= 64) return null;
+    if (tree.kind().equals("load")) {
+      Address site = program.getAddressFactory().getAddress(tree.site());
+      if (site == null || !callee.getBody().contains(site)) return null;
+      var instruction = program.getListing().getInstructionAt(site);
+      if (instruction == null) return null;
+      int loads = 0;
+      for (var op : instruction.getPcode()) if (op.getOpcode() == PcodeOp.LOAD) loads++;
+      return loads == 1 ? poolObject(site) : null;
+    }
     if (tree.kind().equals("parameter")) {
       int separator = tree.value().indexOf(':');
       int ordinal = Integer.parseInt(tree.value().substring(0, separator));
@@ -219,15 +246,17 @@ final class DartObjectUses {
     if (!tree.kind().equals("alternatives")) return null;
     ObjectValue common = null;
     for (var branch : tree.inputs()) {
-      var incoming = summaryParameter(branch, callee, call, high, cache, active, depth + 1, monitor);
+      var incoming = summaryObject(branch, callee, call, high, cache, active, depth + 1, monitor);
       if (incoming == null || incoming == CYCLE) return null;
-      if (common == null) common = incoming;
-      else if (!common.candidates.equals(incoming.candidates) || common.displacement != incoming.displacement
-          || common.compressed != incoming.compressed) return null;
-      else if (!java.util.Objects.equals(common.instance, incoming.instance))
-        common = new ObjectValue(common.type, common.candidates, common.displacement, null, common.compressed);
+      common = common == null ? incoming : common.merge(incoming);
+      if (common == null) return null;
     }
     return common;
+  }
+
+  private ObjectValue poolObject(Address site) {
+    var pool = index.poolValue(site);
+    return pool == null ? null : new ObjectValue(pool.type(), pool.instance(), true);
   }
 
   private boolean hasCallOverride(Function caller, Address site) {
@@ -240,10 +269,84 @@ final class DartObjectUses {
     return false;
   }
 
-  Result collect(Function function, HighFunction high, TaskMonitor monitor) throws CancelledException {
+  // SDK UntaggedObject::ClassIdTag occupies the high bits of the low
+  // header word. The load must start at offset zero of an exact object.
+  // Supply just this leaf to the ordinary SSA evaluator: selector bias,
+  // scaling, table origin and scope remain the existing resolver's job.
+  void bindClassIds(HighFunction high, DartSsaValues values, int bits, TaskMonitor monitor)
+      throws CancelledException {
+    if (bits <= 0 || bits >= Integer.SIZE) return;
+    var cache = new Values();
+    var active = Collections.newSetFromMap(new IdentityHashMap<Varnode, Boolean>());
+    for (var it = high.getPcodeOps(); it.hasNext();) {
+      monitor.checkCancelled();
+      var mask = it.next();
+      if (mask.getOpcode() != PcodeOp.INT_AND || !mask.getInput(1).isConstant()
+          || mask.getInput(1).getOffset() != (1L << bits) - 1) continue;
+      var shift = mask.getInput(0).getDef();
+      if (shift == null || shift.getOpcode() != PcodeOp.INT_RIGHT
+          || !shift.getInput(1).isConstant() || shift.getInput(1).getOffset() != Integer.SIZE - bits) continue;
+      var load = shift.getInput(0).getDef();
+      if (load == null || load.getOpcode() != PcodeOp.LOAD || load.getOutput().getSize() < 4) continue;
+      var base = value(load.getInput(1), high, cache, active, 0, monitor);
+      if (base == null || !base.exact || base.compressed || base.displacement != 0) continue;
+      var ids = new HashSet<Integer>();
+      for (var type : base.candidates) ids.add(index.layout(type).cid());
+      values.bindClassIds(mask.getOutput(), ids);
+    }
+  }
+
+  /** Read the actual output of each target. A target may ignore its receiver,
+   * so its recovered formal ordinals need not match the indirect call's inputs.
+   * Do not bind parameters by ordinal across this edge. */
+  private ObjectValue dispatchResult(HighFunction high, TaskMonitor monitor) throws CancelledException {
+    if (!wordResult.equals(high.getFunctionPrototype().getReturnStorage())) return null;
+    var cache = new Values();
+    var active = Collections.newSetFromMap(new IdentityHashMap<Varnode, Boolean>());
+    ObjectValue common = null;
+    for (var it = high.getPcodeOps(); it.hasNext();) {
+      monitor.checkCancelled();
+      var op = it.next();
+      if (op.getOpcode() != PcodeOp.RETURN) continue;
+      if (op.getNumInputs() != 2 || op.getInput(1).getSize() != 8) return null;
+      var object = value(op.getInput(1), high, cache, active, 0, monitor);
+      if (object == null || object.displacement != 1 || object.compressed) return null;
+      common = common == null ? object : common.merge(object);
+      if (common == null) return null;
+    }
+    return common;
+  }
+
+  @FunctionalInterface
+  interface Callee {
+    HighFunction decompile(Address entry) throws CancelledException;
+  }
+
+  private void collectResults(Values values, Map<Address, Set<Address>> calls, Callee callee,
+      TaskMonitor monitor) throws CancelledException {
+    var targets = new HashMap<Address, ObjectValue>();
+    for (var call : calls.entrySet()) {
+      ObjectValue common = null;
+      for (var entry : call.getValue()) {
+        if (!targets.containsKey(entry)) {
+          var body = callee.decompile(entry);
+          targets.put(entry, body == null ? null : dispatchResult(body, monitor));
+        }
+        var result = targets.get(entry);
+        if (result == null) { common = null; break; }
+        common = common == null ? result : common.merge(result);
+        if (common == null) break;
+      }
+      if (common != null) values.dispatchResults.put(call.getKey(), common);
+    }
+  }
+
+  Result collect(Function function, HighFunction high, Map<Address, Set<Address>> calls,
+      Callee callee, TaskMonitor monitor) throws CancelledException {
     var uses = new ArrayList<ObjectUse>();
     var names = new IdentityHashMap<Varnode, String>();
     var values = new Values();
+    if (callee != null) collectResults(values, calls, callee, monitor);
     var active = Collections.newSetFromMap(new IdentityHashMap<Varnode, Boolean>());
     for (var it = high.getPcodeOps(); it.hasNext();) {
       monitor.checkCancelled();
@@ -277,27 +380,27 @@ final class DartObjectUses {
         }
       } else if (op.getOpcode() == PcodeOp.CALL || op.getOpcode() == PcodeOp.CALLIND) {
         var result = value(op.getOutput(), high, values, active, 0, monitor);
-        if (result != null && result.type != null && op.getOpcode() == PcodeOp.CALL
+        if (result != null && result.type() != null && op.getOpcode() == PcodeOp.CALL
             && index.allocation(op.getInput(0).getAddress()) != null) {
-          uses.add(new ObjectUse(site.toString(), "allocation", result.type.toString(), ""));
-          names.put(op.getOutput(), "new_" + name(result.type));
+          uses.add(new ObjectUse(site.toString(), "allocation", result.type().toString(), ""));
+          names.put(op.getOutput(), "new_" + name(result.type()));
         }
-        if (result != null && result != CYCLE && result.type != null
+        if (result != null && result != CYCLE && result.type() != null
             && result.displacement == 1 && !result.compressed) {
-          uses.add(new ObjectUse(site.toString(), "call-result", result.type.toString(), ""));
-          names.putIfAbsent(op.getOutput(), "object_" + name(result.type));
+          uses.add(new ObjectUse(site.toString(), "call-result", result.type().toString(), ""));
+          names.putIfAbsent(op.getOutput(), "object_" + name(result.type()));
         }
         for (int input = 1; input < op.getNumInputs(); input++) {
           var argument = value(op.getInput(input), high, values, active, 0, monitor);
-          if (argument != null && argument.displacement == 1 && !argument.compressed && argument.type != null) {
-            uses.add(new ObjectUse(site.toString(), "call-argument", argument.type.toString(), Integer.toString(input - 1)));
+          if (argument != null && argument.displacement == 1 && !argument.compressed && argument.type() != null) {
+            uses.add(new ObjectUse(site.toString(), "call-argument", argument.type().toString(), Integer.toString(input - 1)));
           }
         }
       } else if (op.getOpcode() == PcodeOp.RETURN) {
         for (int input = 1; input < op.getNumInputs(); input++) {
           var result = value(op.getInput(input), high, values, active, 0, monitor);
-          if (result != null && result.displacement == 1 && !result.compressed && result.type != null) {
-            uses.add(new ObjectUse(site.toString(), "return", result.type.toString(), ""));
+          if (result != null && result.displacement == 1 && !result.compressed && result.type() != null) {
+            uses.add(new ObjectUse(site.toString(), "return", result.type().toString(), ""));
           }
         }
       }
@@ -312,8 +415,8 @@ final class DartObjectUses {
           || (op.getOpcode() != PcodeOp.LOAD && op.getOpcode() != PcodeOp.MULTIEQUAL)) continue;
       var object = value(op.getOutput(), high, values, active, 0, monitor);
       if (object != null && object != CYCLE && object.displacement == 1
-          && !object.compressed && object.type != null) {
-        names.putIfAbsent(op.getOutput(), "object_" + name(object.type));
+          && !object.compressed && object.type() != null) {
+        names.putIfAbsent(op.getOutput(), "object_" + name(object.type()));
       }
     }
     // Physical receiver inputs and returned objects need native prototype
@@ -323,19 +426,19 @@ final class DartObjectUses {
       if (!symbol.isParameter() || symbol.getHighVariable() == null) continue;
       var node = symbol.getHighVariable().getRepresentative();
       var object = value(node, high, values, active, 0, monitor);
-      if (object != null && object != CYCLE && object.type != null) names.putIfAbsent(node, "receiver_" + name(object.type));
+      if (object != null && object != CYCLE && object.type() != null) names.putIfAbsent(node, "receiver_" + name(object.type()));
     }
     for (var it = high.getPcodeOps(); it.hasNext();) {
       var op = it.next();
       if (op.getOpcode() != PcodeOp.RETURN || op.getNumInputs() != 2) continue;
       var node = op.getInput(1);
       var object = value(node, high, values, active, 0, monitor);
-      if (object != null && object != CYCLE && object.type != null) names.putIfAbsent(node, "object_" + name(object.type));
+      if (object != null && object != CYCLE && object.type() != null) names.putIfAbsent(node, "object_" + name(object.type()));
     }
     var types = new IdentityHashMap<Varnode, DataType>();
     for (var node : names.keySet()) {
       var object = value(node, high, values, active, 0, monitor);
-      if (object == null || object == CYCLE || object.displacement != 1 || object.compressed || object.type == null || node.getHigh() == null) continue;
+      if (object == null || object == CYCLE || object.displacement != 1 || object.compressed || object.type() == null || node.getHigh() == null) continue;
       // One HighVariable can contain several SSA definitions. Typing only the
       // allocation result would incorrectly type unrelated register reuses or
       // mixed-class merges that Ghidra grouped into the same local. Different
@@ -344,24 +447,26 @@ final class DartObjectUses {
       var inputStorage = receiverStorage(function, receiver);
       boolean entryReceiver = node.isInput()
           && node.getHigh() instanceof ghidra.program.model.pcode.HighParam
-          && node.getAddress().equals(inputStorage) && object.type.equals(receiver.owner());
+          && node.getAddress().equals(inputStorage) && object.type().equals(receiver.owner());
       // A proved entry receiver is an input contract, not a statement about
       // every later memory version that Ghidra merges with its HighParam.
       // Publish that native parameter type even when an unknown call models a
       // stack clobber. Locals and return values still require whole-SSA proof.
       boolean exact = true;
-      if (!entryReceiver) {
+      // Native C often coalesces the receiver and result in the same
+      // register. A call-site local can name just the new definition.
+      if (!entryReceiver && !DartFunctionFacts.indirectResult(node)) {
         for (var instance : node.getHigh().getInstances()) {
           var incoming = value(instance, high, values, active, 0, monitor);
           if (incoming == null || incoming == CYCLE || incoming.compressed
-              || incoming.displacement != 1 || !object.type.equals(incoming.type)) {
+              || incoming.displacement != 1 || !object.type().equals(incoming.type())) {
             exact = false;
             break;
           }
         }
       }
       if (!exact) continue;
-      var cls = index.layout(object.type);
+      var cls = index.layout(object.type());
       if (cls == null || cls.typePath() == null) continue;
       var manager = program.getDataTypeManager();
       var layout = manager.getDataType(cls.typePath());
@@ -426,7 +531,7 @@ final class DartObjectUses {
         var receiver = index.receiver(function.getEntryPoint());
         var storage = receiverStorage(function, receiver);
         if (storage != null && node.getSize() == 8 && node.getAddress().equals(storage)) {
-          result = new ObjectValue(receiver.owner(), 1, null);
+          result = new ObjectValue(receiver.owner(), null, false);
         }
       } else {
         var op = node.getDef();
@@ -446,17 +551,14 @@ final class DartObjectUses {
                 if (other.getOpcode() == PcodeOp.LOAD && other.getSeqnum().getTarget().equals(op.getSeqnum().getTarget())) loads++;
               }
               if (loads == 1 && node.getSize() == 8) {
-                var pool = index.poolValue(op.getSeqnum().getTarget());
-                if (pool != null) {
-                  result = new ObjectValue(pool.type(), 1, pool.instance());
-                  break;
-                }
+                result = poolObject(op.getSeqnum().getTarget());
+                if (result != null) break;
               }
 
               // 2. Field load on immutable instance
               var base = value(op.getInput(1), high, cache, active, depth + 1, monitor);
               if (base != null && base != CYCLE && base.instance != null
-                  && !base.compressed && base.type != null && index.layout(base.type).word() == node.getSize()) {
+                  && !base.compressed && base.type() != null && index.layout(base.type()).word() == node.getSize()) {
                 var fact = index.instance(base.instance);
                 if (fact != null && fact.isImmutable()) {
                   var slot = fact.slots().get(base.displacement);
@@ -464,12 +566,19 @@ final class DartObjectUses {
                     Address targetType = index.instanceType(slot.targetAddress());
                     if (targetType != null) {
                       boolean targetImm = index.immutable(slot.targetAddress());
-                      result = new ObjectValue(targetType, Set.of(targetType), 1,
-                          targetImm ? slot.targetAddress() : null, node.getSize() == 4);
+                      result = new ObjectValue(Set.of(targetType), 1,
+                          targetImm ? slot.targetAddress() : null, node.getSize() == 4, true);
                     }
                   }
                 }
               }
+            }
+            case PcodeOp.CALLIND -> {
+              var site = op.getSeqnum().getTarget();
+              if (cache.dispatchResults.containsKey(site) && DartFunctionFacts.indirectResult(node)
+                  && wordResult.getFirstVarnode().getAddress().equals(node.getAddress())
+                  && !hasCallOverride(high.getFunction(), site))
+                result = cache.dispatchResults.get(site);
             }
             case PcodeOp.CALL -> {
               if (node.getSize() != 8) break;
@@ -483,7 +592,7 @@ final class DartObjectUses {
               if (type != null
                   && callee.getSignatureSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)
                   && callee.getReturn().getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)) {
-                result = new ObjectValue(type, 1, null);
+                result = new ObjectValue(type, null, true);
               } else {
                 // Native return types published from whole-value evidence also
                 // reach callers. Keep physical storage and the +1 tag contract;
@@ -497,7 +606,7 @@ final class DartObjectUses {
                     && ghidra.program.model.data.ComponentOffsetSettingsDefinition.DEF.getValue(returned.getDefaultSettings()) == 1) {
                   Address declaredClass = index.nativeClass(pointer.getDataType().getPathName());
                   if (declaredClass != null) {
-                    result = new ObjectValue(declaredClass, 1, null);
+                    result = new ObjectValue(declaredClass, null, false);
                     break;
                   }
                 }
@@ -505,7 +614,7 @@ final class DartObjectUses {
                 if (parameter >= 0 && op.getNumInputs() == callee.getParameterCount() + 1) {
                   result = value(op.getInput(parameter + 1), high, cache, active, depth + 1, monitor);
                 } else {
-                  result = returnedParameter(callee, op, high, cache, active, depth + 1, monitor);
+                  result = returnedObject(callee, op, high, cache, active, depth + 1, monitor);
                 }
               }
             }
@@ -514,7 +623,7 @@ final class DartObjectUses {
                   || !op.getInput(1).isConstant() || op.getInput(1).getOffset() != 0) break;
               var input = value(op.getInput(0), high, cache, active, depth + 1, monitor);
               if (input != null && input != CYCLE && !input.compressed && input.displacement == 1)
-                result = new ObjectValue(input.type, input.candidates, 1, input.instance, true);
+                result = input.at(1, true);
             }
             case PcodeOp.COPY, PcodeOp.CAST, PcodeOp.INT_ZEXT -> {
               var input = value(op.getInput(0), high, cache, active, depth + 1, monitor);
@@ -527,12 +636,12 @@ final class DartObjectUses {
               if (op.getOpcode() == PcodeOp.INT_ADD && node.getSize() == 8) {
                 var pointer = value(a, high, cache, active, depth + 1, monitor);
                 if (pointer != null && pointer != CYCLE && pointer.compressed && heapBase(b, 0)) {
-                  result = new ObjectValue(pointer.type, pointer.candidates, pointer.displacement, pointer.instance);
+                  result = pointer.at(pointer.displacement, false);
                   break;
                 }
                 pointer = value(b, high, cache, active, depth + 1, monitor);
                 if (pointer != null && pointer != CYCLE && pointer.compressed && heapBase(a, 0)) {
-                  result = new ObjectValue(pointer.type, pointer.candidates, pointer.displacement, pointer.instance);
+                  result = pointer.at(pointer.displacement, false);
                   break;
                 }
               }
@@ -559,7 +668,7 @@ final class DartObjectUses {
                     }
                   }
                   if (inBounds) {
-                    result = new ObjectValue(base.type, base.candidates, displacement, base.instance, base.compressed);
+                    result = base.at(displacement, base.compressed);
                   }
                 }
               }
@@ -579,47 +688,12 @@ final class DartObjectUses {
               }
             }
             case PcodeOp.MULTIEQUAL -> {
-              long commonDisp = -1;
-              Set<Address> mergedCandidates = new HashSet<>();
-              Address commonInstance = null;
-              boolean firstInstance = true;
-              boolean valid = true;
-              Boolean compressed = null;
               for (var input : op.getInputs()) {
                 var incoming = value(input, high, cache, active, depth + 1, monitor);
                 if (incoming == CYCLE) continue;
-                if (incoming == null || incoming.candidates.isEmpty()) {
-                  valid = false;
-                  break;
-                }
-                if (compressed != null && compressed != incoming.compressed) { valid = false; break; }
-                compressed = incoming.compressed;
-                if (commonDisp == -1) {
-                  commonDisp = incoming.displacement;
-                } else if (commonDisp != incoming.displacement) {
-                  valid = false;
-                  break;
-                }
-                mergedCandidates.addAll(incoming.candidates);
-                if (mergedCandidates.size() > 4) {
-                  valid = false;
-                  break;
-                }
-                if (firstInstance) {
-                  commonInstance = incoming.instance;
-                  firstInstance = false;
-                } else if (commonInstance != null && !commonInstance.equals(incoming.instance)) {
-                  commonInstance = null;
-                }
-              }
-              if (valid && !mergedCandidates.isEmpty()) {
-                if (mergedCandidates.size() == 1) {
-                  result = new ObjectValue(mergedCandidates.iterator().next(), Set.copyOf(mergedCandidates),
-                      commonDisp, commonInstance, Boolean.TRUE.equals(compressed));
-                } else {
-                  result = new ObjectValue(null, Set.copyOf(mergedCandidates), commonDisp, null,
-                      Boolean.TRUE.equals(compressed));
-                }
+                if (incoming == null) { result = null; break; }
+                result = result == null ? incoming : result.merge(incoming);
+                if (result == null) break;
               }
             }
           }

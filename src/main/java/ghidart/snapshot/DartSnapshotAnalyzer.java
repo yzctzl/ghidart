@@ -1016,9 +1016,17 @@ public final class DartSnapshotAnalyzer {
             + " objects retained without role interpretation (raw fields/bytes preserved)."));
   }
 
+  private static final String CID_BITS = "isolate.cidBits";
+
+  static int classIdBits(Program program) {
+    return program.getOptions(OWNER).getInt(CID_BITS, 0);
+  }
+
   /** Independent, retryable enrichments of a fully validated structural generation. */
   private static void enrich(Program program, Snapshot snapshot, TaskMonitor monitor, MessageLog log)
       throws IOException, CancelledException {
+    if (snapshot.scope().equals("isolate"))
+      program.getOptions(OWNER).setInt(CID_BITS, snapshot.objects().profile.dataLayout.cidBits());
     String option = OWNER + "." + snapshot.scope() + ".presentation";
     Address anchor = program.getMemory().getBlock("DartObjects_" + snapshot.scope()).getStart();
     monitor.initialize(snapshot.objects().classes.size(), "Linking Dart class declarations");

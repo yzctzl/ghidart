@@ -123,6 +123,7 @@ public class VerifyDartObjectChain extends GhidraScript {
       req(DartValueAnalyzer.objectUses(p, noHeap).stream().noneMatch(
               x -> x.kind().equals("field-read") && x.site().equals("00001714")),
           "compressed bits were treated as full pointer without HBS");
+      verifyDispatch(record);
       println("DART_COMPRESSED_FIELD_PASS low32 store/read preserves compression; requires actual "
               + "HBS restoration");
       println("DART_OBJECT_CHAIN_PASS " + compiler + " allocation -> framed return summary -> field; store/read "
@@ -132,6 +133,81 @@ public class VerifyDartObjectChain extends GhidraScript {
       p.release(this);
     }
   }
+  // A factory can return either of two stable pool objects. The two methods
+  // share the result class, not a target address or an instance identity.
+  void verifyDispatch(Address record) throws Exception {
+    var facts = p.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    var options = p.getOptions("ghidart.L2");
+    options.setInt("isolate.cidBits", 20);
+    var layout = new ghidra.program.model.data.StructureDataType("Owner", 32);
+    layout.replaceAtOffset(8, ghidra.program.model.data.QWordDataType.dataType, 8, "child", null);
+    p.getDataTypeManager().addDataType(layout, null);
+    var owner = com.google.gson.JsonParser.parseString(facts.getString(record)).getAsJsonObject();
+    owner.getAsJsonObject("layout").addProperty("typePath", "/Owner");
+    facts.add(record, owner.toString());
+    fn(0x2000, "choose", "cbz x1,0x200c", "ldr x0,[x27,#16]", "b 0x2010", "ldr x0,[x27,#24]", "ret");
+    fn(0x2100, "first", "ldr x0,[x27,#16]", "ret");
+    fn(0x2200, "second", "ldr x0,[x27,#16]", "ret");
+    var caller = fn(0x2300, "choose_and_read", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "bl 0x2000", "mov x1,x0", "ldur x0,[x1,#-1]", "ubfx x0,x0,#12,#20",
+        "ldr x30,[x21,x0,LSL #3]", "blr x30", "ldur x0,[x0,#7]", "ldp x29,x30,[x15],#16", "ret");
+    facts.add(record.add(40), """
+        {"kind":"Class","object":{"refId":105,"classId":101,"unboxedFields":0},"layout":{"word":8,"size":16}}""");
+    for (int i = 0; i < 2; i++) {
+      var instance = record.add(48 + i * 8);
+      var slot = record.add(64 + i * 8);
+      facts.add(instance, "{\"serialized\":{\"refId\":" + (106 + i) + ",\"cid\":" + (100 + i) + "}}");
+      facts.add(slot, """
+          {"kind":"TAGGED","bits":0,"stableTaggedBits":0,"poolRef":42}""");
+      DartObjectGraph.link(p, slot, instance, RefType.DATA);
+      DartObjectGraph.link(p, a(0x2004 + i * 8), slot, RefType.READ);
+      DartObjectGraph.link(p, a(0x2100 + i * 256), record.add(64), RefType.READ);
+      facts.add(record.add(80 + i * 8), "{\"kind\":\"DispatchCodeIndex\",\"index\":" + (4196 + i)
+          + ",\"target\":\"" + a(0x2100 + i * 256) + "\"}");
+    }
+    analyze(caller);
+    req(targets(caller) == 2, "both exact CIDs must resolve");
+    req(hasField(caller), "both dispatch results are Owner");
+    req(decompile(caller).contains("->child"), "native C lost the common field");
+    analyze(caller);
+    req(decompile(caller).contains("->child"), "repeat analysis lost the common field");
+    DartObjectGraph.unlink(p, a(0x2200), record.add(64), RefType.READ);
+    DartObjectGraph.link(p, a(0x2200), record.add(72), RefType.READ);
+    analyze(caller);
+    req(targets(caller) == 2 && !hasField(caller), "conflicting results retained the field");
+    req(!decompile(caller).contains("->child"), "stale native result type survived");
+    options.setInt("isolate.cidBits", 16);
+    analyze(caller);
+    req(targets(caller) == 0, "wrong header layout accepted");
+    options.setInt("isolate.cidBits", 20);
+    facts.remove(record.add(88));
+    analyze(caller);
+    req(targets(caller) == 0 && !hasField(caller), "one missing slot cannot prove a singleton");
+    req(java.util.Arrays.stream(p.getReferenceManager().getReferencesFrom(a(0x231c)))
+        .noneMatch(ref -> ref.getReferenceType().isCall()), "stale computed call survived");
+  }
+
+  String decompile(Function caller) throws Exception {
+    var dc = new ghidra.app.decompiler.DecompInterface();
+    try {
+      req(dc.openProgram(p), dc.getLastMessage());
+      var result = dc.decompileFunction(caller, 20, monitor);
+      req(result.decompileCompleted(), result.getErrorMessage());
+      return result.getDecompiledFunction().getC();
+    } finally {
+      dc.dispose();
+    }
+  }
+
+  long targets(Function caller) {
+    return DartValueAnalyzer.uses(p, caller).stream().filter(x -> x.kind().equals("call-target")).count();
+  }
+
+  boolean hasField(Function caller) {
+    return DartValueAnalyzer.objectUses(p, caller).stream().anyMatch(
+        x -> x.kind().equals("field-read") && x.site().equals("00002320"));
+  }
+
   void analyze(Function f) throws Exception {
     var log = new ghidra.app.util.importer.MessageLog();
     req(new DartValueAnalyzer().analyzeFunction(p, f, monitor, log), log.toString());

@@ -67,6 +67,10 @@ public final class DartDispatchTable {
         : block.getStart();
   }
 
+  public int classIdBits() {
+    return DartSnapshotAnalyzer.classIdBits(program);
+  }
+
   public Address dispatchTarget(Address site, long index) {
     var function = program.getFunctionManager().getFunctionContaining(site);
     if (function != null) {

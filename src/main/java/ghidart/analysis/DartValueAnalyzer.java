@@ -38,6 +38,7 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /** Selected-function SSA uses, concrete references and validated Dart declaration uses. */
@@ -155,7 +156,7 @@ public final class DartValueAnalyzer {
     return savedValues(program, function).returns();
   }
 
-  private record Facts(List<Use> uses, List<Link> links,
+  private record Facts(List<Use> uses, List<Link> links, Map<Address, Set<Address>> targets,
       List<ValueFlow> flows, List<CallInput> calls, List<ReturnValue> returns) {}
 
   public String getName() { return "Dart Value Uses"; }
@@ -232,7 +233,7 @@ public final class DartValueAnalyzer {
     }
     var tables = DartDispatchTable.read(program, monitor);
     if (!roots.isEmpty()) prepareReturnSummaries(program, roots, tables, monitor, log);
-    return analyzeSelected(program, entries, tables, monitor, log);
+    return analyzeSelected(program, entries, tables, !roots.isEmpty(), monitor, log);
   }
 
   private static DecompInterface ssaDecompiler() {
@@ -301,7 +302,8 @@ public final class DartValueAnalyzer {
           var result = decompiler.decompileFunction(callee, timeoutSeconds, monitor);
           monitor.checkCancelled();
           if (result.decompileCompleted() && result.getHighFunction() != null) {
-            var facts = collect(program, callee, result.getHighFunction(), monitor, tables);
+            var values = new DartSsaValues(program, callee, monitor, tables::dispatchTarget);
+            var facts = collect(program, callee, result.getHighFunction(), monitor, values);
             calls = facts.calls();
             returns = facts.returns();
             recovered++;
@@ -318,7 +320,7 @@ public final class DartValueAnalyzer {
   }
 
   private boolean analyzeSelected(Program program, AddressSetView entries, DartDispatchTable tables,
-      TaskMonitor monitor, MessageLog log) throws CancelledException {
+      boolean interactive, TaskMonitor monitor, MessageLog log) throws CancelledException {
     var objects = new DartObjectUses(program, DartObjectIndex.read(program, monitor));
     var decompiler = ssaDecompiler();
     int functions = 0;
@@ -384,9 +386,12 @@ public final class DartValueAnalyzer {
             continue;
           }
           monitor.setMessage(current + ": collecting SSA uses");
-          var facts = collect(program, function, result.getHighFunction(), monitor, tables);
+          var values = new DartSsaValues(program, function, monitor, tables::dispatchTarget);
+          objects.bindClassIds(result.getHighFunction(), values, tables.classIdBits(), monitor);
+          var facts = collect(program, function, result.getHighFunction(), monitor, values);
           monitor.setMessage(current + ": saving references and names");
-          var semantics = objects.collect(function, result.getHighFunction(), monitor);
+          var semantics = objects.collect(function, result.getHighFunction(), facts.targets(),
+              interactive ? dispatchReader(program, decompiler, monitor) : null, monitor);
           var semanticLinks = new ArrayList<>(facts.links());
           for (var use : semantics.uses()) {
             semanticLinks.add(new Link(use.site(), use.declaration(), "declaration"));
@@ -406,9 +411,7 @@ public final class DartValueAnalyzer {
           var high = result.getHighFunction();
           try (var writer = new DartFunctionFacts(program, function)) {
             links += writer.link(semanticLinks);
-            for (var name : semantics.names().entrySet()) {
-              writer.name(name.getKey(), name.getValue(), semantics.types().get(name.getKey()));
-            }
+            semantics.publishNames(writer);
             nativeTypes += DartTypeContracts.apply(function, high, semantics.types());
             objectUses += semantics.uses().size();
             if (nameHeapBases) nameHeapBases(program, function, high, writer, monitor);
@@ -440,11 +443,32 @@ public final class DartValueAnalyzer {
     return true;
   }
 
+  // Only the selected function may request additional dispatch bodies.
+  // Read one level, with a shared budget across all its indirect calls.
+  private DartObjectUses.Callee dispatchReader(Program program, DecompInterface decompiler,
+      TaskMonitor monitor) {
+    return new DartObjectUses.Callee() {
+      int remaining = ALTERNATIVES;
+      final long deadline = System.nanoTime() + 30_000_000_000L;
+
+      public HighFunction decompile(Address entry) throws CancelledException {
+        var target = program.getFunctionManager().getFunctionAt(entry);
+        if (target == null || target.isExternal() || target.isThunk() || target.hasNoReturn()
+            || DartFunctionAnalyzer.incomplete(target) || remaining-- <= 0) return null;
+        long seconds = (deadline - System.nanoTime()) / 1_000_000_000L;
+        if (seconds <= 0) return null;
+        var result = decompiler.decompileFunction(target, (int) Math.min(timeoutSeconds, seconds), monitor);
+        monitor.checkCancelled();
+        return result.decompileCompleted() ? result.getHighFunction() : null;
+      }
+    };
+  }
+
   private static Facts collect(Program program, Function function, HighFunction high,
-      TaskMonitor monitor, DartDispatchTable tables) throws CancelledException {
-    var values = new DartSsaValues(program, function, monitor, tables::dispatchTarget);
+      TaskMonitor monitor, DartSsaValues values) throws CancelledException {
     var uses = new LinkedHashSet<Use>();
     var links = new LinkedHashSet<Link>();
+    var resolved = new LinkedHashMap<Address, Set<Address>>();
     var flows = new LinkedHashSet<ValueFlow>();
     var calls = new ArrayList<CallInput>();
     var returns = new ArrayList<ReturnValue>();
@@ -494,6 +518,7 @@ public final class DartValueAnalyzer {
               for (var term : targets) {
                 var to = program.getAddressFactory().getDefaultAddressSpace().getAddress(term.value());
                 links.add(new Link(site.toString(), to.toString(), "call"));
+                resolved.computeIfAbsent(site, key -> new LinkedHashSet<>()).add(to);
               }
             }
           }
@@ -521,7 +546,7 @@ public final class DartValueAnalyzer {
         }
       }
     }
-    return new Facts(List.copyOf(uses), List.copyOf(links), List.copyOf(flows), List.copyOf(calls), List.copyOf(returns));
+    return new Facts(List.copyOf(uses), List.copyOf(links), resolved, List.copyOf(flows), List.copyOf(calls), List.copyOf(returns));
   }
 
   /** Follow definitions, not textual proximity. Unknown branches stay explicit;
@@ -832,7 +857,7 @@ public final class DartValueAnalyzer {
       if (target.origin() != null) return false;
       Address address = program.getAddressFactory().getDefaultAddressSpace().getAddress(target.value());
       var block = program.getMemory().getBlock(address);
-      if ((target.value() & 3) != 0 || block == null || !block.isExecute()
+      if (!DartTarget.of(program).aligned(target.value()) || block == null || !block.isExecute()
           || program.getFunctionManager().getFunctionAt(address) == null) return false;
     }
     return true;

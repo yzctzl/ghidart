@@ -58,6 +58,14 @@ final class DartSsaValues {
     this.tables = tables;
   }
 
+  /** Seed only the extracted CID, never the header word. Size, hash and GC
+   * flags are runtime values even on an object of a known class. */
+  void bindClassIds(Varnode node, Set<Integer> ids) {
+    var terms = new LinkedHashSet<Term>();
+    for (int id : ids) terms.add(new Term(null, id));
+    cache.put(node, Set.copyOf(terms));
+  }
+
   Set<Term> read(Varnode node) throws CancelledException {
     monitor.checkCancelled();
     if (node.getSize() > 8) return Set.of();

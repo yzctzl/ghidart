@@ -218,6 +218,16 @@ final class DartFunctionFacts implements AutoCloseable {
     return owned.size();
   }
 
+  // A register local with firstUse at the call splits a merged HighVariable
+  // without changing the input or another use of the same result register.
+  static boolean indirectResult(Varnode node) {
+    var op = node.getDef();
+    return node.isRegister() && node.getSize() == 8 && op != null
+        && !(node.getHigh() instanceof ghidra.program.model.pcode.HighParam)
+        && !(node.getHigh() instanceof ghidra.program.model.pcode.HighGlobal)
+        && op.getOpcode() == ghidra.program.model.pcode.PcodeOp.CALLIND;
+  }
+
   boolean name(Varnode value, String preferred, ghidra.program.model.data.DataType provedType) {
     if (value == null || value.isInput()) return false;
     int width = value.getSize();
@@ -227,9 +237,10 @@ final class DartFunctionFacts implements AutoCloseable {
     try {
       var variable = value.getHigh();
       if (variable == null) return false;
+      boolean split = provedType != null && indirectResult(value);
       // Merged locals need a whole-variable type proof from DartObjectUses.
       // A single load-site name alone must never name unrelated SSA definitions.
-      if (variable.getInstances().length != 1
+      if (!split && variable.getInstances().length != 1
           && (provedType == null || variable.getSymbol() == null)) return false;
       // Respect Ghidra's native storage. A register-backed implied expression
       // (HighOther) can be made explicit at its defining instruction. Unique
@@ -238,7 +249,7 @@ final class DartFunctionFacts implements AutoCloseable {
       var symbol = variable.getSymbol();
       VariableStorage storage;
       ghidra.program.model.address.Address defined;
-      if (symbol != null) {
+      if (!split && symbol != null) {
         symbol.resolveStorage();
         storage = symbol.getStorage();
         defined = symbol.getPCAddress();

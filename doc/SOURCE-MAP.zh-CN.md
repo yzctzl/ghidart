@@ -161,6 +161,10 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 发现函数时，`DartSsaValues.jumpTargets` 只使用从机器码算出的有限目标。函数建好以后，值分析还能查 [DartDispatchTable](../src/main/java/ghidart/snapshot/DartDispatchTable.java)。先用调用者所属的 Code 选表，再看槽里的目标。同一个槽号在两个加载单元中可能指向不同函数，表选错了，连后面传播的返回值类型也会跟着错。脚本可以用 `DartProgramFacts.Index.read` 查同一张表。
 
+例如 `create(flag).fetch(arg).text`，如果 `create` 的两条分支分别从对象池取出 `One` 和 `Two`，我们就知道该用哪两个类 ID 查表。仅知道它们都实现了 `Source` 还不够，别的类也可以实现这个接口。先看 `DartObjectUses.returnedObject` 能否解释每一条返回路径，再看 `bindClassIds` 识别到的对象头读取。这里只给提取出的类 ID 赋值，对象头里其余的位仍然未知。后面的下标运算交给 `DartSsaValues`，所以编译器换了表里存放方法的位置，计算过程也会跟着变。
+
+找到两个 `fetch` 之后，还剩一个问题。它们返回的对象上，同一个偏移是否都指向 `text`？在 **Analyze Functions** 中，`DartValueAnalyzer.dispatchReader` 会按需反编译候选方法，单个调用者最多追加 8 个目标，只跟一层。`DartObjectUses.dispatchResult` 检查各自的返回值。两边都返回 `Box` 时，`DartFunctionFacts.name` 可以从调用指令开始把返回寄存器单独定义为 `Box`，这样调用前的 `One` 或 `Two` 不会被一起改成 `Box`。如果方法都找到了，但有一边的返回值还无法解释，交叉引用仍然有效，伪代码会保留原始偏移。跟踪这两种结果可以从 [VerifyDartObjectChain.verifyDispatch](../tests/headless/VerifyDartObjectChain.java) 开始。
+
 手里只有机器码时，还能用 [DartMemoryShapes](../src/main/java/ghidart/analysis/DartMemoryShapes.java) 查看某个参数上已观察到的字节偏移。先确认 ABI 已恢复该参数，再查为什么访问被接纳或拒绝。这里生成的结构用于阅读这些内存访问，无法由偏移推回原始类名。
 
 ### 自动分析卡死或耗尽符号地址空间

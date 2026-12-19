@@ -48,6 +48,7 @@ final class DartArm64Helpers implements DartThreadCalls.Helpers {
         case STATIC_INIT -> staticInitializer(program, target);
         case GUARD -> shared(Model.GUARD, false, false);
         case GUARD_FPU -> shared(Model.GUARD, true, false);
+        case ARRAY_BARRIER -> null; // barrierAt also checks the store and slot register.
         case MINT -> shared(Model.MINT, false, false);
         case MINT_FPU -> shared(Model.MINT, true, false);
         case RANGE_ERROR -> rangeError(false);

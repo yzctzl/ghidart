@@ -22,7 +22,7 @@ final class DartStubContracts {
   private DartStubContracts() {}
 
   enum Role {
-    TYPE_TEST, STATIC_INIT, GUARD, GUARD_FPU, RANGE_ERROR, RANGE_ERROR_FPU, MINT, MINT_FPU
+    TYPE_TEST, STATIC_INIT, GUARD, GUARD_FPU, RANGE_ERROR, RANGE_ERROR_FPU, MINT, MINT_FPU, ARRAY_BARRIER
   }
 
   /** L2 root identities and retained Type owners supplement helper ABI when
@@ -92,6 +92,8 @@ final class DartStubContracts {
             case "stub.RangeErrorSharedWithoutFPURegs",
                 "object_store.range_error_shared_without_fpu_regs_stub" ->
                     Role.RANGE_ERROR;
+            case "stub.ArrayWriteBarrier", "object_store.array_write_barrier_stub" ->
+                    Role.ARRAY_BARRIER;
             case "stub.AllocateMintSharedWithFPURegs",
                 "object_store.allocate_mint_with_fpu_regs_stub" ->
                     Role.MINT_FPU;

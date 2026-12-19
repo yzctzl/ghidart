@@ -3,6 +3,8 @@ import ghidart.analysis.DartFunctionAnalyzer;
 import ghidart.analysis.DartPoolReferences;
 import ghidart.importer.B4aFacts;
 import ghidart.target.DartTarget;
+import ghidart.snapshot.DartObjectGraph;
+import ghidra.program.model.symbol.RefType;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.script.GhidraScript;
 import ghidra.app.util.importer.MessageLog;
@@ -16,7 +18,7 @@ import ghidra.program.model.symbol.SourceType;
 import java.util.HexFormat;
 import java.util.List;
 
-/** Machine-only x64 checks. No installed Dart SDK or exported App is required. */
+/** Synthetic x64 checks. No installed Dart SDK or exported App is required. */
 public class VerifyDartX64 extends GhidraScript {
   private static void require(boolean ok, String reason) {
     if (!ok) throw new AssertionError(reason);
@@ -39,7 +41,7 @@ public class VerifyDartX64 extends GhidraScript {
           "ABI storage " + i + ": " + slots[i]);
     }
     require(slots[9].isStackStorage() && slots[9].getStackOffset() == 8, "stack return address");
-    var block = p.getMemory().createInitializedBlock("managed", toAddr(0x1000), 0x300, (byte) 0, monitor, false);
+    var block = p.getMemory().createInitializedBlock("managed", toAddr(0x1000), 0x500, (byte) 0, monitor, false);
     block.setExecute(true);
 
     // Unaligned frame; load [PP+0x17] then return. The slot is at 0x18.
@@ -64,7 +66,8 @@ public class VerifyDartX64 extends GhidraScript {
     // operand to RAX must leave an ordinary indirect call.
     guard(0x1101, "66", true);
     guard(0x1201, "46", false);
-    println("X64_PASS managed ABI, bounded CFG, PP literals and stack checks");
+    helperRoles();
+    println("X64_PASS managed ABI, bounded CFG, PP literals, stack checks and SDK helper roles");
   }
 
   private Function discover(long start, String hex) throws Exception {
@@ -84,16 +87,63 @@ public class VerifyDartX64 extends GhidraScript {
     var log = new MessageLog();
     require(new DartAbiAnalyzer().added(currentProgram, new AddressSet(f.getEntryPoint()), monitor, log),
         log.toString());
-    boolean found = false;
-    for (var symbol : currentProgram.getSymbolTable().getSymbols(toAddr(start + 15))) {
-      var override = HighFunctionDBUtil.readOverride(symbol);
-      if (override != null) {
-        var signature = (ghidra.program.model.listing.FunctionSignature) override.getDataType();
-        found |= "__dart_stack_check".equals(signature.getCallingConventionName());
-      }
-    }
+    boolean found = "__dart_stack_check".equals(overrideName(start + 15));
     require(expected == found, "unexpected stack-check contract: " + log);
     if (expected) require(!decompile(f).contains("extraout_"), "guard clobbered a live register");
+  }
+
+  private void helperRoles() throws Exception {
+    var p = currentProgram;
+    var record = p.getAddressFactory().getAddressSpace("OTHER").getAddress(0x200000000L);
+    p.getMemory().createInitializedBlock("DartObjects_isolate", record, 0x40, (byte) 0,
+        monitor, false).setArtificial(true);
+    var facts = p.getUsrPropertyManager().createStringPropertyMap(DartObjectGraph.FACTS);
+    // Two otherwise identical anonymous callees. Only their Code roots tell
+    // us what they preserve. RDX must survive Mint to supply the payload.
+    var mint = discover(0x1400, "554889e55dc3");
+    var barrier = discover(0x1420, "554889e55dc3");
+    var caller = discover(0x1300, "554889e54889fae8f400000048895007e80b0100004889d05dc3");
+    facts.add(record, "{\"kind\":\"Code\"}");
+    facts.add(record.add(8), "{\"kind\":\"Code\"}");
+    facts.add(record.add(16), "{\"kind\":\"RootReference\",\"name\":\"stub.AllocateMintSharedWithoutFPURegs\"}");
+    facts.add(record.add(24), "{\"kind\":\"RootReference\",\"name\":\"object_store.array_write_barrier_stub\"}");
+    DartObjectGraph.link(p, record.add(16), record, RefType.DATA);
+    DartObjectGraph.link(p, record.add(24), record.add(8), RefType.DATA);
+    DartObjectGraph.link(p, record, mint.getEntryPoint(), RefType.DATA);
+    DartObjectGraph.link(p, record.add(8), barrier.getEntryPoint(), RefType.DATA);
+    var log = new MessageLog();
+    var selection = new AddressSet(caller.getEntryPoint());
+    var analyzer = new DartAbiAnalyzer();
+    // A Decompiler window may already be open when the user starts analysis.
+    var dc = new DecompInterface();
+    try {
+      require(dc.openProgram(p), dc.getLastMessage());
+      require(analyzer.added(p, selection, monitor, log), log.toString());
+      require("__dart_mint".equals(overrideName(0x1307)), "Mint contract " + log);
+      require("__dart_array_barrier".equals(overrideName(0x1310)), "barrier contract " + log);
+      dc.flushCache();
+      var result = dc.decompileFunction(caller, 20, monitor);
+      require(result.decompileCompleted(), result.getErrorMessage());
+      var code = result.getDecompiledFunction().getC();
+      require(!code.contains("extraout_RDX"), code);
+    } finally {
+      dc.dispose();
+    }
+    facts.remove(record.add(16));
+    require(analyzer.added(p, selection, monitor, log), log.toString());
+    require(overrideName(0x1307) == null && "__dart_array_barrier".equals(overrideName(0x1310)),
+        "reanalysis must withdraw only the unsupported contract");
+  }
+
+  private String overrideName(long site) {
+    for (var symbol : currentProgram.getSymbolTable().getSymbols(toAddr(site))) {
+      var override = HighFunctionDBUtil.readOverride(symbol);
+      if (override != null) {
+        return ((ghidra.program.model.listing.FunctionSignature) override.getDataType())
+            .getCallingConventionName();
+      }
+    }
+    return null;
   }
 
   private String decompile(Function f) {

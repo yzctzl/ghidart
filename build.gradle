@@ -81,6 +81,49 @@ def prepareAarch64Language = tasks.register('prepareAarch64Language') {
     }
 }
 
+// Native decompiler processes read these models when they open the program.
+// Derive fixed SDK helpers from the register-saving stack check so a window
+// opened before function analysis uses the same ABI as a newly opened one.
+def prepareX64CompilerSpec = tasks.register('prepareX64CompilerSpec') {
+    def source = new File(languageDir, 'x64dart.cspec')
+    def target = new File(languageDir, 'x64dart-managed.cspec')
+    inputs.file(source)
+    outputs.file(target)
+    doLast {
+        def spec = new groovy.xml.XmlParser(false, false).parse(source)
+        def guard = spec.prototype.find { it.@name == '__dart_stack_check' }
+        def add = { name, inputs, result, clobbers ->
+            def model = guard.clone()
+            model.@name = name
+            def stack = model.input[0].pentry[0]
+            model.input[0].remove(stack)
+            inputs.each { reg ->
+                model.input[0].appendNode('pentry', [minsize: 1, maxsize: 8])
+                    .appendNode('register', [name: reg])
+            }
+            model.input[0].append(stack)
+            if (result) {
+                model.output[0].appendNode('pentry', [minsize: 1, maxsize: 8])
+                    .appendNode('register', [name: result])
+            }
+            model.unaffected.register.findAll { it.@name in clobbers }.each { reg ->
+                model.unaffected[0].remove(reg)
+                model.killedbycall[0].append(reg)
+            }
+            spec.append(model)
+        }
+        // GenerateSharedStubGeneric saves GPRs. AllocateMintABI's fast path
+        // also uses RBX. Card marking consumes R13 and FpuTMP is volatile.
+        def xmm = (0..15).collect { 'XMM' + it }
+        add('__dart_guard', [], null, xmm)
+        add('__dart_mint', [], 'RAX', ['RAX', 'RBX'] + xmm)
+        add('__dart_mint_fpu', [], 'RAX', ['RAX', 'RBX'])
+        add('__dart_array_barrier', ['RAX', 'RDX', 'R13'], null, ['R13', 'XMM15'])
+        add('__dart_range_error', ['RAX', 'RBX'], null, xmm)
+        target.setText(groovy.xml.XmlUtil.serialize(spec), 'UTF-8')
+    }
+}
+
 // A short-lived ARM64 ABI kept the heap base in x23. Derive its model from
 // the common specification so fixes never require maintaining a second copy.
 def prepareDartCompilerSpecs = tasks.register('prepareDartCompilerSpecs') {
@@ -149,12 +192,12 @@ def verifySources = tasks.register('verifySources') {
 
 tasks.named('buildExtension') {
     includeEmptyDirs = false
-    dependsOn verifySources, prepareX64Language, prepareAarch64Language, prepareDartCompilerSpecs, tasks.named('compileDartLanguage')
+    dependsOn verifySources, prepareX64Language, prepareX64CompilerSpec, prepareAarch64Language, prepareDartCompilerSpecs, tasks.named('compileDartLanguage')
     // Ghidra copies the project directory, including ignored local files.
     // Ship only the declared extension files and the languages built here.
     include 'extension.properties', 'Module.manifest', 'LICENSE', 'NOTICE', 'README*.md', 'doc/*.md',
         'ghidart.jar', 'ghidart-src.zip', 'data/README.txt', 'data/sleighArgs.txt',
-        'data/languages/x64dart.*', 'data/languages/x86-64.dwarf',
+        'data/languages/x64dart.*', 'data/languages/x64dart-managed.cspec', 'data/languages/x86-64.dwarf',
         'data/languages/AARCH64.ldefs', 'data/languages/AARCH64.dwarf', 'data/manuals/AARCH64.idx',
         'data/languages/AARCH64dart.*', 'data/languages/AARCH64dart-r23.cspec'
 }

@@ -3,7 +3,7 @@
   <language processor="x86" endian="little" size="64" variant="dart" version="1.0"
             slafile="x64dart.sla" processorspec="x64dart.pspec" id="x86:LE:64:dart">
     <description>Dart AOT x64 using Ghidra's x86-64 decoder</description>
-    <compiler name="dart" spec="x64dart.cspec" id="dart"/>
+    <compiler name="dart" spec="x64dart-managed.cspec" id="dart"/>
     <external_name tool="DWARF.register.mapping.file" name="x86-64.dwarf"/>
   </language>
 </language_definitions>

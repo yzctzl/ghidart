@@ -125,7 +125,9 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 检查入口时要多走一步。表里的 PC 指向代码块首字节，可能是分派失败时才用到的跳板。假如一个 ARM64 代码块从 `0x1000` 开始，带有接收者检查，普通调用可能直接进 `0x1014` 或 `0x1018`。两者相差一条指令，原因是旧版可以直接读出 16 位类 ID，新版要先读对象头再提取类 ID。完整快照下，`EntryLayout` 给出偏移，`Code.payloadInfo` 决定是否要加上它。遇到函数名或分发表引用落错地址，查 `Snapshot.codeTarget`，这里能同时看到指令表槽位、代码块起点和正常入口。
 
-如果只剩指令表，单靠表里的 PC 看不出这段代码有没有接收者检查。`DartFunctionAnalyzer.normalEntryOffset` 根据 ARM64 入口序列确认偏移，`tableUnits` 再把主入口和备用入口交给同一个 `applyBoundaries`。数据库里的 `InstructionsTable` 表示这条路径，`PARTIAL` 还包括保留 VM 或 `enrich` 中某个展示步骤失败等情况。
+如果只剩指令表，单靠表里的 PC 看不出这段代码有没有接收者检查。[DartArm64Entries](../src/main/java/ghidart/analysis/DartArm64Entries.java) 和 [DartX64Entries](../src/main/java/ghidart/analysis/DartX64Entries.java) 各自用 `normalEntryOffset` 检查入口。比如在 x64 上，开头跳往 THR 槽位的指令也可能只是尾调用。只有后面的类 ID 比较失败时确实跳回这个位置，才能认出这一类接收者检查。确认偏移后，`tableUnits` 再把主入口和备用入口交给同一个 `applyBoundaries`。数据库里的 `InstructionsTable` 表示这条路径，`PARTIAL` 还包括保留 VM 或 `enrich` 中某个展示步骤失败等情况。
+
+如果连指令表也读不到，就没有可靠的载荷起点了。此时 x64 先在限定的指令区里寻找保存 RBP、建立栈帧的位置。这个办法会漏掉没有栈帧、也没有已知调用者的函数。对变长指令来说，立即数中还可能恰好出现相同的字节。因此两个架构都把候选交回 `DartFunctionAnalyzer.Discovery`。它沿调用和分支追踪，检查每条指令是否完整落在范围内，并让已有函数和直接调用优先于扫描结果。
 
 ## 4. 函数已经存在，参数、字段或伪代码为什么还不对
 
@@ -142,6 +144,10 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 按默认设置运行函数分析时，先在 [DartAbiAnalyzer](../src/main/java/ghidart/analysis/DartAbiAnalyzer.java) 的 `prepareSelection` 设断点。这里会把一部分还没有原型的被调用函数纳入分析，让反编译器知道调用会用到哪些参数。脚本直接调用 `added` 时只处理传入范围。如果菜单和脚本结果不同，先比较它们实际分析了哪些函数。
 
 遇到 `Dart: incomplete CFG`，先回查函数体和控制流。范围正确时，检查手工或导入的原型是否已生效。自动推断会先用 [DartThreadCalls](../src/main/java/ghidart/analysis/DartThreadCalls.java) 和 RuntimeEntry 识别器补充辅助调用的约定，再调用 Ghidra 的 `DecompilerParameterIdCmd`，最后根据函数返回路径补上托管返回值的位置。比如调用后写了 x1，x0 里的单个返回值还在，但 x0、x1 组成的双返回值就不完整了。`ReturnContracts` 向当前编译器规格查询三种返回位置，再检查每条路径上写过哪些字节。只有完整的整数返回位置才会用来传播 Dart 对象。
+
+看 [dispatch.dart](../tests/fixtures/dispatch.dart) 里的 `localNested`，第二个参数从函数入口一直留在 RSI 中。x64 的栈检查慢路径也有一次间接调用。如果把它当作普通函数，反编译器就会认为 RSI 可能被改写，后面调用 `fetch` 时便找不到原来的参数。[DartX64Helpers](../src/main/java/ghidart/analysis/DartX64Helpers.java) 检查 RSP 和 THR 槽位的比较、进入慢路径的条件，以及返回后是否跳回原来的继续执行点。只有这条路径成立，才会为这个调用点应用 `__dart_stack_check`。至于 `fetch` 实际读的是 SIL 的一个字节，两个实现都必须给出一致的物理位置，才能让 [DartDispatchCalls](../src/main/java/ghidart/analysis/DartDispatchCalls.java) 把这个参数交还给反编译器。
+
+同样一条对象池读取，在 x64 上看到的是 `[R15 + 0x17]`，在槽位视图里却应该找 `PP+0x18`。原因在于 R15 保留了对象指针的标签位。扫描指令和分析 SSA 时都从 `DartTarget.poolTag()` 开始累计偏移，后面的槽位查找不用再区分架构。[x64dart.slaspec](../data/languages/x64dart.slaspec) 保留原始读取，只给直接从 R15 加载的 MOV 增加一个标记。槽位的值可以改变时，反编译窗口仍显示读取操作。
 
 以 `await` 为例，带类型检查的版本还要把类型实参传给 VM。看起来几乎一样的两个调用，在 ARM64 上一个只读 x0，另一个还要读 x1。要是共用一个调用约定，Ghidra 就会按先注册的那一种解释后面的调用。[DartArm64Helpers.frameEffect](../src/main/java/ghidart/analysis/DartArm64Helpers.java) 检查保存调用者栈帧时有没有额外压入 x1，给两种原型分别命名。排查时先检查这里返回的参数，再看 `DartThreadCalls.recoverContracts` 有没有写入调用点。后者只更新插件自己写入且未被用户改动的原型。
 

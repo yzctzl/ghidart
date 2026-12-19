@@ -1,0 +1,12 @@
+@include "$(x86)/data/languages/x86-64.slaspec"
+
+# Preserve ia.sinc's MOV load and address calculation. REX.B with r/m=7
+# selects R15 (tagged PP). The marker is an identity unless the decompiler
+# can prove a stable string at this site via DartConstantPool.
+define pcodeop dart_pool_value;
+:MOV Reg64,rm64 is longMode=1 & lockprefx=0 & vexMode=0 & opsize=2 & addrsize=2
+ & rexBprefix=1 & byte=0x8b; rm64 & Reg64 ... & mod!=3 ... & r_m=7 ...
+{
+ Reg64 = rm64;
+ Reg64 = dart_pool_value(Reg64);
+}

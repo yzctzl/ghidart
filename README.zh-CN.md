@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-用于分析 ARM64 Dart AOT 的 Ghidra 扩展，支持 ELF 和 Mach-O。可以恢复 Dart 函数边界和调用约定、读取快照对象，并在 Ghidra 的 Listing 和原生反编译窗口里追踪类、字段、池值和字符串。已有匹配的 `b4a.json` 时，也可以导入其中的分析结果。
+用于分析 ARM64 和 x64 Dart AOT 的 Ghidra 扩展，支持 ELF 和 Mach-O。可以恢复 Dart 函数边界和调用约定、读取快照对象，并在 Ghidra 的 Listing 和原生反编译窗口里追踪类、字段、池值和字符串。已有匹配的 `b4a.json` 时，也可以导入其中的分析结果。
 
 ## 安装
 
@@ -27,7 +27,7 @@ export GHIDRA_INSTALL_DIR=/path/to/ghidra_12.2_PUBLIC
 
 Android 通常只需 `libapp.so`。如果快照里的预定义符号数量发生变化，插件会尝试从同目录的配套 ARM64 `libflutter.so` 读取 Stub 表，核对变化后的根引用。
 
-1. ELF 选择 **Dart AOT ELF**。Mach-O 使用 Ghidra 原生加载器，选择 ARM64 slice、语言 `AARCH64:LE:64:dart` 和编译器 `dart`。对已确认用 x23 作为独立堆基址的 Dart 2.13 时代样本，选 `dart-r23`。ELF 的快照标记经过修改时，可以在原生 ELF 加载器中手动选择 Dart 语言。
+1. ELF 选择 **Dart AOT ELF**。Mach-O 使用 Ghidra 原生加载器，选择对应架构的切片。ARM64 使用 `AARCH64:LE:64:dart`，x64 使用 `x86:LE:64:dart`，编译器都选 `dart`。对已确认用 x23 作为独立堆基址的 Dart 2.13 时代样本，选 `dart-r23`。ELF 的快照标记经过修改时，可以在原生 ELF 加载器中手动选择 Dart 语言。
 2. 在 CodeBrowser 中打开程序，接受 Ghidra 的分析提示，保持 **Dart Program Analysis** 开启。它先读取快照对象和函数范围，再从匹配的 `b4a.json` 补充名称和布局。快照解码失败时仍可使用导出的边界。两者都无法提供边界时，插件先检查独立指令表，再对剩余的 Dart 代码做机器码分析。**Dart Native Stack** 和 **Dart Native References** 单独处理原生函数。在 **Dart → Analysis Status** 和 Console 查看结果。
 3. 在函数上打开 Decompiler。需要深入恢复 ABI 和值来源时，使用 **Dart → Analyze Functions…**。没有框选时默认分析当前函数，有框选时分析与范围相交的函数；对话框会显示数量。分析全部函数必须显式选择范围。
 
@@ -44,7 +44,11 @@ Android 通常只需 `libapp.so`。如果快照里的预定义符号数量发生
 
 ## 兼容性与验证
 
-**项目仍处于实验阶段，正确性和稳定性只在选定样本上验证过。** ARM64 机器码分析以 Dart 2.10 为目标起点，快照解析覆盖已适配的格式。发布基线为 **Dart 3.14.2**，已实测普通与混淆的 ARM64 ELF 快照、SIMD 常量及未知快照 hash。历史回归覆盖 **21 个选定版本的 42 份 ELF 样本**，此前另有两份 Mach-O 样本通过验证。原生反编译抽查仍保留已知的字符串字面量交付缺口。并非每个 SDK 版本和平台组合都已实测，本轮也未新增 3.14.2 Mach-O 验证。 [各类验收分别能说明什么](doc/GUIDE.zh-CN.md#这几种验收分别能说明什么)。
+**项目仍处于实验阶段，正确性和稳定性只在选定样本上验证过。**
+
+x64 已接入 Dart 托管调用、快照和 b4a 导入，以及直接从对象池加载常量的分析。进入原生运行时的调用和 FFI 回调表目前只有 ARM64 的专门规则。分析 Windows Flutter 应用时，请导入 ELF 格式的 `data/app.so`，目前不支持 PE 文件。
+
+ARM64 机器码分析以 Dart 2.10 为目标起点，快照解析覆盖已适配的格式。发布基线为 **Dart 3.14.2**，已实测普通与混淆的 ARM64 ELF 快照、SIMD 常量及未知快照 hash。历史回归覆盖 **21 个选定版本的 42 份 ELF 样本**，此前另有两份 Mach-O 样本通过验证。原生反编译抽查仍保留已知的字符串字面量交付缺口。并非每个 SDK 版本和平台组合都已实测，本轮也未新增 3.14.2 Mach-O 验证。 [各类验收分别能说明什么](doc/GUIDE.zh-CN.md#这几种验收分别能说明什么)。
 
 ## 文档
 

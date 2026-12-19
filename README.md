@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A Ghidra extension for ARM64 Dart AOT in ELF and Mach-O. It recovers Dart
+A Ghidra extension for ARM64 and x64 Dart AOT in ELF and Mach-O. It recovers Dart
 function boundaries and calling conventions, reads snapshot objects, and
 connects classes, fields, pool values and strings to Ghidra's Listing and native
 decompiler. A matching `b4a.json` can supply additional analysis.
@@ -34,7 +34,8 @@ An ordinary window reload can retain the stale Gradle import settings.
 On Android, `libapp.so` normally suffices. If the predefined symbol count changes, ghi-dart can check the shifted roots against a matching ARM64 `libflutter.so` in the same directory.
 
 1. For ELF, select **Dart AOT ELF**. For Mach-O, use Ghidra's loader, select the
-   ARM64 slice and language `AARCH64:LE:64:dart`, and choose compiler `dart`.
+   matching slice and choose `AARCH64:LE:64:dart` for ARM64 or `x86:LE:64:dart`
+   for x64. Choose compiler `dart`.
    Use `dart-r23` for Dart 2.13-era binaries known to use x23 as a dedicated heap
    base. For ELF with modified snapshot markers, select the Dart language manually
    in the standard ELF loader.
@@ -81,6 +82,11 @@ incomplete stages; existing valid results and user edits are preserved.
 ## Compatibility and validation
 
 **Experimental. Correctness and stability have only been tested on selected samples.**
+The x64 backend supports managed Dart calls, snapshot and b4a imports, and
+direct object-pool loads. Native runtime transitions and FFI callback tables
+still have ARM64-specific rules. On Windows, import the Flutter ELF
+`data/app.so`. PE files are outside the current scope.
+
 ARM64 machine-code analysis targets Dart 2.10 onward. Snapshot decoding covers
 selected layouts. The release baseline is **Dart 3.14.2**, tested with normal and
 obfuscated ARM64 ELF snapshots, SIMD constants and unknown snapshot hashes.

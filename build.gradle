@@ -21,11 +21,11 @@ def officialAarch64Dir = new File(
     ghidraInstallDir, 'Ghidra/Processors/AARCH64/data/languages')
 def officialAarch64ManualDir = new File(
     ghidraInstallDir, 'Ghidra/Processors/AARCH64/data/manuals')
-// x64 needs no custom decoder. Preserve the stock processor context and
+// Preserve the stock x64 processor context and
 // physical register names, adding only the Dart roles used by shared analysis.
 def prepareX64Language = tasks.register('prepareX64Language') {
     def x86 = new File(ghidraInstallDir, 'Ghidra/Processors/x86/data/languages')
-    def assets = ['x86-64.sla', 'x86-64.dwarf']
+    def assets = ['x86-64.dwarf']
     def source = new File(x86, 'x86-64.pspec')
     def spec = new File(languageDir, 'x64dart.pspec')
     inputs.file(source)
@@ -39,6 +39,10 @@ def prepareX64Language = tasks.register('prepareX64Language') {
             into languageDir
         }
         def xml = new groovy.xml.XmlParser(false, false).parse(source)
+        def libs = xml.properties[0].property.find { it.@key == 'useropLibs' }
+        libs.@value = libs.@value + ',ghidart.pool'
+        xml.properties[0].appendNode('property', [key: 'pcodeInjectLibraryClass',
+            value: 'ghidart.analysis.DartPcodeInjectLibrary'])
         ['Stack', 'x86 Constant Reference Analyzer'].each { name ->
             xml.properties[0].appendNode('property', [key: "Analyzers.${name}", value: 'false'])
         }
@@ -98,26 +102,38 @@ def prepareDartCompilerSpecs = tasks.register('prepareDartCompilerSpecs') {
 
 // The official module macro keeps both builds and user-directory installations
 // independent of checkout paths; no official source files are copied or patched.
-def compileDartLanguage = tasks.register('compileDartLanguage', Exec) {
-    group = 'build'
-    description = 'Compile the Dart wrapper over the installed official ARM64 sources.'
-    def wrapper = new File(languageDir, 'AARCH64dart.slaspec')
-    def argumentsFile = file('data/sleighArgs.txt')
-    inputs.files(wrapper, argumentsFile, new File(ghidraInstallDir, 'Ghidra/application.properties'))
-    inputs.files(fileTree(officialAarch64Dir) { include '*.sinc' })
-    outputs.file(new File(languageDir, 'AARCH64dart.sla'))
+def languageCompilers = ['AARCH64', 'x86'].collect { processor ->
+    def name = processor == 'AARCH64' ? 'AARCH64dart' : 'x64dart'
+    def sources = new File(ghidraInstallDir, "Ghidra/Processors/${processor}/data/languages")
+    tasks.register("compile${name}", Exec) {
+        group = 'build'
+        description = "Compile the Dart wrapper over the installed ${processor} sources."
+        def wrapper = new File(languageDir, "${name}.slaspec")
+        def output = new File(languageDir, "${name}.sla")
+        def argumentsFile = file('data/sleighArgs.txt')
+        inputs.files(wrapper, argumentsFile, new File(ghidraInstallDir, 'Ghidra/application.properties'))
+        inputs.files(fileTree(sources) { include '*.sinc', '*.slaspec' })
+        outputs.file(output)
+        doFirst {
+            def windows = System.getProperty('os.name').toLowerCase().startsWith('windows')
+            def launcher = new File(ghidraInstallDir, windows ? 'support/sleigh.bat' : 'support/sleigh')
+            def arguments = [launcher.absolutePath, '-i', argumentsFile.absolutePath,
+                wrapper.absolutePath, output.absolutePath]
+            commandLine(windows ? ['cmd', '/c'] + arguments : arguments)
+        }
+    }
+}
+
+// Ghidra's development launcher reads these options under build/tmp.
+tasks.register('compileDartLanguage') {
+    dependsOn languageCompilers
+    inputs.file('data/sleighArgs.txt')
     outputs.file(layout.buildDirectory.file('tmp/sleighArgs.txt'))
-    doFirst {
-        // Ghidra's development launcher reads the same options under build/tmp.
+    doLast {
         copy {
-            from argumentsFile
+            from 'data/sleighArgs.txt'
             into layout.buildDirectory.dir('tmp')
         }
-        def windows = System.getProperty('os.name').toLowerCase().startsWith('windows')
-        def launcher = new File(ghidraInstallDir, windows ? 'support/sleigh.bat' : 'support/sleigh')
-        def arguments = [launcher.absolutePath, '-i', argumentsFile.absolutePath,
-            wrapper.absolutePath, new File(languageDir, 'AARCH64dart.sla').absolutePath]
-        commandLine(windows ? ['cmd', '/c'] + arguments : arguments)
     }
 }
 
@@ -133,12 +149,12 @@ def verifySources = tasks.register('verifySources') {
 
 tasks.named('buildExtension') {
     includeEmptyDirs = false
-    dependsOn verifySources, prepareX64Language, prepareAarch64Language, prepareDartCompilerSpecs, compileDartLanguage
+    dependsOn verifySources, prepareX64Language, prepareAarch64Language, prepareDartCompilerSpecs, tasks.named('compileDartLanguage')
     // Ghidra copies the project directory, including ignored local files.
     // Ship only the declared extension files and the languages built here.
     include 'extension.properties', 'Module.manifest', 'LICENSE', 'NOTICE', 'README*.md', 'doc/*.md',
         'ghidart.jar', 'ghidart-src.zip', 'data/README.txt', 'data/sleighArgs.txt',
-        'data/languages/x64dart.*', 'data/languages/x86-64.sla', 'data/languages/x86-64.dwarf',
+        'data/languages/x64dart.*', 'data/languages/x86-64.dwarf',
         'data/languages/AARCH64.ldefs', 'data/languages/AARCH64.dwarf', 'data/manuals/AARCH64.idx',
         'data/languages/AARCH64dart.*', 'data/languages/AARCH64dart-r23.cspec'
 }
@@ -254,10 +270,10 @@ offline('engineTest', 'ghidart.snapshot.EngineRootsTest', 'Check paired Flutter 
 
 // Only the synthetic suites belong to check. Real inputs stay outside Git.
 [
-    integrationTest: 'Check synthetic ARM64 analysis in a disposable Ghidra project.',
+    integrationTest: 'Check synthetic ARM64 and x64 analysis in a disposable Ghidra project.',
     dispatchTest: 'Check call arguments and result fields on compiled Dart fixtures.',
     regressionTest: 'Compare snapshot and b4a results in both import orders.',
-    compatibilityTest: 'Check full snapshot analysis across local ARM64 images.',
+    compatibilityTest: 'Check full snapshot analysis across local Dart images.',
     tableTest: 'Check function recovery after damaging snapshot data in disposable projects.'
 ].each { suite, summary ->
     tasks.register(suite, Exec) {

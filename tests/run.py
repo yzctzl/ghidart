@@ -24,12 +24,12 @@ def runtime_files(jar):
         return {n: z.read(n) for n in z.namelist() if not n.startswith("help/")}
 
 
-def run(name, binary, checks, auto=False):
+def run(name, binary, checks, auto=False, *, processor=None):
     with Path(binary).open("rb") as stream:
         header = stream.read(20)
     x64 = ((header.startswith(b"\x7fELF") and header[18:20] == b"\x3e\0")
            or header.startswith(bytes.fromhex("cffaedfe07000001")))
-    language = "x86:LE:64:dart" if x64 else "AARCH64:LE:64:dart"
+    language = (processor or ("x86" if x64 else "AARCH64")) + ":LE:64:dart"
     cmd = [str(home / "support/analyzeHeadless"), str(profile), name,
            "-import", str(binary), "-processor", language, "-cspec", "dart",
            "-scriptPath", str(scripts), "-deleteProject"]
@@ -68,11 +68,13 @@ with tempfile.TemporaryDirectory(dir=work) as temp:
     env = dict(os.environ, JAVA_TOOL_OPTIONS=f'-Dapplication.settingsdir="{profile}" '
                f'-Dapplication.cachedir="{profile}/cache" -Djava.io.tmpdir="{profile}"')
     if suite == "integrationTest":
-        # The tests build their own ProgramDB. Use a single ARM64 ret as the import.
+        # The tests build their own ProgramDB. Import one return instruction per processor.
         seed = profile / "ret.bin"
         seed.write_bytes(bytes.fromhex("c0035fd6"))
         run("arm64", seed, [("VerifyDartTaskFlow", "DART_TASK_FLOW_PASS"),
                             ("VerifyDartObjectChain", "DART_OBJECT_CHAIN_PASS")])
+        seed.write_bytes(bytes.fromhex("c3"))
+        run("x64", seed, [("VerifyDartX64", "X64_PASS")], processor="x86")
     elif suite == "dispatchTest":
         for i, binary in enumerate(inputs):
             print(binary, flush=True)

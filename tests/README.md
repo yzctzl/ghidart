@@ -11,7 +11,7 @@ It needs no Dart SDK, b4a export or downloaded app.
 | Extension contents and language dependencies | `verifyExtension` | [Build](../build.gradle) | Built ZIP and language declarations, in `check` |
 | SDK class IDs, deferred code and entry offsets | `testSnapshotLayouts` | [Layout checks](offline/SnapshotLayoutTest.java) | Synthetic, in `check` |
 | Image identity, slice offsets, entry roles or invalid ranges | `testCodeIndex` | [CodeIndexTest](offline/CodeIndexTest.java) | Synthetic, in `check` via `test` |
-| Analysis lifecycle, dispatch, field access or literals | `integrationTest` | [Task flow](headless/VerifyDartTaskFlow.java), [object chain](headless/VerifyDartObjectChain.java) | Synthetic, in `check` |
+| Analysis lifecycle, dispatch, field access or literals | `integrationTest` | [Task flow](headless/VerifyDartTaskFlow.java), [object chain](headless/VerifyDartObjectChain.java), [x64](headless/VerifyDartX64.java) | Synthetic, in `check` |
 | Binary and b4a pairing | `verifySamples` | [VerifyB4a](offline/VerifyB4a.java) | Sample directories |
 | VM roots or Flutter engine pairing | `engineTest` | [EngineRootsTest](offline/EngineRootsTest.java) | Paired images |
 | Dynamic call arguments and returned fields | `dispatchTest` | [Dispatch](headless/VerifyDartDispatch.java) | Compiled [Dart fixture](fixtures/dispatch.dart), no sidecar |
@@ -61,12 +61,12 @@ binary, matching export, and hexadecimal RVAs of four functions from
 ["local/app.so", "local/b4a.json", "make=117070", "use=1170c4", "method=117084", "greet=11705c"]
 ```
 
-To regenerate, use matching SDK and ARM64 gen_snapshot builds. Compile with
+To regenerate, use matching SDK and target-specific gen_snapshot builds. Compile with
 `dartaotruntime gen_kernel_aot.dart.snapshot --platform=vm_platform_strong.dill --aot --tfa -o local/main.dill tests/fixtures/main.dart`
 using the paths in that SDK. Then run
 `gen_snapshot --no-inline-alloc --snapshot_kind=app-aot-elf --elf=local/app.so --save-debugging-info=local/app.debug.so local/main.dill`.
 Export the resulting image with b4a. Recheck RVAs against the new export,
-including Frozen.readSelf for method. Never reuse addresses by SDK version.
+using the closure wrapper of Frozen.readSelf for method. Never reuse addresses by SDK version.
 
 The suite checks startup with invalid and valid sidecars, both standalone
 sources, both import orders, and a simulated VM-only graph with an export.
@@ -80,6 +80,9 @@ Compile [dispatch.dart](fixtures/dispatch.dart) with the same commands as
 above, replacing `main.dart` with `dispatch.dart`. Use `--strip` in place of
 `--save-debugging-info=...` and keep each image away from any `b4a.json`.
 List the paths in `local/dispatchTest.json` and run `./gradlew dispatchTest`.
+The runner reads the ELF or thin Mach-O header. Include both ARM64 and
+x64 images. On x64, run both Linux (full pointers) and Android (compressed
+pointers) with the same input kernel to exercise both field loads.
 
 Two implementations ignore their receiver and read the flag in the next
 register. The caller forwards that flag unchanged. Check that both targets
@@ -90,7 +93,7 @@ devirtualizes this call needs a new fixture to exercise the same behavior.
 
 ### SDK and platform compatibility
 
-For `./gradlew compatibilityTest`, put a JSON array of standalone ARM64 binary
+For `./gradlew compatibilityTest`, put a JSON array of standalone ARM64 or x64 binary
 paths in `local/compatibilityTest.json`. Use directories without sidecars.
 Include an early format, an obfuscated image, a current unknown-hash image and
 Mach-O. Each import must publish the isolate without partial recovery.

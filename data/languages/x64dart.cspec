@@ -112,4 +112,10 @@
     </unaffected>
     <killedbycall><register name="R11"/></killedbycall>
   </prototype>
+  <callotherfixup targetop="dart_pool_value">
+    <pcode dynamic="true">
+      <input name="loaded" size="8" />
+      <output name="value" size="8" />
+    </pcode>
+  </callotherfixup>
 </compiler_spec>

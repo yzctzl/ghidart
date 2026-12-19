@@ -26,12 +26,14 @@ public class VerifyDartDispatch extends GhidraScript {
     if (!new DartValueAnalyzer().analyzeFunction(currentProgram, caller, monitor, log))
       throw new AssertionError(log.toString());
     var facts = DartValueAnalyzer.savedValues(currentProgram, caller);
-    var targets = facts.uses().stream().filter(u -> u.kind().equals("call-target")).toList();
+    var targets = facts.uses().stream().filter(u -> u.kind().equals("call-target") && u.origin() == null).toList();
     if (targets.size() != 2 || !caller.getCalledFunctions(monitor).containsAll(methods))
       throw new AssertionError("Expected both fetch implementations: " + targets);
     String site = targets.get(0).site();
+    // TEST SIL consumes one byte. ARM64 tests a W register.
+    int flagWidth = currentProgram.getLanguage().getProcessor().toString().equals("x86") ? 1 : 4;
     if (!site.equals(targets.get(1).site()) || facts.calls().stream().noneMatch(
-        c -> c.site().equals(site) && c.input() == 1 && c.width() == 4))
+        c -> c.site().equals(site) && c.input() == 1 && c.width() == flagWidth))
       throw new AssertionError("Missing forwarded flag at " + site);
     var dc = new DecompInterface();
     try {
@@ -40,7 +42,7 @@ public class VerifyDartDispatch extends GhidraScript {
       if (!result.decompileCompleted()) throw new AssertionError(result.getErrorMessage());
       var code = result.getDecompiledFunction().getC();
       println(code);
-      if (caller.getParameterCount() != 2 || !code.contains("->text")
+      if (caller.getParameterCount() != 2 || code.contains("extraout_") || !code.contains("->text")
           || !code.replaceAll("\\s+", "").contains("," + caller.getParameter(1).getName() + ");"))
         throw new AssertionError("Missing argument or returned field: " + code);
     } finally {

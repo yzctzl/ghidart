@@ -122,7 +122,7 @@ final class DartDispatchCalls {
       var inputs = new ArrayList<VariableStorage>();
       for (int i = 0; i < prototype.getNumParams(); i++) {
         var storage = prototype.getParam(i).getStorage();
-        if (!storage.isRegisterStorage() || (storage.size() != 4 && storage.size() != 8)) return null;
+        if (!storage.isRegisterStorage() || storage.size() > 8) return null;
         var register = program.getRegister(storage.getFirstVarnode().getAddress(), 8);
         if (register == null || !abi.positional().contains(register.getName())) return null;
         if (register.equals(receiver) && storage.size() == 8) continue;

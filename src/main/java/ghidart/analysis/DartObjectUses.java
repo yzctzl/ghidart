@@ -121,7 +121,7 @@ final class DartObjectUses {
     for (var parameter : function.getParameters()) {
       if (parameter.getSource().isHigherPriorityThan(SourceType.ANALYSIS)) return null;
       var storage = parameter.getVariableStorage().getVarnodes();
-      if (storage.length != 1 || storage[0].getSize() != 8 && storage[0].getSize() != 4) return null;
+      if (storage.length != 1 || storage[0].getSize() > 8) return null;
       var node = storage[0];
       // ARGS_DESC_REG (x4) is a separate SDK calling-convention input,
       // not a Dart positional argument. Keep it in the physical prototype,
@@ -132,9 +132,9 @@ final class DartObjectUses {
       }
       positional++;
       if (node.isRegister()) {
-        // Native recovery can expose only the used 32 bits of another input.
-        // It still occupies one ARM64 argument slot. The receiver itself must
-        // remain a complete tagged pointer; never promote w1 to an object.
+        // Another argument may only use a low byte (e.g. TEST SIL, 0x10).
+        // It still occupies one argument slot. The receiver itself must
+        // remain a complete tagged pointer.
         var reg = program.getRegister(node.getAddress(), 8);
         if (reg == null || !abi.positional().contains(reg.getName())) return null;
         if (reg.equals(program.getRegister(abi.receiver()))) {
@@ -305,9 +305,15 @@ final class DartObjectUses {
     for (var it = high.getPcodeOps(); it.hasNext();) {
       monitor.checkCancelled();
       var mask = it.next();
-      if (mask.getOpcode() != PcodeOp.INT_AND || !mask.getInput(1).isConstant()
-          || mask.getInput(1).getOffset() != (1L << bits) - 1) continue;
-      var shift = mask.getInput(0).getDef();
+      // A logical shift of the 32-bit tags word already removes all
+      // non-CID bits. Wider loads also need to discard the upper word.
+      PcodeOp shift = mask;
+      if (mask.getOpcode() == PcodeOp.INT_AND && mask.getInput(1).isConstant()
+          && mask.getInput(1).getOffset() == (1L << bits) - 1) {
+        shift = mask.getInput(0).getDef();
+      } else if (mask.getOpcode() != PcodeOp.INT_RIGHT || mask.getOutput().getSize() != 4) {
+        continue;
+      }
       if (shift == null || shift.getOpcode() != PcodeOp.INT_RIGHT
           || !shift.getInput(1).isConstant() || shift.getInput(1).getOffset() != Integer.SIZE - bits) continue;
       var load = shift.getInput(0).getDef();
@@ -517,12 +523,21 @@ final class DartObjectUses {
   /** Only the SDK's actual heap-base arithmetic restores a native pointer.
    * A zero-extended compressed reference alone remains a numeric tagged value.
    */
-  private boolean heapBase(Varnode node, int depth) {
+  private boolean heapBase(PcodeOp add, Varnode node, int depth) {
     if (node == null || depth > 8) return false;
     var op = node.getDef();
     if (op == null) return false;
     if (op.getOpcode() == PcodeOp.COPY || op.getOpcode() == PcodeOp.CAST) {
-      return heapBase(op.getInput(0), depth + 1);
+      return heapBase(add, op.getInput(0), depth + 1);
+    }
+    if (DartTarget.of(program) == DartTarget.X64) {
+      // Assembler::DecompressPointer adds a Thread word directly to the
+      // proven compressed reference. A separate Thread read is insufficient.
+      if (op.getOpcode() != PcodeOp.LOAD || node.getSize() != 8
+          || !op.getSeqnum().getTarget().equals(add.getSeqnum().getTarget())) return false;
+      var ins = program.getListing().getInstructionAt(add.getSeqnum().getTarget());
+      return ins != null && "ADD".equals(ins.getMnemonicString())
+          && DartX64Helpers.threadOffset(ins, 1) >= 0;
     }
     return DartSsaValues.isHeapBase(program, op);
   }
@@ -634,12 +649,12 @@ final class DartObjectUses {
               var b = op.getInput(1);
               if (op.getOpcode() == PcodeOp.INT_ADD && node.getSize() == 8) {
                 var pointer = value(a, high, cache, active, depth + 1, monitor);
-                if (pointer != null && pointer != CYCLE && pointer.compressed && heapBase(b, 0)) {
+                if (pointer != null && pointer != CYCLE && pointer.compressed && heapBase(op, b, 0)) {
                   result = pointer.at(pointer.displacement, false);
                   break;
                 }
                 pointer = value(b, high, cache, active, depth + 1, monitor);
-                if (pointer != null && pointer != CYCLE && pointer.compressed && heapBase(a, 0)) {
+                if (pointer != null && pointer != CYCLE && pointer.compressed && heapBase(op, a, 0)) {
                   result = pointer.at(pointer.displacement, false);
                   break;
                 }

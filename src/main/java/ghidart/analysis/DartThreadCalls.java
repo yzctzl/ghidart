@@ -249,7 +249,7 @@ final class DartThreadCalls {
     }
     if (overrides != 1) return false;
     var signature = DartRuntimeCalls.callSignature(program, caller, site);
-    if (signature == null || !saved.equals(fingerprint(signature))) return false;
+    if (signature == null || signature.hasNoReturn() || !saved.equals(fingerprint(signature))) return false;
     String name = signature.getCallingConventionName();
     return name != null && (name.equals("__dart_stack_check")
         || name.equals("__dart_array_barrier") || name.startsWith("__dart_barrier_x")

@@ -22,7 +22,7 @@ final class DartStubContracts {
   private DartStubContracts() {}
 
   enum Role {
-    TYPE_TEST, STATIC_INIT, GUARD, GUARD_FPU, RANGE_ERROR, RANGE_ERROR_FPU, MINT, MINT_FPU, ARRAY_BARRIER
+    TYPE_TEST, STATIC_INIT, GUARD, GUARD_FPU, RANGE_ERROR, RANGE_ERROR_FPU, MINT, MINT_FPU, ARRAY_BARRIER, NULL_ERROR
   }
 
   /** L2 root identities and retained Type owners supplement helper ABI when
@@ -86,6 +86,17 @@ final class DartStubContracts {
             case "stub.StackOverflowSharedWithoutFPURegs",
                 "object_store.stack_overflow_stub_without_fpu_regs_stub" ->
                     Role.GUARD;
+            // GenerateSharedStub calls these runtime entries with zero arguments
+            // and allow_return=false. Saving FPU state cannot change a successor.
+            case "stub.NullErrorSharedWithFPURegs", "stub.NullErrorSharedWithoutFPURegs",
+                "stub.NullArgErrorSharedWithFPURegs", "stub.NullArgErrorSharedWithoutFPURegs",
+                "stub.NullCastErrorSharedWithFPURegs", "stub.NullCastErrorSharedWithoutFPURegs",
+                "object_store.null_error_stub_with_fpu_regs_stub",
+                "object_store.null_error_stub_without_fpu_regs_stub",
+                "object_store.null_arg_error_stub_with_fpu_regs_stub",
+                "object_store.null_arg_error_stub_without_fpu_regs_stub",
+                "object_store.null_cast_error_stub_with_fpu_regs_stub",
+                "object_store.null_cast_error_stub_without_fpu_regs_stub" -> Role.NULL_ERROR;
             case "stub.RangeErrorSharedWithFPURegs",
                 "object_store.range_error_shared_with_fpu_regs_stub" ->
                     Role.RANGE_ERROR_FPU;

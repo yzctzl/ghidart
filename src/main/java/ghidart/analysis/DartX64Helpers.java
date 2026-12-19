@@ -33,7 +33,8 @@ final class DartX64Helpers implements DartThreadCalls.Helpers {
     if (role == null) return null;
     return switch (role) {
       case GUARD_FPU -> STACK_CHECK;
-      case GUARD -> new Helper("__dart_guard", List.of(), VoidDataType.dataType, false);
+      case GUARD, NULL_ERROR -> new Helper("__dart_guard", List.of(), VoidDataType.dataType,
+          role == DartStubContracts.Role.NULL_ERROR);
       case MINT, MINT_FPU -> new Helper(role == DartStubContracts.Role.MINT
           ? "__dart_mint" : "__dart_mint_fpu", List.of(), Undefined8DataType.dataType, false);
       case ARRAY_BARRIER -> new Helper("__dart_array_barrier",

@@ -46,6 +46,7 @@ final class DartArm64Helpers implements DartThreadCalls.Helpers {
         case TYPE_TEST -> new Contract("__dart_type_test", Model.TYPE_TEST,
             List.of("x0", "x1", "x2", "x3", "x8"), 0, false);
         case STATIC_INIT -> staticInitializer(program, target);
+        case NULL_ERROR -> shared(Model.GUARD, false, true);
         case GUARD -> shared(Model.GUARD, false, false);
         case GUARD_FPU -> shared(Model.GUARD, true, false);
         case ARRAY_BARRIER -> null; // barrierAt also checks the store and slot register.

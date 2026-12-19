@@ -129,10 +129,19 @@ public class VerifyDartX64 extends GhidraScript {
     } finally {
       dc.dispose();
     }
+    // A null cast cannot reach the adjacent code, even if the machine
+    // CALL falls through. Withdrawing the root must restore that path.
+    facts.add(record.add(16),
+        "{\"kind\":\"RootReference\",\"name\":\"object_store.null_cast_error_stub_without_fpu_regs_stub\"}");
+    require(analyzer.added(p, selection, monitor, log), log.toString());
+    var stopped = decompile(caller);
+    require("__dart_guard".equals(overrideName(0x1307))
+        && !stopped.contains(barrier.getName() + "("), "false fallthrough " + stopped);
     facts.remove(record.add(16));
     require(analyzer.added(p, selection, monitor, log), log.toString());
     require(overrideName(0x1307) == null && "__dart_array_barrier".equals(overrideName(0x1310)),
         "reanalysis must withdraw only the unsupported contract");
+    require(decompile(caller).contains(barrier.getName() + "("), "stale non-returning call");
   }
 
   private String overrideName(long site) {

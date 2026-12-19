@@ -21,8 +21,8 @@ def officialAarch64Dir = new File(
     ghidraInstallDir, 'Ghidra/Processors/AARCH64/data/languages')
 def officialAarch64ManualDir = new File(
     ghidraInstallDir, 'Ghidra/Processors/AARCH64/data/manuals')
-// Preserve the stock x64 processor context and
-// physical register names, adding only the Dart roles used by shared analysis.
+// Only the pinned pool and thread registers have permanent Dart names.
+// Retain the hardware aliases for register mappings and debugging.
 def prepareX64Language = tasks.register('prepareX64Language') {
     def x86 = new File(ghidraInstallDir, 'Ghidra/Processors/x86/data/languages')
     def assets = ['x86-64.dwarf']
@@ -46,7 +46,10 @@ def prepareX64Language = tasks.register('prepareX64Language') {
         ['Stack', 'x86 Constant Reference Analyzer'].each { name ->
             xml.properties[0].appendNode('property', [key: "Analyzers.${name}", value: 'false'])
         }
-        [R14: 'THR', R15: 'PP', R10: 'ARGS', R12: 'CODE_REG'].each { reg, role ->
+        [R14: 'THR', R15: 'PP'].each { reg, role ->
+            xml.register_data[0].appendNode('register', [name: reg, rename: role, alias: reg])
+        }
+        [R10: 'ARGS', R12: 'CODE_REG'].each { reg, role ->
             xml.register_data[0].appendNode('register', [name: reg, alias: role])
         }
         spec.setText(groovy.xml.XmlUtil.serialize(xml), 'UTF-8')

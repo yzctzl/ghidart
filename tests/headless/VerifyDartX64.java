@@ -67,6 +67,15 @@ public class VerifyDartX64 extends GhidraScript {
     // operand to RAX must leave an ordinary indirect call.
     guard(0x1101, "66", true);
     guard(0x1201, "46", false);
+    var region = new AddressSet(toAddr(0x1101), toAddr(0x1218));
+    ghidart.listing.DartSlotViews.publishThreadAccesses(p, region, monitor);
+    var thr = p.getAddressFactory().getAddressSpace("THR");
+    var refs = p.getReferenceManager();
+    require(refs.getReference(toAddr(0x1105), thr.getAddress(0x38), -1).getReferenceType().isRead()
+        && refs.getReference(toAddr(0x1110), thr.getAddress(0x240), -1).getReferenceType().isRead(),
+        "THR stack limit and slow path must point back to their instructions");
+    require(ghidart.listing.DartSlotViews.publishThreadAccesses(p, region, monitor) == 0,
+        "duplicate THR references on reanalysis");
     helperRoles();
     println("X64_PASS managed ABI, bounded CFG, PP literals, stack checks and SDK helper roles");
   }
@@ -90,7 +99,10 @@ public class VerifyDartX64 extends GhidraScript {
         log.toString());
     boolean found = "__dart_stack_check".equals(overrideName(start + 15));
     require(expected == found, "unexpected stack-check contract: " + log);
-    if (expected) require(!decompile(f).contains("extraout_"), "guard clobbered a live register");
+    if (expected) {
+      String code = decompile(f);
+      require(code.contains("THR") && !code.contains("extraout_"), code);
+    }
   }
 
   private void helperRoles() throws Exception {

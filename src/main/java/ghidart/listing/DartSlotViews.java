@@ -265,11 +265,11 @@ public final class DartSlotViews {
     var accesses = new LinkedHashMap<Long, List<ThreadAccess>>();
     long length = 0;
     var instructions = program.getListing().getInstructions(region, true);
-    monitor.initialize(region.getNumAddresses() / 4, "Linking observed THR offsets");
+    monitor.initialize(region.getNumAddresses(), "Linking observed THR offsets");
     while (instructions.hasNext()) {
       monitor.checkCancelled();
       var instruction = instructions.next();
-      monitor.increment();
+      monitor.increment(instruction.getLength());
       var offsets = new HashMap<Varnode, Long>();
       offsets.put(root, 0L);
       for (var op : instruction.getPcode()) {
@@ -305,6 +305,7 @@ public final class DartSlotViews {
         if (offset != null && output.getSize() == 8) offsets.put(output, offset);
       }
     }
+    monitor.setProgress(region.getNumAddresses());
     if (accesses.isEmpty()) return 0;
     Address start = model(program, "THR", length, monitor);
     try {

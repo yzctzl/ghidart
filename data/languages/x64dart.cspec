@@ -4,8 +4,8 @@
 <compiler_spec>
   <global>
     <range space="ram"/>
-    <register name="R14"/>
-    <register name="R15"/>
+    <register name="THR"/>
+    <register name="PP"/>
     <register name="MXCSR"/>
   </global>
   <stackpointer register="RSP" space="ram"/>
@@ -37,8 +37,8 @@
       <unaffected>
         <register name="RSP"/>
         <register name="RBP"/>
-        <register name="R14"/>
-        <register name="R15"/>
+        <register name="THR"/>
+        <register name="PP"/>
       </unaffected>
       <killedbycall>
         <register name="RAX"/>
@@ -89,8 +89,8 @@
       <register name="R10"/>
       <register name="R12"/>
       <register name="R13"/>
-      <register name="R14"/>
-      <register name="R15"/>
+      <register name="THR"/>
+      <register name="PP"/>
       <register name="RBP"/>
       <register name="RSP"/>
       <register name="XMM0"/>

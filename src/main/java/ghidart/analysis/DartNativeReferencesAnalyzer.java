@@ -1,5 +1,6 @@
 package ghidart.analysis;
 
+import ghidart.target.DartTarget;
 import ghidra.app.plugin.core.analysis.ConstantPropagationAnalyzer;
 import ghidra.app.services.AbstractAnalyzer;
 import ghidra.app.services.AnalyzerType;
@@ -33,7 +34,7 @@ public final class DartNativeReferencesAnalyzer extends AbstractAnalyzer {
   @Override
   public boolean canAnalyze(Program program) {
     nativeReferences.canAnalyze(program);
-    return "AARCH64:LE:64:dart".equals(program.getLanguageID().toString());
+    return DartTarget.supports(program);
   }
 
   @Override

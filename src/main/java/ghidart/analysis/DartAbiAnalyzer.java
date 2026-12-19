@@ -12,6 +12,7 @@
  */
 package ghidart.analysis;
 
+import ghidart.target.DartTarget;
 import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.app.cmd.function.DecompilerParameterIdCmd;
 import ghidra.app.decompiler.DecompInterface;
@@ -48,7 +49,7 @@ public final class DartAbiAnalyzer {
   public String getName() { return "Dart ABI"; }
 
   public boolean canAnalyze(Program program) {
-    return "AARCH64:LE:64:dart".equals(program.getLanguageID().toString());
+    return DartTarget.supports(program);
   }
 
   public boolean getDefaultEnablement(Program program) {

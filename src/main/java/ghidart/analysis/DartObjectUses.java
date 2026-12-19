@@ -1,5 +1,6 @@
 package ghidart.analysis;
 
+import ghidart.target.DartTarget;
 import ghidart.analysis.DartObjectIndex.Receiver;
 import ghidart.analysis.DartValueAnalyzer.ObjectUse;
 import ghidra.program.model.address.Address;
@@ -65,10 +66,12 @@ final class DartObjectUses {
 
   private final Program program;
   private final DartObjectIndex index;
+  private final DartTarget.ManagedAbi abi;
 
   DartObjectUses(Program program, DartObjectIndex index) {
     this.program = program;
     this.index = index;
+    this.abi = DartTarget.of(program).abi();
   }
 
   /** Match a complete recovered physical prototype to a required-argument entry.
@@ -92,7 +95,7 @@ final class DartObjectUses {
       // ARGS_DESC_REG (x4) is a separate SDK calling-convention input,
       // not a Dart positional argument. Keep it in the physical prototype,
       // but do not let its liveness invalidate an otherwise exact receiver.
-      if (node.isRegister() && node.getAddress().equals(program.getRegister("x4").getAddress())) {
+      if (node.isRegister() && node.getAddress().equals(program.getRegister("ARGS").getAddress())) {
         if (node.getSize() != 8) return null;
         continue;
       }
@@ -102,9 +105,8 @@ final class DartObjectUses {
         // It still occupies one ARM64 argument slot. The receiver itself must
         // remain a complete tagged pointer; never promote w1 to an object.
         var reg = program.getRegister(node.getAddress(), 8);
-        if (reg == null || !Set.of("x1", "x2", "x3", "x5", "x6", "x7",
-            "d0", "d1", "d2", "d3", "d4", "d5").contains(reg.getName())) return null;
-        if (reg.equals(program.getRegister("x1"))) {
+        if (reg == null || !abi.positional().contains(reg.getName())) return null;
+        if (reg.equals(program.getRegister(abi.receiver()))) {
           if (node.getSize() != 8) return null;
           register = node.getAddress();
         }
@@ -125,8 +127,8 @@ final class DartObjectUses {
     if (positional != receiver.parameters()) return null;
     if (!receiver.stackOnly() && register != null) return register;
     if (stack.size() != receiver.parameters()) return null;
-    for (int i = 0; i < receiver.parameters(); i++) if (!stack.containsKey(i * 8L)) return null;
-    long receiverSlot = (receiver.parameters() - 1) * 8L;
+    for (int i = 0; i < receiver.parameters(); i++) if (!stack.containsKey(abi.stackStart() + i * 8L)) return null;
+    long receiverSlot = abi.stackStart() + (receiver.parameters() - 1) * 8L;
     return stack.get(receiverSlot) == 8
         ? program.getAddressFactory().getStackSpace().getAddress(receiverSlot) : null;
   }
@@ -401,13 +403,7 @@ final class DartObjectUses {
     if (op.getOpcode() == PcodeOp.COPY || op.getOpcode() == PcodeOp.CAST) {
       return heapBase(op.getInput(0), depth + 1);
     }
-    if (op.getOpcode() != PcodeOp.INT_LEFT || !op.getInput(1).isConstant()
-        || op.getInput(1).getOffset() != 32) return false;
-    var base = op.getInput(0);
-    String name = program.getCompilerSpec().getCompilerSpecID().toString().equals("dart-r23") ? "x23" : "x28";
-    var register = program.getRegister(name);
-    return register != null && base.getSize() == 8 && base.getDef() == null
-        && base.getAddress().equals(register.getAddress());
+    return DartSsaValues.isHeapBase(program, op);
   }
 
   private ObjectValue value(Varnode node, HighFunction high, Values cache,
@@ -484,7 +480,7 @@ final class DartObjectUses {
                   && callee.getReturn().getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)) {
                 var storage = callee.getReturn().getVariableStorage().getVarnodes();
                 if (storage.length == 1 && storage[0].getSize() == 8
-                    && storage[0].getAddress().equals(program.getRegister("x0").getAddress())) {
+                    && storage[0].getAddress().equals(program.getRegister(abi.result()).getAddress())) {
                   result = new ObjectValue(type, 1, null);
                 }
               } else if (callee != null) {
@@ -500,7 +496,7 @@ final class DartObjectUses {
                     && pointer.getDataType() != null
                     && ghidra.program.model.data.ComponentOffsetSettingsDefinition.DEF.getValue(returned.getDefaultSettings()) == 1
                     && storage.isRegisterStorage() && storage.size() == 8
-                    && storage.getRegister().equals(program.getRegister("x0"))) {
+                    && storage.getRegister().equals(program.getRegister(abi.result()))) {
                   Address declaredClass = index.nativeClass(pointer.getDataType().getPathName());
                   if (declaredClass != null) {
                     result = new ObjectValue(declaredClass, 1, null);

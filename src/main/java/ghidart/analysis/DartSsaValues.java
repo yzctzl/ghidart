@@ -1,5 +1,6 @@
 package ghidart.analysis;
 
+import ghidart.target.DartTarget;
 import ghidra.pcode.opbehavior.BinaryOpBehavior;
 import ghidra.pcode.opbehavior.OpBehaviorFactory;
 import ghidra.pcode.opbehavior.UnaryOpBehavior;
@@ -30,7 +31,10 @@ final class DartSsaValues {
     Address dispatchTarget(Address site, long index);
   }
 
-  private final Program program;
+  private final DartTarget architecture;
+  private final Address pool;
+  private final Address thread;
+  private final Address dispatch;
   private final Function function;
   final TaskMonitor monitor;
   private final Map<Varnode, Set<Term>> cache = new HashMap<>();
@@ -44,7 +48,11 @@ final class DartSsaValues {
 
   DartSsaValues(Program program, Function function, TaskMonitor monitor,
       Dispatch tables) {
-    this.program = program;
+    architecture = DartTarget.of(program);
+    pool = program.getRegister("PP").getAddress();
+    thread = program.getRegister("THR").getAddress();
+    var gdt = program.getRegister("GDT");
+    dispatch = gdt == null ? null : gdt.getAddress();
     this.function = function;
     this.monitor = monitor;
     this.tables = tables;
@@ -73,9 +81,21 @@ final class DartSsaValues {
     return result;
   }
 
+  // A packed barrier mask and a compressed-pointer base can both use a
+  // shift by 32. Only the incoming heap register proves a restored base.
+  static boolean isHeapBase(Program program, PcodeOp op) {
+    if (op.getOpcode() != PcodeOp.INT_LEFT || !op.getInput(1).isConstant()
+        || op.getInput(1).getOffset() != 32) return false;
+    var base = op.getInput(0);
+    boolean separate = program.getCompilerSpec().getCompilerSpecID().toString().equals("dart-r23");
+    var register = program.getRegister(separate ? "x23" : "HBS");
+    return register != null && base.getSize() == 8 && base.getDef() == null
+        && base.getAddress().equals(register.getAddress());
+  }
+
   private Set<Term> evaluate(Varnode node) throws CancelledException {
     var op = node.getDef();
-    if (node.getSize() == 8 && node.getAddress().equals(program.getRegister("x27").getAddress())
+    if (node.getSize() == 8 && node.getAddress().equals(pool)
         && (op == null && node.isInput() || op != null
             && (op.getOpcode() == PcodeOp.LOAD || op.getOpcode() == PcodeOp.INDIRECT))) {
       String source = op == null ? "input@" + function.getEntryPoint()
@@ -83,10 +103,10 @@ final class DartSsaValues {
       return Set.of(new Term("PP:" + source, 0));
     }
     if (node.isInput() && node.getSize() == 8) {
-      if (node.getAddress().equals(program.getRegister("x21").getAddress())) {
+      if (node.getAddress().equals(dispatch)) {
         return Set.of(new Term("GDT", 0));
       }
-      if (node.getAddress().equals(program.getRegister("x26").getAddress())) {
+      if (node.getAddress().equals(thread)) {
         return Set.of(new Term("THR", 0));
       }
     }
@@ -100,9 +120,8 @@ final class DartSsaValues {
       var result = new LinkedHashSet<Term>();
       for (var address : addresses) {
         if ("GDT".equals(address.origin()) && tables != null && address.value() % 8 == 0) {
-          // ARM64 DispatchTable::kOriginElement is 4096 (dispatch_table.h).
           // The serialized table is indexed from its start, not GDT itself.
-          Address target = tables.dispatchTarget(op.getSeqnum().getTarget(), 4096 + address.value() / 8);
+          Address target = tables.dispatchTarget(op.getSeqnum().getTarget(), architecture.dispatchSlot(address.value()));
           if (target == null) return Set.of();
           result.add(new Term(null, target.getOffset()));
         } else if ("THR".equals(address.origin()) && address.value() >= 0

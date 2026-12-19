@@ -19,8 +19,13 @@ public class VerifyDartObjectChain extends GhidraScript {
     return p.getAddressFactory().getDefaultAddressSpace().getAddress(n);
   }
   public void run() throws Exception {
+    verify("dart", "x28", "x23");
+    verify("dart-r23", "x23", "x28");
+  }
+
+  private void verify(String compiler, String heapBase, String other) throws Exception {
     var l = getLanguage(new LanguageID("AARCH64:LE:64:dart"));
-    p = new ProgramDB("object-chain", l, l.getCompilerSpecByID(new CompilerSpecID("dart")), this);
+    p = new ProgramDB("object-chain", l, l.getCompilerSpecByID(new CompilerSpecID(compiler)), this);
     int tx = p.startTransaction("fixture");
     try {
       p.getMemory()
@@ -40,7 +45,10 @@ public class VerifyDartObjectChain extends GhidraScript {
           "bl 0x1000", "str x0,[x1,#8]", "ldr x2,[x1,#8]", "ldur x0,[x2,#7]",
           "ldp x29,x30,[x15],#16", "ret");
       var compressed = fn(0x1600, "compressed_store_read", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
-          "bl 0x1000", "str w0,[x1,#8]", "ldr w2,[x1,#8]", "add x2,x2,x28,LSL #32",
+          "bl 0x1000", "str w0,[x1,#8]", "ldr w2,[x1,#8]", "add x2,x2," + heapBase + ",LSL #32",
+          "ldur x0,[x2,#7]", "ldp x29,x30,[x15],#16", "ret");
+      var wrongBase = fn(0x1800, "wrong_heap_register", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+          "bl 0x1000", "str w0,[x1,#8]", "ldr w2,[x1,#8]", "add x2,x2," + other + ",LSL #32",
           "ldur x0,[x2,#7]", "ldp x29,x30,[x15],#16", "ret");
       var noHeap = fn(0x1700, "compressed_not_pointer", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
           "bl 0x1000", "str w0,[x1,#8]", "ldr w2,[x1,#8]", "ldur x0,[x2,#7]",
@@ -75,13 +83,17 @@ public class VerifyDartObjectChain extends GhidraScript {
               .stream()
               .anyMatch(x -> x.kind().equals("field-read") && x.site().equals("00001618")),
           "compressed store/read layout not recovered after HBS");
+      analyze(wrongBase);
+      req(DartValueAnalyzer.objectUses(p, wrongBase).stream().noneMatch(
+              x -> x.kind().equals("field-read") && x.site().equals("00001818")),
+          compiler + " accepted a shift of " + other + " as a heap base");
       analyze(noHeap);
       req(DartValueAnalyzer.objectUses(p, noHeap).stream().noneMatch(
               x -> x.kind().equals("field-read") && x.site().equals("00001714")),
           "compressed bits were treated as full pointer without HBS");
       println("DART_COMPRESSED_FIELD_PASS low32 store/read preserves compression; requires actual "
               + "HBS restoration");
-      println("DART_OBJECT_CHAIN_PASS allocation -> framed return summary -> field; store/read "
+      println("DART_OBJECT_CHAIN_PASS " + compiler + " allocation -> framed return summary -> field; store/read "
               + "layout; reject member-as-owner");
     } finally {
       p.endTransaction(tx, false);

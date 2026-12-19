@@ -9,6 +9,7 @@
  */
 package ghidart.analysis;
 
+import ghidart.target.DartTarget;
 import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.options.Options;
@@ -77,7 +78,7 @@ public final class DartFunctionAnalyzer {
   public String getName() { return NAME; }
 
   public boolean canAnalyze(Program program) {
-    return "AARCH64:LE:64:dart".equals(program.getLanguageID().toString());
+    return DartTarget.supports(program);
   }
 
   public boolean getDefaultEnablement(Program program) {
@@ -140,9 +141,7 @@ public final class DartFunctionAnalyzer {
   /** Scanning supplies candidates, never authoritative function boundaries. */
   public static void recover(Program program, AddressSetView seeds, AddressSetView selectedRegion,
       boolean scan, TaskMonitor monitor, MessageLog log) throws CancelledException {
-    if (!"AARCH64:LE:64:dart".equals(program.getLanguageID().toString())) {
-      throw new IllegalArgumentException("Dart ARM64 language required");
-    }
+    DartTarget.of(program);
     AddressSet region = executableRegion(program, selectedRegion);
     clearJumpReferences(program, region, monitor);
     prepareInstructionSnapshots(program, region, monitor);
@@ -1226,8 +1225,8 @@ public final class DartFunctionAnalyzer {
             boolean otherRegister = false;
             for (Object object : objects) {
               if (object instanceof ghidra.program.model.lang.Register register) {
-                thread |= register.equals(program.getRegister("x26"));
-                otherRegister |= !register.equals(program.getRegister("x26"));
+                thread |= register.equals(program.getRegister("THR"));
+                otherRegister |= !register.equals(program.getRegister("THR"));
               } else if (object instanceof ghidra.program.model.scalar.Scalar scalar) {
                 offset = scalar.getSignedValue();
               }

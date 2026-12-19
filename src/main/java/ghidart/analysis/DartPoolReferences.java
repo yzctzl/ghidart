@@ -84,7 +84,7 @@ public final class DartPoolReferences {
   /** Scan bounded payloads known to use the global PP, regardless of the metadata source. */
   public static int scan(Program program, List<Range> ranges, Access access, TaskMonitor monitor)
       throws CancelledException {
-    var pp = program.getRegister("x27");
+    var pp = program.getRegister("PP");
     var ppKey = new Key(pp.getAddress(), pp.getMinimumByteSize());
     AddressSet incomingFlow = incomingFlow(program, ranges, monitor);
     int references = 0;

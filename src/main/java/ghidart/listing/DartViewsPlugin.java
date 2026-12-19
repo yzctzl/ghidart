@@ -1,6 +1,7 @@
 /** Native Console actions for saved Dart facts and explicit-length characters. */
 package ghidart.listing;
 
+import ghidart.target.DartTarget;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParser;
 import docking.ActionContext;
@@ -53,7 +54,7 @@ public final class DartViewsPlugin extends ProgramPlugin {
 
   @Override
   protected void programActivated(Program program) {
-    if (!"AARCH64:LE:64:dart".equals(program.getLanguageID().toString())) return;
+    if (!DartTarget.supports(program)) return;
     var viewer = tool.getService(ghidra.app.services.CodeViewerService.class);
     if (viewer == null) return;
     var model = viewer.getFormatManager().getCodeUnitFormat();
@@ -106,7 +107,7 @@ public final class DartViewsPlugin extends ProgramPlugin {
     var action = new DockingAction(actionName(name), getName()) {
       @Override public boolean isEnabledForContext(ActionContext context) {
         return currentProgram != null
-            && "AARCH64:LE:64:dart".equals(currentProgram.getLanguageID().toString())
+            && DartTarget.supports(currentProgram)
             && (!needsLocation || currentLocation != null);
       }
       @Override public void actionPerformed(ActionContext context) { run.run(); }

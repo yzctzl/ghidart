@@ -259,7 +259,7 @@ public final class DartSlotViews {
    */
   public static int publishThreadAccesses(Program program, AddressSetView region,
       TaskMonitor monitor) throws IOException, CancelledException {
-    var thr = program.getRegister("x26");
+    var thr = program.getRegister("THR");
     if (thr == null) return 0;
     var root = new Varnode(thr.getAddress(), thr.getMinimumByteSize());
     var accesses = new LinkedHashMap<Long, List<ThreadAccess>>();

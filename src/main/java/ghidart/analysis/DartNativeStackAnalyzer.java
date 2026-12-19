@@ -1,5 +1,6 @@
 package ghidart.analysis;
 
+import ghidart.target.DartTarget;
 import ghidart.importer.B4aFacts;
 import ghidra.app.plugin.core.function.StackVariableAnalyzer;
 import ghidra.app.util.importer.MessageLog;
@@ -38,7 +39,7 @@ public final class DartNativeStackAnalyzer extends ghidra.app.services.AbstractA
 
   @Override
   public boolean canAnalyze(Program program) {
-    return "AARCH64:LE:64:dart".equals(program.getLanguageID().toString());
+    return DartTarget.supports(program);
   }
 
   /** Identity comes from retained boundaries, not display names or ABI guesses. */

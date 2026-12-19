@@ -137,7 +137,7 @@ public final class B4aFacts {
     Scalar scalar = null;
     int scalars = 0, registers = 0;
     boolean matchesBase = false;
-    var base = program.getRegister(structure.equals("DartThread") ? "x26" : "x27");
+    var base = program.getRegister(structure.equals("DartThread") ? "THR" : "PP");
     for (Object object : instruction.getOpObjects(operand)) {
       if (object instanceof Scalar value) { scalar = value; scalars++; }
       if (object instanceof ghidra.program.model.lang.Register register) {

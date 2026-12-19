@@ -9,6 +9,7 @@
  */
 package ghidart.importer;
 
+import ghidart.target.DartTarget;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
 import java.io.IOException;
@@ -52,6 +53,11 @@ public final class DartCodeIndex {
   }
 
   public static DartCodeIndex read(Path path) throws IOException {
+    return read(path, null);
+  }
+
+  /** Offline validation has no Program. Live imports also require a matching language. */
+  static DartCodeIndex read(Path path, DartTarget expected) throws IOException {
     String format = null;
     Integer version = null;
     Target target = null;
@@ -85,11 +91,12 @@ public final class DartCodeIndex {
     if (!"b4a".equals(format) || version == null || version != 1) {
       throw new IllegalArgumentException("unsupported b4a format/version");
     }
-    if (target == null
-        || !"arm64".equals(target.arch)
-        || !"little".equals(target.endian)
-        || target.wordSize != 8) {
-      throw new IllegalArgumentException("ghidart requires little-endian ARM64 b4a data");
+    if (target == null || !"little".equals(target.endian) || target.wordSize != 8) {
+      throw new IllegalArgumentException("expected a little-endian 64-bit Dart target");
+    }
+    var architecture = DartTarget.forArchitecture(target.arch);
+    if (expected != null && architecture != expected) {
+      throw new IllegalArgumentException("b4a target does not match the selected Dart language");
     }
     if (image == null || units == null || units.isEmpty()) {
       throw new IllegalArgumentException("b4a image/codeUnits section is missing");
@@ -102,6 +109,14 @@ public final class DartCodeIndex {
     }
     if (image.checks.isEmpty()) {
       throw new IllegalArgumentException("image mapping checks are missing");
+    }
+    // JSON field order is unrestricted. Apply alignment only after reading target.
+    for (var unit : units) {
+      if (!architecture.aligned(unit.start) || !architecture.aligned(unit.end))
+        throw new IllegalArgumentException("misaligned Code payload");
+      for (var entry : unit.entries) {
+        if (!architecture.aligned(entry.rva)) throw new IllegalArgumentException("misaligned Code entry");
+      }
     }
     return new DartCodeIndex(units, image.sha256, image.fileSize, image.sliceOffset, image.checks);
   }
@@ -253,14 +268,14 @@ public final class DartCodeIndex {
     if (start == null || end == null || !sawPrimary || observations == null) {
       throw new IllegalArgumentException("incomplete b4a Code payload");
     }
-    if (end <= start || (start & 3) != 0 || (end & 3) != 0) {
-      throw new IllegalArgumentException("invalid ARM64 Code payload range");
+    if (end <= start) {
+      throw new IllegalArgumentException("invalid Code payload range");
     }
 
     Map<Long, Set<String>> grouped = new LinkedHashMap<>();
     observations.addAll(additional);
     for (EntryObservation observation : observations) {
-      if (observation.rva < start || observation.rva >= end || (observation.rva & 3) != 0) {
+      if (observation.rva < start || observation.rva >= end) {
         throw new IllegalArgumentException("entry lies outside its b4a Code payload");
       }
       grouped

@@ -23,6 +23,14 @@ public class CodeIndexTest {
     if (entries.size() != 1 || entries.getFirst().roles().size() != 2) {
       throw new AssertionError("entry roles were lost or duplicated");
     }
+    // Target may follow codeUnits. Entry and payload alignment still apply.
+    String target = "\"target\":{\"arch\":\"arm64\",\"wordSize\":8,\"endian\":\"little\"}";
+    String late = DOCUMENT.replace(target + ",", "").stripTrailing();
+    late = late.substring(0, late.length() - 1) + "," + target + "}";
+    var reordered = DartCodeIndex.read(Files.writeString(json, late));
+    if (!index.boundarySha256().equals(reordered.boundarySha256())) throw new AssertionError("key order");
+    String misaligned = late.replace("0x20", "0x21");
+    reject(() -> DartCodeIndex.read(Files.writeString(json, misaligned)));
     reject(() -> index.verifyBinary(Files.writeString(binary, "_abd")));
     reject(() -> DartCodeIndex.read(Files.writeString(json, DOCUMENT.replace("arm64", "x64"))));
     reject(() -> DartCodeIndex.read(Files.writeString(json, DOCUMENT.replace("0x14", "0x20"))));

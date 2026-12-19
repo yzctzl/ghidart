@@ -1,5 +1,6 @@
 package ghidart.snapshot;
 
+import ghidart.target.DartTarget;
 import com.google.gson.Gson;
 import ghidart.analysis.DartAnalysisLog;
 import ghidart.analysis.DartFunctionAnalyzer;
@@ -72,7 +73,7 @@ public final class DartSnapshotAnalyzer {
   public String getName() { return "Dart AOT Objects"; }
 
   public boolean canAnalyze(Program program) {
-    return "AARCH64:LE:64:dart".equals(program.getLanguageID().toString());
+    return DartTarget.supports(program);
   }
 
   public boolean getDefaultEnablement(Program program) {
@@ -229,7 +230,7 @@ public final class DartSnapshotAnalyzer {
         }
         var clustered = clusteredBytes(program, data);
         var envelope = DartSnapshotHeader.inspect(clustered, 0, scope.equals("Vm"));
-        if (envelope.featureFlags.stream().noneMatch(f -> f.equals("arm64") || f.startsWith("arm64-"))) {
+        if (!DartTarget.of(program).matchesSnapshot(envelope.featureFlags)) {
           continue;
         }
         monitor.setMessage("Checking independent Dart instruction table at " + text);
@@ -529,8 +530,8 @@ public final class DartSnapshotAnalyzer {
     byte[] clustered = clusteredBytes(program, data);
     var header = unit ? DartSnapshotHeader.parseLoadingUnit(clustered, 0, profile)
         : DartSnapshotHeader.parse(clustered, 0, profile, isVm);
-    if (header.featureFlags.stream().noneMatch(flag -> flag.equals("arm64") || flag.startsWith("arm64-"))) {
-      throw new IOException("snapshot is not ARM64");
+    if (!DartTarget.of(program).matchesSnapshot(header.featureFlags)) {
+      throw new IOException("snapshot architecture does not match the selected Dart language");
     }
     byte[] input = snapshotBytes(program, data, header);
     monitor.checkCancelled();

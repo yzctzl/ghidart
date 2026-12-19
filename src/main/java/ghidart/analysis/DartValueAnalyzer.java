@@ -12,6 +12,7 @@
  */
 package ghidart.analysis;
 
+import ghidart.target.DartTarget;
 import static ghidart.analysis.DartSsaValues.ALTERNATIVES;
 
 import com.google.gson.Gson;
@@ -160,7 +161,7 @@ public final class DartValueAnalyzer {
   public String getName() { return "Dart Value Uses"; }
 
   public boolean canAnalyze(Program program) {
-    return "AARCH64:LE:64:dart".equals(program.getLanguageID().toString());
+    return DartTarget.supports(program);
   }
 
   public boolean getDefaultEnablement(Program program) {
@@ -744,11 +745,8 @@ public final class DartValueAnalyzer {
       // Name the decoder's arithmetic intermediate, not an architectural
       // register assignment. Older SDKs build the packed barrier mask with
       // LSL HBS,HBS,#32; naming that state update "heap_base" is misleading.
-      if (op.getOpcode() != PcodeOp.INT_LEFT || !op.getOutput().isUnique()
+      if (!DartSsaValues.isHeapBase(program, op) || !op.getOutput().isUnique()
           || op.getOutput().getSize() != 8
-          || !op.getInput(1).isConstant() || op.getInput(1).getOffset() != 32
-          || op.getInput(0).getSize() != 8
-          || !op.getInput(0).getAddress().equals(program.getRegister("x28").getAddress())
           || !function.getBody().contains(op.getSeqnum().getTarget())) continue;
       writer.name(op.getOutput(), "heap_base", null);
     }

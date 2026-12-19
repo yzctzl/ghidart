@@ -8,6 +8,7 @@
  */
 package ghidart.importer;
 
+import ghidart.target.DartTarget;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -57,6 +58,7 @@ public final class B4aImporter {
   private record PoolValue(String kind, boolean stable, Integer string, Long entry, Integer instanceCid) {}
   private record PoolSlot(Address model, Address destination) {}
   private final Program program;
+  private final DartTarget target;
   private final TaskMonitor monitor;
   private final Map<Integer, JsonObject> classes = new LinkedHashMap<>();
   private final Map<Integer, Namespace> owners = new HashMap<>();
@@ -86,17 +88,16 @@ public final class B4aImporter {
 
   private B4aImporter(Program program, DartCodeIndex index, TaskMonitor monitor) {
     this.program = program;
+    this.target = DartTarget.of(program);
     this.monitor = monitor;
     for (var unit : index.codeUnits()) ranges.put(unit.start(), unit);
   }
 
   public static void importFile(Program program, Path path, TaskMonitor monitor, MessageLog log)
       throws Exception {
-    if (!"AARCH64:LE:64:dart".equals(program.getLanguageID().toString())) {
-      throw new IllegalArgumentException("select the Dart ARM64 language first");
-    }
+    var target = DartTarget.of(program);
     String identity = hash(path, monitor);
-    DartCodeIndex index = DartCodeIndex.read(path);
+    DartCodeIndex index = DartCodeIndex.read(path, target);
     DartAotAnalyzer.verifyIdentity(program, index);
     var options = program.getOptions("ghidart");
     String previous = options.getString(B4aFacts.GENERATION, "");
@@ -471,7 +472,7 @@ public final class B4aImporter {
         throw new IllegalArgumentException("invalid operand record");
       }
       // Missing bodies/extra entry labels are retained, never used to invent sizes.
-      if ((rva & 3) != 0) throw new IllegalArgumentException("unaligned ARM64 address");
+      if (!target.aligned(rva)) throw new IllegalArgumentException("unaligned instruction address");
     }
   }
 

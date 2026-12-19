@@ -10,6 +10,7 @@
  */
 package ghidart.importer;
 
+import ghidart.target.DartTarget;
 import ghidart.analysis.DartAnalysisLog;
 import ghidart.analysis.DartFunctionAnalyzer;
 import ghidra.app.cmd.disassemble.DisassembleCommand;
@@ -48,7 +49,7 @@ public final class DartAotAnalyzer {
   }
 
   public boolean canAnalyze(Program program) {
-    return "AARCH64:LE:64:dart".equals(program.getLanguageID().toString());
+    return DartTarget.supports(program);
   }
 
   public void registerOptions(Options options, Program program) {
@@ -88,7 +89,7 @@ public final class DartAotAnalyzer {
     }
 
     try {
-      DartCodeIndex index = DartCodeIndex.read(metadataPath.get());
+      DartCodeIndex index = DartCodeIndex.read(metadataPath.get(), DartTarget.of(program));
       String boundaryIdentity = index.boundarySha256();
       String imported = program.getOptions(PROGRAM_OPTIONS).getString(IMPORTED_IDENTITY, "");
       if (boundaryIdentity.equals(imported)

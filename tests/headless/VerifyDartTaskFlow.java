@@ -1,6 +1,7 @@
 // Real task regressions with independent bytes and metadata fixtures.
 // @category Dart
 import ghidart.analysis.DartValueAnalyzer;
+import ghidart.target.DartTarget;
 import ghidart.snapshot.DartObjectGraph;
 import ghidart.snapshot.DartProgramFacts;
 import ghidart.analysis.DartConstantPool;
@@ -23,6 +24,23 @@ public class VerifyDartTaskFlow extends GhidraScript {
   private Address a(long n) {
     return p.getAddressFactory().getDefaultAddressSpace().getAddress(n);
   }
+  private void verifyTarget() throws Exception {
+    require(DartTarget.of(p) == DartTarget.ARM64, "wrong managed target");
+    require(DartTarget.ARM64.matchesSnapshot(java.util.Set.of("arm64-sysv")), "ARM64 variant");
+    require(!DartTarget.ARM64.matchesSnapshot(java.util.Set.of("arm64e", "x64")), "foreign snapshot");
+    require(p.getRegister("PP").equals(p.getRegister("x27"))
+        && p.getRegister("THR").equals(p.getRegister("x26"))
+        && p.getRegister("ARGS").equals(p.getRegister("x4"))
+        && p.getRegister("GDT").equals(p.getRegister("x21")), "Dart register aliases");
+    var nativeLanguage = getLanguage(new LanguageID("AARCH64:LE:64:v8A"));
+    var nativeProgram = new ProgramDB("native", nativeLanguage, nativeLanguage.getDefaultCompilerSpec(), this);
+    try {
+      require(!DartTarget.supports(nativeProgram), "native ARM64 must not enable Dart analysis");
+    } finally {
+      nativeProgram.release(this);
+    }
+  }
+
   public void run() throws Exception {
     var language = getLanguage(new LanguageID("AARCH64:LE:64:dart"));
     p = new ProgramDB(
@@ -33,6 +51,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
           .createInitializedBlock("code", a(0x1000), 0x3000, (byte) 0, monitor, false)
           .setExecute(true);
       require(!ghidart.analysis.DartStartupAnalyzer.hasResults(p), "unexpected initial facts");
+      verifyTarget();
       verifyFallback();
       var target = fn(0x1800, "real_target", "mov x0,x1", "ret");
       target.setReturn(ghidra.program.model.data.Undefined8DataType.dataType,

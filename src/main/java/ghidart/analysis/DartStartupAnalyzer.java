@@ -1,5 +1,6 @@
 package ghidart.analysis;
 
+import ghidart.target.DartTarget;
 import ghidart.importer.B4aImportAnalyzer;
 import ghidart.importer.B4aFacts;
 import ghidart.snapshot.DartSnapshotAnalyzer;
@@ -36,7 +37,7 @@ public final class DartStartupAnalyzer extends AbstractAnalyzer {
 
   @Override
   public boolean canAnalyze(Program program) {
-    return "AARCH64:LE:64:dart".equals(program.getLanguageID().toString());
+    return DartTarget.supports(program);
   }
 
   @Override

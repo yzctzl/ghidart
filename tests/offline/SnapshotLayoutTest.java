@@ -18,6 +18,9 @@ public class SnapshotLayoutTest {
       var layouts = JsonParser.parseReader(reader).getAsJsonObject().getAsJsonObject("layouts");
       for (String version : layouts.keySet()) {
         var profile = DartVersionProfile.forVersion(version);
+        var x64 = profile.entries(DartTarget.X64);
+        require(x64.monomorphic() == 8 && x64.normalOffset(6) == 0
+            && x64.normalOffset(7) == 22 && x64.target().aligned(23), "x64 " + version);
         var ids = profile.cids;
         require(ids.nameOf(ids.code).equals("Code"), version);
         require(DartClusterParser.classifyAlloc(0, ids) == DartClusterParser.AllocKind.UNKNOWN, version);

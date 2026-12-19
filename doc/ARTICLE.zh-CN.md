@@ -218,7 +218,7 @@ Dart 快照里 `Class`、`Function`、`Code` 互相循环引用，且按类分�
 以前遇到过一个 `Int32x4` SIMD 常量在 Fill 阶段报错的样本。遇到不认识的 cluster 绝对不能盲跳——连长度都不知道，跳过只会让后面几万个 `refId` 全错位。所以 L2 拒绝流之后按三级保底：
 
 1. **分离布局先保完好 VM 快照**：`readForPublication` 单独重验 VM 快照，保留独立的 VM 事实（状态标 `PARTIAL`）。
-2. **绕过损坏对象流，直读只读区独立 `InstructionsTable`**：Dart 2.16+ 在快照头里另存了 `instructionTableDataOffset`，根本不需要穿过损坏的 Alloc/Fill 流。[DartInstructionsTable.independent](../src/main/java/ghidart/snapshot/DartInstructionsTable.java) 核对四件事：`count - first == header.instructionsTableLen`（扣掉前段 Code 对象被裁掉的纯机器码项）、PC 严格递增且 4 字节对齐、栈映射偏移合法、以及**首个 PC 严格等于 `payloadStart`**（反向锁死 16 还是 32 字节载荷对齐，否则最后一段代码的上界都会算错）。确认多种表布局无冲突后，再由 [DartFunctionAnalyzer.normalEntryOffset](../src/main/java/ghidart/analysis/DartFunctionAnalyzer.java) 检查 ARM64 入口序列算出真正的主入口。
+2. **绕过损坏对象流，直读只读区独立 `InstructionsTable`**：Dart 2.16+ 在快照头里另存了 `instructionTableDataOffset`，根本不需要穿过损坏的 Alloc/Fill 流。[DartInstructionsTable.independent](../src/main/java/ghidart/snapshot/DartInstructionsTable.java) 核对四件事：`count - first == header.instructionsTableLen`（扣掉前段 Code 对象被裁掉的纯机器码项）、PC 严格递增且 4 字节对齐、栈映射偏移合法、以及**首个 PC 严格等于 `payloadStart`**（反向锁死 16 还是 32 字节载荷对齐，否则最后一段代码的上界都会算错）。确认多种表布局无冲突后，再由 [DartArm64Entries.normalEntryOffset](../src/main/java/ghidart/analysis/DartArm64Entries.java) 检查 ARM64 入口序列算出真正的主入口。
 3. **最后兜底交给零快照依赖的 L1 机器码发现**：[DartFunctionAnalyzer.java](../src/main/java/ghidart/analysis/DartFunctionAnalyzer.java) 不 import 任何 `snapshot` 类。它在限定可执行区内按“已确认入口 / 直接调用目标 > 扫描序言 / 终止指令后候选”的强弱优先级跑 `Discovery.trace`：先吸收外层函数可达的内部帧防止把父函数切碎；遇到间接跳转结合 Ghidra 跳表和 `DartSsaValues.jumpTargets` 解有限目标；单独识别 FFI callback 表防止共享原生桩被当 Dart 函数切坏；共享返回尾段不硬归给任何单一函数；顺手恢复 `noReturn` 属性；并且通过 `ownsUnmodifiedBody` 记下自己建出的函数体与无返回状态，将来 L2/L3 补齐时可以安全替换，却绝不动用户手工改过的函数或局部变量。
 
 ---

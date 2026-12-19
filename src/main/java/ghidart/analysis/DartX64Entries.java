@@ -14,13 +14,33 @@ import ghidra.util.task.TaskMonitor;
 import java.nio.ByteBuffer;
 
 /** x64 entry evidence available before Ghidra owns any instructions. */
-public final class DartX64Entries {
-  private DartX64Entries() {}
+public final class DartX64Entries implements DartFunctionAnalyzer.Entries {
+  private final Program program;
+  private final AddressSetView region;
+  private final TaskMonitor monitor;
+
+  DartX64Entries(Program program, AddressSetView region, TaskMonitor monitor) {
+    this.program = program;
+    this.region = region;
+    this.monitor = monitor;
+  }
+
+  @Override
+  public boolean isFrame(Address entry) {
+    var push = program.getListing().getInstructionAt(entry);
+    if (push == null || !push.getMnemonicString().equals("PUSH")
+        || !program.getRegister("RBP").equals(push.getRegister(0))) return false;
+    var move = push.getNext();
+    return move != null && move.getAddress().equals(push.getFallThrough())
+        && move.getMnemonicString().equals("MOV")
+        && program.getRegister("RBP").equals(move.getRegister(0))
+        && program.getRegister("RSP").equals(move.getRegister(1));
+  }
 
   // PUSH RBP; MOV RBP,RSP (either MOV direction). A byte hit is only
   // a candidate: CFG recovery still has to establish ownership.
-  static AddressSet frames(Program program, AddressSetView region, TaskMonitor monitor)
-      throws CancelledException {
+  @Override
+  public AddressSet scan() throws CancelledException {
     var frames = new AddressSet();
     byte[] bytes = new byte[65536 + 3];
     for (var range : region) {

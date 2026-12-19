@@ -14,6 +14,7 @@ import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
@@ -261,24 +262,32 @@ final class DartSsaValues {
     return result;
   }
 
-  /** A same-basic-block store is a value proof only until another write or
-   * effectful operation. Compare SSA addresses, not field names or offsets on
-   * unrelated receivers. Branches and unknown aliases are not crossed.
+  /** Index each visited block once per SSA pass. A later store may alias
+   * any earlier one, and a call can change memory even without a visible store.
    */
-  static PcodeOp storedValue(PcodeOp load) {
-    PcodeOp previous = null;
-    var operations = load.getParent().getIterator();
-    while (operations.hasNext()) {
-      var op = operations.next();
-      if (op == load) break;
-      switch (op.getOpcode()) {
-        case PcodeOp.STORE -> previous = op;
-        case PcodeOp.CALL, PcodeOp.CALLIND, PcodeOp.CALLOTHER, PcodeOp.INDIRECT -> previous = null;
+  static final class Loads {
+    private final Map<PcodeOp, PcodeOp> preceding = new IdentityHashMap<>();
+
+    private void scan(PcodeOp load) {
+      PcodeOp previous = null;
+      var operations = load.getParent().getIterator();
+      while (operations.hasNext()) {
+        var op = operations.next();
+        switch (op.getOpcode()) {
+          case PcodeOp.STORE -> previous = op;
+          case PcodeOp.CALL, PcodeOp.CALLIND, PcodeOp.CALLOTHER, PcodeOp.INDIRECT -> previous = null;
+          case PcodeOp.LOAD -> preceding.put(op, previous);
+        }
       }
     }
-    return previous != null && previous.getInput(2).getSize() == load.getOutput().getSize()
-        && sameAddress(previous.getInput(0), load.getInput(0), 0)
-        && sameAddress(previous.getInput(1), load.getInput(1), 0) ? previous : null;
+
+    PcodeOp storedValue(PcodeOp load) {
+      if (!preceding.containsKey(load)) scan(load);
+      var previous = preceding.get(load);
+      return previous != null && previous.getInput(2).getSize() == load.getOutput().getSize()
+          && sameAddress(previous.getInput(0), load.getInput(0), 0)
+          && sameAddress(previous.getInput(1), load.getInput(1), 0) ? previous : null;
+    }
   }
 
   private static boolean sameAddress(Varnode a, Varnode b, int depth) {

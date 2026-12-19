@@ -88,6 +88,7 @@ final class DartObjectUses {
 
   private static final ObjectValue CYCLE = new ObjectValue(Set.of(), 0, Set.of(), false, false);
   private static final class Values extends IdentityHashMap<Varnode, ObjectValue> {
+    final DartSsaValues.Loads loads = new DartSsaValues.Loads();
     final Map<Address, ObjectValue> dispatchResults = new HashMap<>();
     boolean cyclic;
     int remaining = 100_000;
@@ -262,6 +263,17 @@ final class DartObjectUses {
       if (common == null) return null;
     }
     return common;
+  }
+
+  // A PP reference belongs to a machine instruction. Do not assign it to
+  // either SSA value if the instruction performs more than one load.
+  private static boolean singleLoad(HighFunction high, PcodeOp load) {
+    var ops = high.getPcodeOps(load.getSeqnum().getTarget());
+    while (ops.hasNext()) {
+      var other = ops.next();
+      if (other != load && other.getOpcode() == PcodeOp.LOAD) return false;
+    }
+    return true;
   }
 
   private ObjectValue poolObject(Address site) {
@@ -571,19 +583,13 @@ final class DartObjectUses {
         if (op != null) {
           switch (op.getOpcode()) {
             case PcodeOp.LOAD -> {
-              var stored = DartSsaValues.storedValue(op);
+              var stored = cache.loads.storedValue(op);
               if (stored != null) {
                 result = value(stored.getInput(2), high, cache, active, depth + 1, monitor);
                 break;
               }
               // 1. PP slot load
-              int loads = 0;
-              var instructions = op.getParent().getIterator();
-              while (instructions.hasNext()) {
-                var other = instructions.next();
-                if (other.getOpcode() == PcodeOp.LOAD && other.getSeqnum().getTarget().equals(op.getSeqnum().getTarget())) loads++;
-              }
-              if (loads == 1 && node.getSize() == 8) {
+              if (node.getSize() == 8 && singleLoad(high, op)) {
                 result = poolObject(op.getSeqnum().getTarget());
                 if (result != null) break;
               }

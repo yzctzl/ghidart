@@ -111,6 +111,12 @@ public class VerifyDartObjectChain extends GhidraScript {
       req(DartValueAnalyzer.objectUses(p, stored).stream().anyMatch(
               x -> x.kind().equals("field-read") && x.site().equals("00001514")),
           "stored object layout not recovered");
+      var overwritten = fn(0x3200, "possible_alias", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+          "bl 0x1000", "str x0,[x1,#8]", "str x4,[x3,#8]", "ldr x2,[x1,#8]", "ldur x0,[x2,#7]",
+          "ldp x29,x30,[x15],#16", "ret");
+      analyze(overwritten);
+      req(DartValueAnalyzer.objectUses(p, overwritten).stream().noneMatch(
+          x -> x.kind().equals("field-read")), "a possible alias must kill the stored layout");
       analyze(compressed);
       req(DartValueAnalyzer.objectUses(p, compressed)
               .stream()

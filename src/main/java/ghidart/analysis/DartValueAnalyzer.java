@@ -474,6 +474,7 @@ public final class DartValueAnalyzer {
     var flows = new LinkedHashSet<ValueFlow>();
     var calls = new ArrayList<CallInput>();
     var returns = new ArrayList<ReturnValue>();
+    var loads = new DartSsaValues.Loads();
     var operations = high.getPcodeOps();
     while (operations.hasNext()) {
       monitor.checkCancelled();
@@ -504,7 +505,7 @@ public final class DartValueAnalyzer {
             calls.add(new CallInput(site.toString(), i - 1, node.getSize(),
                 expression(program, node, 0), List.copyOf(sources(program, values, high,
                     node, java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()),
-                    new int[] {512})), tree(program, node, 0, new int[] {256}), callContract(program, op, values)));
+                    new int[] {512})), tree(loads, node, 0, new int[] {256}), callContract(program, op, values)));
           }
           var instruction = program.getListing().getInstructionAt(site);
           if (instruction != null && instruction.getFlowType().isComputed()
@@ -537,7 +538,7 @@ public final class DartValueAnalyzer {
             returns.add(new ReturnValue(site.toString(), i - 1, node.getSize(),
                 expression(program, node, 0), List.copyOf(sources(program, values, high,
                     node, java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()),
-                    new int[] {512})), tree(program, node, 0, new int[] {256}), contract(function)));
+                    new int[] {512})), tree(loads, node, 0, new int[] {256}), contract(function)));
           }
         }
         case PcodeOp.INT_EQUAL, PcodeOp.INT_NOTEQUAL, PcodeOp.INT_LESS,
@@ -669,7 +670,7 @@ public final class DartValueAnalyzer {
         ? contract(target) : null;
   }
 
-  private static ValueExpression tree(Program program, Varnode node, int depth, int[] budget) {
+  private static ValueExpression tree(DartSsaValues.Loads loads, Varnode node, int depth, int[] budget) {
     int width = node.getSize();
     if (--budget[0] < 0 || depth >= 12)
       return new ValueExpression("unknown", width, "SSA expression limit", "", List.of());
@@ -690,11 +691,11 @@ public final class DartValueAnalyzer {
     if (op.getOpcode() == PcodeOp.CALL || op.getOpcode() == PcodeOp.CALLIND)
       return new ValueExpression("call", width, "result", site, List.of());
     if (op.getOpcode() == PcodeOp.COPY || op.getOpcode() == PcodeOp.CAST)
-      return tree(program, op.getInput(0), depth + 1, budget);
+      return tree(loads, op.getInput(0), depth + 1, budget);
     if (op.getOpcode() == PcodeOp.LOAD) {
-      var stored = DartSsaValues.storedValue(op);
+      var stored = loads.storedValue(op);
       if (stored != null) return new ValueExpression("stored", width, "store-to-load",
-          stored.getSeqnum().getTarget().toString(), List.of(tree(program, stored.getInput(2), depth + 1, budget)));
+          stored.getSeqnum().getTarget().toString(), List.of(tree(loads, stored.getInput(2), depth + 1, budget)));
     }
     if (!Set.of(PcodeOp.LOAD, PcodeOp.MULTIEQUAL, PcodeOp.INT_ZEXT, PcodeOp.INT_SEXT,
         PcodeOp.SUBPIECE, PcodeOp.PIECE, PcodeOp.INT_ADD, PcodeOp.INT_SUB,
@@ -703,7 +704,7 @@ public final class DartValueAnalyzer {
         PcodeOp.INT_SRIGHT).contains(op.getOpcode()))
       return new ValueExpression("unknown", width, op.getMnemonic(), site, List.of());
     var inputs = new ArrayList<ValueExpression>();
-    for (var input : op.getInputs()) inputs.add(tree(program, input, depth + 1, budget));
+    for (var input : op.getInputs()) inputs.add(tree(loads, input, depth + 1, budget));
     return new ValueExpression(op.getOpcode() == PcodeOp.LOAD ? "load"
         : op.getOpcode() == PcodeOp.MULTIEQUAL ? "alternatives" : "operation",
         width, op.getMnemonic(), site, List.copyOf(inputs));

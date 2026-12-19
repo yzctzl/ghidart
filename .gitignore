@@ -18,6 +18,7 @@
 /samples/
 /tests/fixtures/*
 !/tests/fixtures/main.dart
+!/tests/fixtures/dispatch.dart
 /tests/**/__pycache__/
 
 # Local research notes and validation material.

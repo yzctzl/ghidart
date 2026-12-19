@@ -14,6 +14,7 @@ It needs no Dart SDK, b4a export or downloaded app.
 | Analysis lifecycle, dispatch, field access or literals | `integrationTest` | [Task flow](headless/VerifyDartTaskFlow.java), [object chain](headless/VerifyDartObjectChain.java) | Synthetic, in `check` |
 | Binary and b4a pairing | `verifySamples` | [VerifyB4a](offline/VerifyB4a.java) | Sample directories |
 | VM roots or Flutter engine pairing | `engineTest` | [EngineRootsTest](offline/EngineRootsTest.java) | Paired images |
+| Dynamic call arguments and returned fields | `dispatchTest` | [Dispatch](headless/VerifyDartDispatch.java) | Compiled [Dart fixture](fixtures/dispatch.dart), no sidecar |
 | Import order, overrides or object rendering | `regressionTest` | [Startup](headless/VerifyDartStartup.java), [export](headless/VerifyExportObjects.java) | Dart fixture, export and RVAs |
 | SDK, platform or Shorebird compatibility | `compatibilityTest` | [Startup](headless/VerifyDartStartup.java) | Standalone images |
 | Damaged snapshots and fallback boundaries | `tableTest` | [Table recovery](headless/VerifyTableRecovery.java) | Images with independent instruction tables |
@@ -72,6 +73,20 @@ sources, both import orders, and a simulated VM-only graph with an export.
 It compares the selected object uses and checks field and string rendering,
 return-type revocation, and user edits. The VM-only case tests consumption,
 not recovery from a corrupted cluster stream.
+
+### Dynamic calls in native pseudocode
+
+Compile [dispatch.dart](fixtures/dispatch.dart) with the same commands as
+above, replacing `main.dart` with `dispatch.dart`. Use `--strip` in place of
+`--save-debugging-info=...` and keep each image away from any `b4a.json`.
+List the paths in `local/dispatchTest.json` and run `./gradlew dispatchTest`.
+
+Two implementations ignore their receiver and read the flag in the next
+register. The caller forwards that flag unchanged. Check that both targets
+are linked, the flag reaches the indirect call, and the returned object
+exposes its text field in native C. The script analyzes the caller twice,
+without first analyzing the implementations. A compiler which inlines or
+devirtualizes this call needs a new fixture to exercise the same behavior.
 
 ### SDK and platform compatibility
 

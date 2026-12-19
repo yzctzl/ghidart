@@ -68,6 +68,10 @@ with tempfile.TemporaryDirectory(dir=work) as temp:
         seed.write_bytes(bytes.fromhex("c0035fd6"))
         run("arm64", seed, [("VerifyDartTaskFlow", "DART_TASK_FLOW_PASS"),
                             ("VerifyDartObjectChain", "DART_OBJECT_CHAIN_PASS")])
+    elif suite == "dispatchTest":
+        for i, binary in enumerate(inputs):
+            print(binary, flush=True)
+            run(f"dispatch-{i}", binary, [("VerifyDartDispatch", "DISPATCH_PASS")], True)
     elif suite == "regressionTest":
         binary, sidecar, *entries = inputs
         if {item.split("=")[0] for item in entries} != {"make", "method", "greet", "use"}:

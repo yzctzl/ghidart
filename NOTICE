@@ -1,0 +1,15 @@
+ghidart
+Copyright (C) 2026 yzctzl
+
+Starting from this branch (post-0.5.1 / 0.6.x onward), ghidart is licensed
+under the GNU Affero General Public License v3.0 only (SPDX: AGPL-3.0-only).
+See LICENSE for the full license text.
+
+Earlier published releases (0.1.0 through 0.5.1) remain under the Apache
+License, Version 2.0 as originally distributed.
+
+Third-party components:
+- Build-time Ghidra language and manual assets (such as AARCH64.dwarf,
+  AARCH64.idx, x86-64.dwarf, and compiled SLEIGH definitions derived from
+  Ghidra processor specifications) originate from Ghidra, licensed under
+  the Apache License, Version 2.0.

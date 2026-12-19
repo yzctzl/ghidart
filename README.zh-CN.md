@@ -58,4 +58,6 @@ Android 通常只需 `libapp.so`。如果快照里的预定义符号数量发生
 
 报告 Bug 或请求分析某个二进制时，请附安装包或 AOT 二进制的下载链接、环境、复现步骤和 Console 错误。 [提交 Issue](https://github.com/yzctzl/ghidart/issues/new/choose)。
 
-[许可证](LICENSE)
+## 许可证
+
+本项目采用 [GNU Affero General Public License v3.0 only（AGPL-3.0-only）](LICENSE) 协议开源，版权与第三方声明见 [NOTICE](NOTICE)。此前已发布的 `0.5.1` 及更早版本仍保持原 Apache-2.0 许可。

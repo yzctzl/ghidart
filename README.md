@@ -104,4 +104,7 @@ For bug reports and requests to analyze a specific binary, include the app packa
 or AOT binary download link, your environment, reproduction steps and Console
 error. [Open an issue](https://github.com/yzctzl/ghidart/issues/new/choose).
 
-[License](LICENSE)
+## License
+
+Licensed under the [GNU Affero General Public License v3.0 only (AGPL-3.0-only)](LICENSE).
+See [NOTICE](NOTICE) for copyright and third-party notices. Releases up to `0.5.1` remain under Apache-2.0 as originally distributed.

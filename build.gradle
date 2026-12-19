@@ -106,10 +106,12 @@ def verifySources = tasks.register('verifySources') {
 tasks.named('buildExtension') {
     includeEmptyDirs = false
     dependsOn verifySources, prepareAarch64Language, prepareDartCompilerSpecs, compileDartLanguage
-    exclude 'data/languages/AARCH64.sla', 'samples/**', 'tools/**', 'tests/**', 'local/**', '.git/**', '.github/**', '.gitignore', '.vscode/**',
-        'gradle.properties', 'ghidart-OLD/**'
-    // Exclude the local Ghidra distribution.
-    exclude { it.relativePath.segments[0].matches('ghidra_[0-9].*') }
+    // Ghidra copies the project directory, including ignored local files.
+    // Ship only the declared extension files and the languages built here.
+    include 'extension.properties', 'Module.manifest', 'LICENSE', 'NOTICE', 'README*.md', 'doc/*.md',
+        'ghidart.jar', 'ghidart-src.zip', 'data/README.txt', 'data/sleighArgs.txt',
+        'data/languages/AARCH64.ldefs', 'data/languages/AARCH64.dwarf', 'data/manuals/AARCH64.idx',
+        'data/languages/AARCH64dart.*', 'data/languages/AARCH64dart-r23.cspec'
 }
 
 // Replace files atomically: an already-running JVM may still hold the old JAR.

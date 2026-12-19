@@ -110,7 +110,7 @@ final class DartMemoryShapes {
     return true;
   }
 
-  static int recover(Program program, List<Function> functions, TaskMonitor monitor,
+  static int recover(Program program, List<Function> functions, int timeoutSeconds, TaskMonitor monitor,
       MessageLog log) throws CancelledException {
     var decompiler = new DecompInterface();
     int recovered = 0;
@@ -121,7 +121,7 @@ final class DartMemoryShapes {
         if (function.isExternal() || function.getParameterCount() == 0
             || !function.getSignatureSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)
             || !managed(program, function)) continue;
-        var result = decompiler.decompileFunction(function, 20, monitor);
+        var result = decompiler.decompileFunction(function, timeoutSeconds, monitor);
         monitor.checkCancelled();
         if (!result.decompileCompleted() || result.getHighFunction() == null) continue;
         var high = result.getHighFunction();

@@ -1,5 +1,9 @@
 import ghidart.analysis.DartValueAnalyzer;
 import ghidart.snapshot.DartObjectGraph;
+import ghidart.target.DartTarget;
+import ghidra.program.model.data.DoubleDataType;
+import ghidra.program.model.data.Undefined;
+import ghidra.program.model.listing.VariableStorage;
 import ghidra.app.plugin.assembler.Assemblers;
 import ghidra.app.script.GhidraScript;
 import ghidra.program.database.ProgramDB;
@@ -28,6 +32,18 @@ public class VerifyDartObjectChain extends GhidraScript {
     p = new ProgramDB("object-chain", l, l.getCompilerSpecByID(new CompilerSpecID(compiler)), this);
     int tx = p.startTransaction("fixture");
     try {
+      req(DartTarget.wordResult(p).equals(new VariableStorage(p, p.getRegister("x0"))),
+          compiler + " word return");
+      req(DartTarget.resultStorage(p, DoubleDataType.dataType)
+              .equals(new VariableStorage(p, p.getRegister("d0"))), compiler + " floating return");
+      req(DartTarget.resultStorage(p, Undefined.getUndefinedDataType(16))
+              .equals(new VariableStorage(p, p.getRegister("x1"), p.getRegister("x0"))),
+          compiler + " joined result must keep x0 in the low word");
+      var model = p.getCompilerSpec();
+      req(DartTarget.heapBase(p).equals(p.getRegister(heapBase))
+          && model.isGlobal(p.getRegister(heapBase).getAddress())
+          && model.isGlobal(p.getRegister("x23").getAddress()) == compiler.equals("dart-r23"),
+          compiler + " inconsistent heap register reservation");
       p.getMemory()
           .createInitializedBlock("code", a(0x1000), 0x3000, (byte) 0, monitor, false)
           .setExecute(true);

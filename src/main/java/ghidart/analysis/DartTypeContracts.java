@@ -101,7 +101,11 @@ final class DartTypeContracts {
       }
       result = candidate;
     }
-    if (agreed && returns != 0 && result != null) apply(function, function.getReturn(), -1, result, saved);
+    if (agreed && returns != 0 && result != null
+        && function.getReturn().getVariableStorage().equals(
+            ghidart.target.DartTarget.wordResult(function.getProgram()))) {
+      apply(function, function.getReturn(), -1, result, saved);
+    }
     if (!saved.isEmpty()) {
       var program = function.getProgram();
       var facts = program.getUsrPropertyManager().getStringPropertyMap(PROPERTY);

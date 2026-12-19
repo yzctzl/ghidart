@@ -158,6 +158,7 @@ final class DartStubContracts {
     var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
     var exported = program.getUsrPropertyManager().getStringPropertyMap(B4aFacts.CODE_FACTS);
     if (facts == null && exported == null) return 0;
+    var storage = ghidart.target.DartTarget.wordResult(program);
     int changed = 0;
     for (var function : functions) {
       monitor.checkCancelled();
@@ -191,7 +192,6 @@ final class DartStubContracts {
       }
       if (!allocation) continue;
       try {
-        var storage = new ghidra.program.model.listing.VariableStorage(program, program.getRegister("x0"));
         if (function.getReturnType().getLength() == 8
             && function.getReturn().getVariableStorage().equals(storage)) continue;
         function.setReturn(ghidra.program.model.data.Undefined8DataType.dataType,

@@ -23,6 +23,8 @@ import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.block.BasicBlockModel;
+import ghidra.program.model.data.DoubleDataType;
+import ghidra.program.model.data.Undefined;
 import ghidra.program.model.data.Undefined8DataType;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Instruction;
@@ -45,6 +47,7 @@ import java.util.HashSet;
 /** Uses Ghidra's own call-graph recovery, without imported function signatures. */
 public final class DartAbiAnalyzer {
   private boolean inferMemoryShapes;
+  private int timeoutSeconds = 20;
 
   public String getName() { return "Dart ABI"; }
 
@@ -63,6 +66,7 @@ public final class DartAbiAnalyzer {
   }
 
   public void optionsChanged(Options options, Program program) {
+    timeoutSeconds = DartOptions.timeout(options);
     inferMemoryShapes = options.getBoolean(DartOptions.MEMORY_OPTION, false);
   }
 
@@ -188,7 +192,7 @@ public final class DartAbiAnalyzer {
     int runtimeCalls = 0;
     for (Function function : bottomUp) {
       try {
-        runtimeCalls += DartRuntimeCalls.recover(program, function, monitor);
+        runtimeCalls += DartRuntimeCalls.recover(program, function, timeoutSeconds, monitor);
       } catch (InvalidInputException e) {
         log.appendMsg(getName(), "Runtime contract rejected at " + function.getEntryPoint()
             + ": " + e.getMessage());
@@ -223,7 +227,7 @@ public final class DartAbiAnalyzer {
     // This supplies no argument count and is absent in the L1-only path.
     DartStubContracts.allocationReturns(program, bottomUp, monitor);
     var nativeRecovery = new DecompilerParameterIdCmd(
-        getName(), safeEntries, SourceType.DEFAULT, true, false, 20);
+        getName(), safeEntries, SourceType.DEFAULT, true, false, timeoutSeconds);
     if (!nativeRecovery.applyTo(program, monitor)) {
       log.appendMsg(getName(), nativeRecovery.getStatusMsg());
       return false;
@@ -238,7 +242,7 @@ public final class DartAbiAnalyzer {
     int allocations = DartStubContracts.allocationReturns(program, bottomUp, monitor);
     int recovered = 0;
     monitor.initialize(bottomUp.size(), "Checking managed return contracts");
-    try (var contracts = new ReturnContracts(program, monitor)) {
+    try (var contracts = new ReturnContracts(program, timeoutSeconds, monitor)) {
       for (Function function : bottomUp) {
         monitor.checkCancelled();
         Address entry = function.getEntryPoint();
@@ -260,10 +264,10 @@ public final class DartAbiAnalyzer {
       }
     }
     if (allocations != 0) {
-      log.appendMsg(getName(), allocations + " L2-proved allocation returns restored to x0.");
+      log.appendMsg(getName(), allocations + " L2-proved allocation return locations restored.");
     }
     if (inferMemoryShapes) {
-      int shapes = DartMemoryShapes.recover(program, bottomUp, monitor, log);
+      int shapes = DartMemoryShapes.recover(program, bottomUp, timeoutSeconds, monitor, log);
       log.appendMsg(getName(), shapes + " observed parameter memory shapes recovered; "
           + "these are access types, not Dart classes.");
     }
@@ -337,13 +341,13 @@ public final class DartAbiAnalyzer {
   private static Parameter resultAtReturn(Program program, Function function, Instruction ret,
       ReturnContracts contracts, TaskMonitor monitor)
       throws CancelledException, InvalidInputException {
-    return resultBefore(program, function, ret, contracts, monitor, 0,
+    return resultBefore(program, function, ret, contracts, monitor, new AddressSet(),
         new HashSet<>(), new int[] {256});
   }
 
   /** Meet return contracts along actual predecessor edges, never address order. */
   private static Parameter resultBefore(Program program, Function function, Instruction end,
-      ReturnContracts contracts, TaskMonitor monitor, int written, HashSet<Address> path, int[] budget)
+      ReturnContracts contracts, TaskMonitor monitor, AddressSet killed, HashSet<Address> path, int[] budget)
       throws CancelledException, InvalidInputException {
     var block = contracts.blocks.getFirstCodeBlockContaining(end.getAddress(), monitor);
     // This is a local supplement, not a second whole-function dataflow engine.
@@ -368,11 +372,11 @@ public final class DartAbiAnalyzer {
         var override = contracts.override(function, instruction);
         if (override != null) {
           var model = program.getCompilerSpec().getCallingConvention(override.getCallingConventionName());
-          if (model == null) return null;
+          if (model == null || override.hasNoReturn()) return null;
           if (override.getReturnType().isEquivalent(ghidra.program.model.data.VoidDataType.dataType)) {
             // A void helper can preserve a result computed before the call.
             // Use its compiler model, not a second hand-maintained save list.
-            written |= killedResults(program, model);
+            contracts.killVolatile(killed, model);
             continue;
           }
           var storage = model.getStorageLocations(program,
@@ -389,58 +393,25 @@ public final class DartAbiAnalyzer {
           return null;
         }
         var storage = result.getVariableStorage();
-        // Undefined datatypes retain DEFAULT parameter source even when the
-        // recovered function signature has explicit return storage.
-        boolean pair = storage.equals(new VariableStorage(program,
-            program.getRegister("x1"), program.getRegister("x0")));
-        if (!storage.isRegisterStorage() && !pair) {
-          return null;
-        }
-        String register = pair ? "x0:x1" : storage.getRegister().getName();
-        if (!pair && !register.equals("x0") && !register.equals("d0")) {
-          return null;
-        }
-        int mask = pair ? 5 : register.equals("d0") ? 2 : 1;
-        if ((written & mask) != 0) {
-          return null;
-        }
-        return result;
+        return contracts.results.contains(storage) && !storage.intersects(killed) ? result : null;
       }
-      // NULL_REG is an invariant runtime value, not an ordinary parameter.
-      // Native liveness recovery can discard an explicit x0 = NULL_REG return.
-      // Recognize the ABI role through raw COPY semantics, not instruction text.
+      // Native liveness can discard a copy from the invariant NULL register.
       PcodeOp[] operations = instruction.getPcode();
-      if ((written & 1) == 0 && operations.length == 1) {
-        PcodeOp copy = operations[0];
-        if (copy.getOpcode() == PcodeOp.COPY
-            && copy.getOutput().equals(new Varnode(program.getRegister("x0").getAddress(), 8))
-            && copy.getInput(0).equals(new Varnode(program.getRegister("x22").getAddress(), 8))) {
-          return new ParameterImpl(Parameter.RETURN_NAME, Undefined8DataType.dataType,
-              new VariableStorage(program, program.getRegister("x0")), program);
-        }
+      if (operations.length == 1 && contracts.copiesNull(operations[0])
+          && !contracts.word.intersects(killed)) {
+        return new ParameterImpl(Parameter.RETURN_NAME, Undefined8DataType.dataType,
+            contracts.word, program);
       }
       for (PcodeOp operation : operations) {
         if (DartPcodeInjectLibrary.isPoolIdentity(program, operation)) continue;
-        if (operation.getOpcode() == PcodeOp.CALLOTHER) {
-          return null;
-        }
-        Varnode value = operation.getOutput();
-        if (value != null && value.isRegister()) {
-          var writtenRange = new AddressSet(value.getAddress(),
-              value.getAddress().add(value.getSize() - 1));
-          var second = program.getRegister("x1");
-          if (writtenRange.intersects(second.getAddress(),
-              second.getAddress().add(second.getNumBytes() - 1))) written |= 4;
-          for (String name : new String[] {"x0", "d0"}) {
-            var register = program.getRegister(name);
-            if (writtenRange.intersects(register.getAddress(),
-                register.getAddress().add(register.getNumBytes() - 1))) {
-              // An explicit result write makes forwarding an earlier call ambiguous,
-              // including a write in the other result bank. Only a proved void
-              // helper contract can kill one bank without producing a result.
-              written |= 3;
-            }
-          }
+        if (operation.getOpcode() == PcodeOp.CALLOTHER) return null;
+        var value = operation.getOutput();
+        if (value == null || !value.isRegister()) continue;
+        // A new scalar result in either bank makes an earlier result ambiguous.
+        // A write to just the high word invalidates only the joined result.
+        if (value.intersects(contracts.scalar)) return null;
+        if (value.intersects(contracts.joined)) {
+          killed.add(value.getAddress(), value.getAddress().add(value.getSize() - 1));
         }
       }
       if (instruction.getAddress().equals(function.getEntryPoint())) {
@@ -465,7 +436,7 @@ public final class DartAbiAnalyzer {
         continue;
       }
       Parameter candidate = resultBefore(program, function, predecessor, contracts, monitor,
-          written, new HashSet<>(path), budget);
+          new AddressSet(killed), new HashSet<>(path), budget);
       if (candidate == null || (agreed != null
           && (!agreed.getVariableStorage().equals(candidate.getVariableStorage())
               || !agreed.getDataType().isEquivalent(candidate.getDataType())))) {
@@ -474,22 +445,6 @@ public final class DartAbiAnalyzer {
       agreed = candidate;
     }
     return agreed;
-  }
-
-  private static int killedResults(Program program, ghidra.program.model.lang.PrototypeModel model) {
-    int killed = 0;
-    String[] names = {"x0", "d0", "x1"};
-    for (int i = 0; i < names.length; i++) {
-      var register = program.getRegister(names[i]);
-      boolean preserved = false;
-      for (Varnode value : model.getUnaffectedList()) {
-        var range = new AddressSet(value.getAddress(), value.getAddress().add(value.getSize() - 1));
-        preserved |= range.contains(register.getAddress(),
-            register.getAddress().add(register.getNumBytes() - 1));
-      }
-      if (!preserved) killed |= 1 << i;
-    }
-    return killed;
   }
 
   /** Query unselected callees without importing their inferred parameters. */
@@ -502,10 +457,44 @@ public final class DartAbiAnalyzer {
     private boolean opened;
     private final HashMap<Address, AddressSetView> bodies = new HashMap<>();
 
-    ReturnContracts(Program program, TaskMonitor monitor) {
+    private final int timeoutSeconds;
+    private final VariableStorage word;
+    private final java.util.List<VariableStorage> results;
+    private final AddressSet scalar = new AddressSet();
+    private final AddressSet joined = new AddressSet();
+    private final Varnode nullValue;
+
+    ReturnContracts(Program program, int timeoutSeconds, TaskMonitor monitor) {
       this.program = program;
+      this.timeoutSeconds = timeoutSeconds;
       this.monitor = monitor;
       blocks = new BasicBlockModel(program);
+      word = DartTarget.wordResult(program);
+      var floating = DartTarget.resultStorage(program, DoubleDataType.dataType);
+      var pair = DartTarget.resultStorage(program, Undefined.getUndefinedDataType(16));
+      results = java.util.List.of(word, floating, pair);
+      for (var storage : results) {
+        for (var part : storage.getVarnodes()) {
+          var range = storage == pair ? joined : scalar;
+          range.add(part.getAddress(), part.getAddress().add(part.getSize() - 1));
+        }
+      }
+      var register = program.getRegister("NULL");
+      nullValue = register == null ? null : new Varnode(register.getAddress(), register.getNumBytes());
+    }
+
+    boolean copiesNull(PcodeOp op) {
+      return op.getOpcode() == PcodeOp.COPY && op.getOutput().equals(word.getFirstVarnode())
+          && op.getInput(0).equals(nullValue);
+    }
+
+    void killVolatile(AddressSet killed, ghidra.program.model.lang.PrototypeModel model) {
+      var volatileBytes = new AddressSet(scalar);
+      volatileBytes.add(joined);
+      for (var saved : model.getUnaffectedList()) {
+        volatileBytes.delete(saved.getAddress(), saved.getAddress().add(saved.getSize() - 1));
+      }
+      killed.add(volatileBytes);
     }
 
     ghidra.program.model.listing.FunctionSignature override(Function caller, Instruction call) {
@@ -530,7 +519,7 @@ public final class DartAbiAnalyzer {
      * or a Class across arbitrary calls. Restored inputs and raw loads reject.
      */
     Parameter forwardedResult(Function function) throws CancelledException, InvalidInputException {
-      var storage = new VariableStorage(program, program.getRegister("x0"));
+      var storage = word;
       boolean known = false;
       for (var callee : function.getCalledFunctions(monitor)) {
         known |= !callee.isExternal() && !callee.hasNoReturn()
@@ -562,7 +551,7 @@ public final class DartAbiAnalyzer {
         if (!opened) opened = decompiler.openProgram(program);
         if (!opened) return null;
         decompiler.flushCache();
-        var probe = decompiler.decompileFunction(function, 20, monitor);
+        var probe = decompiler.decompileFunction(function, timeoutSeconds, monitor);
         monitor.checkCancelled();
         if (!probe.decompileCompleted() || probe.getHighFunction() == null) return null;
         int returns = 0;
@@ -622,10 +611,10 @@ public final class DartAbiAnalyzer {
         var override = override(caller, instruction);
         if (override != null) {
           var model = program.getCompilerSpec().getCallingConvention(override.getCallingConventionName());
-          return model != null && override.getReturnType().getLength() == 8
+          return model != null && !override.hasNoReturn() && override.getReturnType().getLength() == 8
               && model.getStorageLocations(program,
                   new ghidra.program.model.data.DataType[] {override.getReturnType()}, true, false)[0]
-                  .equals(new VariableStorage(program, program.getRegister("x0")));
+                  .equals(word);
         }
         if (op.getOpcode() != PcodeOp.CALL) return false;
         var callee = program.getFunctionManager().getFunctionAt(op.getInput(0).getAddress());
@@ -636,7 +625,7 @@ public final class DartAbiAnalyzer {
         // turn the probe into its own evidence.
         var returned = callee.getReturn();
         return returned.getDataType().getLength() == 8
-            && returned.getVariableStorage().equals(new VariableStorage(program, program.getRegister("x0")));
+            && returned.getVariableStorage().equals(word);
       } finally {
         path.remove(value);
       }
@@ -666,7 +655,7 @@ public final class DartAbiAnalyzer {
           return null;
         }
       }
-      var result = decompiler.decompileFunction(function, 20, monitor);
+      var result = decompiler.decompileFunction(function, timeoutSeconds, monitor);
       monitor.checkCancelled();
       if (!result.decompileCompleted() || result.getHighFunction() == null) {
         return null;

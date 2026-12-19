@@ -1,6 +1,10 @@
 package ghidart.target;
 
+import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.Undefined;
+import ghidra.program.model.lang.Register;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.listing.VariableStorage;
 import java.util.Set;
 
 /**
@@ -54,9 +58,28 @@ public enum DartTarget {
     };
   }
 
-  public record ManagedAbi(String receiver, String result, Set<String> positional, int stackStart) {
-    private static final ManagedAbi ARM64 = new ManagedAbi("x1", "x0",
+  public record ManagedAbi(String receiver, Set<String> positional, int stackStart) {
+    private static final ManagedAbi ARM64 = new ManagedAbi("x1",
         Set.of("x1", "x2", "x3", "x5", "x6", "x7", "d0", "d1", "d2", "d3", "d4", "d5"), 0);
+  }
+
+  // The legacy compiler reserves a separate heap register. HBS continues
+  // to carry the barrier mask, so the two roles must not be interchanged.
+  public static Register heapBase(Program program) {
+    return switch (of(program)) {
+      case ARM64 -> program.getRegister(
+          program.getCompilerSpec().getCompilerSpecID().toString().equals("dart-r23") ? "x23" : "HBS");
+    };
+  }
+
+  /** Use the compiler model's output rules, including the order of joined pieces. */
+  public static VariableStorage resultStorage(Program program, DataType type) {
+    var model = program.getCompilerSpec().getDefaultCallingConvention();
+    return model.getStorageLocations(program, new DataType[] {type}, true, false)[0];
+  }
+
+  public static VariableStorage wordResult(Program program) {
+    return resultStorage(program, Undefined.getUndefinedDataType(8));
   }
 
   /** DispatchTable::kOriginElement is in slots, not bytes. */

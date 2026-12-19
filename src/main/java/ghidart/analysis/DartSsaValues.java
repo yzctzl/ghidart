@@ -87,8 +87,7 @@ final class DartSsaValues {
     if (op.getOpcode() != PcodeOp.INT_LEFT || !op.getInput(1).isConstant()
         || op.getInput(1).getOffset() != 32) return false;
     var base = op.getInput(0);
-    boolean separate = program.getCompilerSpec().getCompilerSpecID().toString().equals("dart-r23");
-    var register = program.getRegister(separate ? "x23" : "HBS");
+    var register = DartTarget.heapBase(program);
     return register != null && base.getSize() == 8 && base.getDef() == null
         && base.getAddress().equals(register.getAddress());
   }

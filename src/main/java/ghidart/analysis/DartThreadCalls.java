@@ -416,15 +416,15 @@ final class DartThreadCalls {
     var first = program.getListing().getInstructionAt(function.getEntryPoint());
     boolean init = size == 40 && mnemonic(first, "stp");
     boolean suspend = mnemonic(first, "ldur") && registerOperand(first, 0, program, "x3")
-        && program.getRegister("x29").equals(memoryBase(first, 1));
+        && program.getRegister("FP").equals(memoryBase(first, 1));
     if (!init && !suspend) return null;
     var code = new ArrayList<Instruction>();
     for (var instruction : program.getListing().getInstructions(function.getBody(), true)) code.add(instruction);
-    var frame = List.of(program.getRegister("x29"), program.getRegister("x30"));
+    var frame = List.of(program.getRegister("FP"), program.getRegister("LR"));
     if (code.size() == 10 && stackSave(program, code.get(0), frame, true)
         && DartRuntimeCalls.copy(program, code.get(1), "x29", "x15")
         && mnemonic(code.get(2), "ldr") && registerOperand(code.get(2), 0, program, "x4")
-        && program.getRegister("x27").equals(memoryBase(code.get(2), 1))
+        && program.getRegister("PP").equals(memoryBase(code.get(2), 1))
         && stackSave(program, code.get(3), List.of(program.getRegister("x0")), true)
         && DartRuntimeCalls.threadLoad(program, code.subList(4, 6), "pc") != null
         && DartRuntimeCalls.copy(program, code.get(6), "x15", "x29")
@@ -433,14 +433,14 @@ final class DartThreadCalls {
       var store = code.get(8);
       Long slot = displacement(store, 1);
       if (mnemonic(store, "stur") && registerOperand(store, 0, program, "x0")
-          && program.getRegister("x29").equals(memoryBase(store, 1))
+          && program.getRegister("FP").equals(memoryBase(store, 1))
           && slot != null && slot < 0 && slot % 8 == 0) return new FrameEffect(slot, true, false);
     }
     if (code.size() < 15) return null;
     var load = code.get(0);
     Long slot = displacement(load, 1);
     if (!mnemonic(load, "ldur") || !registerOperand(load, 0, program, "x3")
-        || !program.getRegister("x29").equals(memoryBase(load, 1))
+        || !program.getRegister("FP").equals(memoryBase(load, 1))
         || slot == null || slot >= 0 || slot % 8 != 0
         || !DartRuntimeCalls.copy(program, code.get(1), "x2", "x29")
         || !mnemonic(code.get(2), "sub") || !registerOperand(code.get(2), 0, program, "x2")
@@ -453,7 +453,7 @@ final class DartThreadCalls {
       var parent = code.get(i);
       var store = code.get(i + 1);
       write |= mnemonic(parent, "ldr") && registerOperand(parent, 0, program, "x1")
-          && program.getRegister("x29").equals(memoryBase(parent, 1))
+          && program.getRegister("FP").equals(memoryBase(parent, 1))
           && Long.valueOf(0).equals(displacement(parent, 1))
           && mnemonic(store, "stur") && registerOperand(store, 0, program, "x3")
           && program.getRegister("x1").equals(memoryBase(store, 1))
@@ -498,10 +498,10 @@ final class DartThreadCalls {
     var state = body.get(0);
     if (!mnemonic(state, "ldur") && !mnemonic(state, "ldr")) return null;
     if (!registerOperand(state, 0, program, "x2")
-        || !program.getRegister("x29").equals(memoryBase(state, 1))) return null;
+        || !program.getRegister("FP").equals(memoryBase(state, 1))) return null;
     Long slot = displacement(state, 1);
     if (slot == null || slot >= 0 || slot % 8 != 0) return null;
-    var frame = List.of(program.getRegister("x29"), program.getRegister("x30"));
+    var frame = List.of(program.getRegister("FP"), program.getRegister("LR"));
     if (!DartRuntimeCalls.copy(program, body.get(1), "x15", "x29")
         || !stackSave(program, body.get(2), frame, false)
         || !stackSave(program, body.get(3), frame, true)
@@ -529,11 +529,11 @@ final class DartThreadCalls {
       var instruction = block.get(i);
       if (!receiver && writesRegister(instruction, program.getRegister("x0"))) {
         if (!mnemonic(instruction, "ldr") || !registerOperand(instruction, 0, program, "x0")
-            || !program.getRegister("x15").equals(memoryBase(instruction, 1))
+            || !program.getRegister("VMSP").equals(memoryBase(instruction, 1))
             || !Long.valueOf(8).equals(displacement(instruction, 1))) return null;
         receiver = true;
       }
-      if (!descriptor && writesRegister(instruction, program.getRegister("x4"))) {
+      if (!descriptor && writesRegister(instruction, program.getRegister("ARGS"))) {
         if (!zero(program, instruction, "x4")) return null;
         descriptor = true;
       }
@@ -626,7 +626,7 @@ final class DartThreadCalls {
       return null;
     }
     if (!mnemonic(test, "tst") || !sameRegister(test, 0, overlap, 0)
-        || !barrierMask(test, program.getRegister("x28"))) {
+        || !barrierMask(test, program.getRegister("HBS"))) {
       return null;
     }
     Register base = pointerStoreBase(program, store, object);
@@ -654,7 +654,7 @@ final class DartThreadCalls {
         loadedTarget = true;
       } else {
         if (loadedTarget || spilledLr
-            || !stackSave(program, cursor, List.of(program.getRegister("x30")), true)) {
+            || !stackSave(program, cursor, List.of(program.getRegister("LR")), true)) {
           return null;
         }
         spilledLr = true;
@@ -668,7 +668,7 @@ final class DartThreadCalls {
       return null;
     }
     if (spilledLr
-        && !stackSave(program, call.getNext(), List.of(program.getRegister("x30")), false)) {
+        && !stackSave(program, call.getNext(), List.of(program.getRegister("LR")), false)) {
       return null;
     }
     int index = -1;
@@ -809,7 +809,7 @@ final class DartThreadCalls {
     String tags = untagged ? "x16" : "x1";
     if (!mnemonic(load, "ldp") || !registerOperand(load, 0, program, "x0")
         || !registerOperand(load, 1, program, limit)
-        || !program.getRegister("x26").equals(memoryBase(load, 2))
+        || !program.getRegister("THR").equals(memoryBase(load, 2))
         || !mnemonic(advance, "add") || !registerOperand(advance, 0, program, top)
         || !registerOperand(advance, 1, program, "x0")
         || advance.getOpObjects(2).length != 1
@@ -829,12 +829,12 @@ final class DartThreadCalls {
     }
     var store = code.get(4);
     if (!mnemonic(store, "str") || !registerOperand(store, 0, program, top)
-        || !program.getRegister("x26").equals(memoryBase(store, 1))
+        || !program.getRegister("THR").equals(memoryBase(store, 1))
         || !java.util.Objects.equals(displacement(load, 2), displacement(store, 1))) {
       return null;
     }
     for (var instruction : List.of(load, store)) {
-      if (writesRegister(instruction, program.getRegister("x26"))) {
+      if (writesRegister(instruction, program.getRegister("THR"))) {
         return null;
       }
     }
@@ -889,7 +889,7 @@ final class DartThreadCalls {
   private static Register pointerStoreBase(
       Program program, Instruction instruction, Register object) {
     Register base = memoryBase(instruction, 1);
-    if (mnemonic(instruction, "stlr") && program.getRegister("x17").equals(base)) {
+    if (mnemonic(instruction, "stlr") && program.getRegister("TMP2").equals(base)) {
       var address = instruction.getPrevious();
       if (!contiguous(address, instruction) || hasIncoming(program, instruction)
           || !mnemonic(address, "add") || !registerOperand(address, 0, program, "x17")
@@ -908,7 +908,7 @@ final class DartThreadCalls {
         registers.add(register);
       }
     }
-    return registers.size() == 2 && program.getRegister("x17").equals(registers.get(1))
+    return registers.size() == 2 && program.getRegister("TMP2").equals(registers.get(1))
         ? registers.getFirst()
         : null;
   }
@@ -957,7 +957,7 @@ final class DartThreadCalls {
       return null;
     }
     int index = 0;
-    if (!stackSave(program, body.get(index++), List.of(program.getRegister("x30")), true)) {
+    if (!stackSave(program, body.get(index++), List.of(program.getRegister("LR")), true)) {
       return null;
     }
     var saves = new ArrayList<Save>();
@@ -999,9 +999,7 @@ final class DartThreadCalls {
     }
     // The separate-heap-base compiler model reserves x23. Its odd CPU set
     // also accounts for the SDK's final single-register push/pop.
-    if (program.getCompilerSpec().isGlobal(program.getRegister("x23").getAddress())) {
-      expected.remove(program.getRegister("x23"));
-    }
+    expected.remove(ghidart.target.DartTarget.heapBase(program));
     boolean fpu = saved.contains(program.getRegister("q0"));
     if (fpu) {
       for (int register = 0; register < 32; register ++) {
@@ -1014,12 +1012,12 @@ final class DartThreadCalls {
     if (DartRuntimeCalls.threadLoad(program, List.of(body.get(index++)), "x24") == null) {
       return null;
     }
-    var frame = List.of(program.getRegister("x29"), program.getRegister("x30"));
+    var frame = List.of(program.getRegister("FP"), program.getRegister("LR"));
     if (!stackSave(program, body.get(index++), frame, true)
         || !DartRuntimeCalls.copy(program, body.get(index++), "x29", "x15")) {
       return null;
     }
-    boolean result = stackSave(program, body.get(index), List.of(program.getRegister("x22")), true);
+    boolean result = stackSave(program, body.get(index), List.of(program.getRegister("NULL")), true);
     if (result) {
       index++;
     }
@@ -1062,7 +1060,7 @@ final class DartThreadCalls {
         }
       }
       if (!mnemonic(store, "str") || !registerOperand(store, 0, program, "x0")
-          || !program.getRegister("x29").equals(memoryBase(store, 1))
+          || !program.getRegister("FP").equals(memoryBase(store, 1))
           || !java.util.Objects.equals(resultOffset, displacement(store, 1))) {
         return null;
       }
@@ -1224,7 +1222,7 @@ final class DartThreadCalls {
       }
       bytes += registers.get(i).getNumBytes();
     }
-    if (!program.getRegister("x15").equals(memoryBase(instruction, registers.size()))) {
+    if (!program.getRegister("VMSP").equals(memoryBase(instruction, registers.size()))) {
       return false;
     }
     return stackChange(program, instruction, push ? -bytes : bytes, registers, push);
@@ -1257,7 +1255,7 @@ final class DartThreadCalls {
     if (instruction == null) {
       return false;
     }
-    var stack = program.getRegister("x15");
+    var stack = program.getRegister("VMSP");
     var values = new java.util.HashMap<ghidra.program.model.pcode.Varnode, Long>();
     var root = new ghidra.program.model.pcode.Varnode(stack.getAddress(), 8);
     values.put(root, 0L);

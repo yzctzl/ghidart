@@ -67,11 +67,13 @@ final class DartObjectUses {
   private final Program program;
   private final DartObjectIndex index;
   private final DartTarget.ManagedAbi abi;
+  private final ghidra.program.model.listing.VariableStorage wordResult;
 
   DartObjectUses(Program program, DartObjectIndex index) {
     this.program = program;
     this.index = index;
     this.abi = DartTarget.of(program).abi();
+    wordResult = DartTarget.wordResult(program);
   }
 
   /** Match a complete recovered physical prototype to a required-argument entry.
@@ -475,28 +477,24 @@ final class DartObjectUses {
               Address target = op.getInput(0).getAddress();
               Address type = index.allocation(target);
               var callee = program.getFunctionManager().getFunctionAt(target);
-              if (type != null && callee != null
+              // A word-sized floating result or half a joined result cannot
+              // carry the identity of a managed object.
+              if (callee == null || !wordResult.equals(callee.getReturn().getVariableStorage())) break;
+              if (type != null
                   && callee.getSignatureSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)
                   && callee.getReturn().getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)) {
-                var storage = callee.getReturn().getVariableStorage().getVarnodes();
-                if (storage.length == 1 && storage[0].getSize() == 8
-                    && storage[0].getAddress().equals(program.getRegister(abi.result()).getAddress())) {
-                  result = new ObjectValue(type, 1, null);
-                }
-              } else if (callee != null) {
+                result = new ObjectValue(type, 1, null);
+              } else {
                 // Native return types published from whole-value evidence also
                 // reach callers. Keep physical storage and the +1 tag contract;
                 // a similarly named integer typedef is not an object pointer.
                 var returned = callee.getReturnType();
                 var plain = returned;
                 while (plain instanceof ghidra.program.model.data.TypeDef alias) plain = alias.getDataType();
-                var storage = callee.getReturn().getVariableStorage();
                 if (DartTypeContracts.ownsReturn(callee)
                     && plain instanceof ghidra.program.model.data.Pointer pointer
                     && pointer.getDataType() != null
-                    && ghidra.program.model.data.ComponentOffsetSettingsDefinition.DEF.getValue(returned.getDefaultSettings()) == 1
-                    && storage.isRegisterStorage() && storage.size() == 8
-                    && storage.getRegister().equals(program.getRegister(abi.result()))) {
+                    && ghidra.program.model.data.ComponentOffsetSettingsDefinition.DEF.getValue(returned.getDefaultSettings()) == 1) {
                   Address declaredClass = index.nativeClass(pointer.getDataType().getPathName());
                   if (declaredClass != null) {
                     result = new ObjectValue(declaredClass, 1, null);

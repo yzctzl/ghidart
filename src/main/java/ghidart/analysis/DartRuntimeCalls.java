@@ -61,14 +61,14 @@ import java.util.Map;
 final class DartRuntimeCalls {
   private DartRuntimeCalls() {}
 
-  static int recover(Program program, Function function, TaskMonitor monitor)
+  static int recover(Program program, Function function, int timeoutSeconds, TaskMonitor monitor)
       throws CancelledException, InvalidInputException {
     var objects = new LinkedHashMap<Address, DataType>();
     var locals = new ArrayList<Variable>();
     var overrides = new ArrayList<Address>();
     SourceType source = function.getSignatureSource();
     try {
-      return recoverCalls(program, function, objects, locals, overrides, monitor);
+      return recoverCalls(program, function, objects, locals, overrides, timeoutSeconds, monitor);
     } catch (CancelledException | InvalidInputException | RuntimeException e) {
       // Ghidra nests transactions without savepoints. Aborting an inner one
       // aborts the entire outer analysis, so undo only metadata created here.
@@ -92,7 +92,7 @@ final class DartRuntimeCalls {
 
   private static int recoverCalls(Program program, Function function,
       Map<Address, DataType> objects,
-      List<Variable> locals, List<Address> overrides, TaskMonitor monitor)
+      List<Variable> locals, List<Address> overrides, int timeoutSeconds, TaskMonitor monitor)
       throws CancelledException, InvalidInputException {
     int recovered = 0;
     var instructions = program.getListing().getInstructions(function.getBody(), true);
@@ -160,7 +160,7 @@ final class DartRuntimeCalls {
       if (reopen) {
         function.setSignatureSource(SourceType.DEFAULT);
       }
-      bindArgumentObjects(program, function, objects, locals, monitor);
+      bindArgumentObjects(program, function, objects, locals, timeoutSeconds, monitor);
       if (function.getCallFixup() == null
           && function.getSignatureSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)
           && !linearRuntimeBody(program, function).isEmpty()) {
@@ -179,14 +179,14 @@ final class DartRuntimeCalls {
    */
   private static void bindArgumentObjects(Program program, Function function,
       Map<Address, DataType> objects,
-      List<Variable> locals, TaskMonitor monitor)
+      List<Variable> locals, int timeoutSeconds, TaskMonitor monitor)
       throws CancelledException, InvalidInputException {
     var decompiler = new DecompInterface();
     try {
       if (!decompiler.openProgram(program)) {
         throw new InvalidInputException(decompiler.getLastMessage());
       }
-      var result = decompiler.decompileFunction(function, 20, monitor);
+      var result = decompiler.decompileFunction(function, timeoutSeconds, monitor);
       monitor.checkCancelled();
       if (!result.decompileCompleted()) {
         throw new InvalidInputException(result.getErrorMessage());
@@ -211,7 +211,7 @@ final class DartRuntimeCalls {
       // Read the actual retval field after object recovery; do not guess argc,
       // frame depth, or the location of a result from the CALL instruction alone.
       decompiler.flushCache();
-      result = decompiler.decompileFunction(function, 20, monitor);
+      result = decompiler.decompileFunction(function, timeoutSeconds, monitor);
       monitor.checkCancelled();
       if (!result.decompileCompleted()) {
         throw new InvalidInputException(result.getErrorMessage());

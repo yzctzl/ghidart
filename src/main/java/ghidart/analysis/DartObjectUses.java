@@ -105,15 +105,15 @@ final class DartObjectUses {
     wordResult = DartTarget.wordResult(program);
   }
 
-  /** Match a complete recovered physical prototype to a required-argument entry.
-   * ARM64 Dart register arguments start at x1, not the result register x0.
+  /** Match entry storage to an instance method.
+   * The first CPU argument is x1 on ARM64 and RDI on x64.
    * Stack-only entries reverse logical arguments; this is the highest slot.
-   * The independent x4 arguments descriptor is not a positional slot. Missing
+   * The independent arguments descriptor is not a positional slot. Missing
    * inputs, optional stack copies and user/imported prototypes remain unknown.
    * The owner proves an implementation layout, not exact runtime subtype.
    */
   private Address receiverStorage(Function function, Receiver receiver) {
-    if (receiver == null || receiver.parameters() < 1
+    if (receiver == null
         || function.getSignatureSource().isHigherPriorityThan(SourceType.ANALYSIS)) return null;
     Address register = null;
     int positional = 0;
@@ -145,9 +145,13 @@ final class DartObjectUses {
         stack.put(node.getOffset(), node.getSize());
       } else return null;
     }
+    // MaxNumberOfParametersInRegisters and dart_calling_conventions.cc:
+    // a tagged instance receiver takes the first CPU register whenever
+    // register arguments are used. Never infer the arity from live slots.
+    if (receiver.parameters() == null) return register;
     if (receiver.optional() > 0) {
       // SDK Function::MaxNumberOfParametersInRegisters assigns fixed arguments
-      // first, so a register-CC receiver is still x1 with optional parameters.
+      // first, so optional parameters do not move the receiver register.
       // Stack-only optional entries instead move by the runtime argument count;
       // a recovered highest stack slot cannot prove their receiver location.
       return !receiver.stackOnly() && register != null

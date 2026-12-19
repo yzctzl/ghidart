@@ -35,7 +35,8 @@ final class DartObjectIndex {
   private final Map<Address, InstanceFact> instanceFacts = new HashMap<>();
   private final Map<Address, Address> strings = new HashMap<>();
   private final Map<Address, Address> exportedPoolClasses = new HashMap<>();
-  record Receiver(Address owner, int parameters, boolean stackOnly, int optional) {}
+  // A missing fixed count leaves the position of a stack receiver unknown.
+  record Receiver(Address owner, Integer parameters, boolean stackOnly, int optional) {}
   // A stripped signature can lose the parameter count while the function
   // kind and instance flag still establish a managed method entry.
   private final Set<Address> methods = new HashSet<>();
@@ -227,7 +228,10 @@ final class DartObjectIndex {
       case "SetterFunction", "ImplicitSetter" -> 2;
       default -> 0;
     };
-    if (signature == null) return arity == 0 ? null : new Receiver(owner, arity, false, 0);
+    if (signature == null) {
+      if (role.equals("RegularFunction")) return new Receiver(owner, null, false, 0);
+      return arity == 0 ? null : new Receiver(owner, arity, false, 0);
+    }
     if (!signature.get("hasImplicit").getAsBoolean()) return null;
     int fixed = signature.get("numFixed").getAsInt() + 1;
     int optional = signature.get("numOptional").getAsInt();

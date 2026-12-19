@@ -159,7 +159,9 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 在 [DartValueAnalyzer.analyze](../src/main/java/ghidart/analysis/DartValueAnalyzer.java) 确认目标函数在选区内，反编译器也返回了 `HighFunction`。接下来查看 [DartObjectIndex.read](../src/main/java/ghidart/analysis/DartObjectIndex.java) 读到了哪份类布局。数据库已有 `DartObjects_isolate` 时，接收者类型主要从这份快照的类和声明取得。缺少 isolate 记录时才进入 `readExport`，从 b4a 读取类、Code 归属和池信息。只有 VM 对象的数据库也能走这条路。
 
-在 [DartObjectUses.receiverStorage](../src/main/java/ghidart/analysis/DartObjectUses.java) 确定接收者的位置，再沿 `collect` 跟到字段访问。两条分支带来的对象可以是同类的不同实例。此时仍能解释字段偏移。若类或存储位置有歧义，给整个变量指定一个类就可能影响另一条分支。
+[DartObjectUses.receiverStorage](../src/main/java/ghidart/analysis/DartObjectUses.java) 要回答的是「这个参数是不是 `this`」。快照有时只留下实例方法的标志和所属类，参数表已经被裁掉了。Dart 用寄存器传参时，接收者优先使用第一个整数寄存器（ARM64 的 x1，x64 的 RDI）。如果这个位置确实传入了完整的对象指针，就能用所属类的布局解释它。换成栈传参，参数倒序排列，假如另外两个参数没有被读取，反编译器看到的唯一一个栈参数就可能是最后一个实参。此时需要从保留的签名或 getter、setter 的固定参数个数确定位置。
+
+接着沿 `collect` 跟到字段访问。比如 x64 上读 `[RDI + 7]`，扣除指针标签的影响后，对应对象头起算的偏移 8。有类布局时，伪代码能显示 `ADJ(param_1)->slot_8`。只有保留了对应的字段声明和名字，才能进一步显示字段名。两条分支传来的对象可以是不同实例，只要各自的布局都指向同一个字段声明，就能关联到这条声明。
 
 如果已经认出了字段，重新反编译却没有变化，查 [DartTypeContracts.apply](../src/main/java/ghidart/analysis/DartTypeContracts.java) 修改了哪个参数或返回类型。重跑前，`restore` 还原自动设置的类型，[DartFunctionFacts.invalidate](../src/main/java/ghidart/analysis/DartFunctionFacts.java) 撤回仍由插件管理的名称和引用。否则上一次推错的类型会再次成为输入。检查时留意用户有没有手工改过原型或名字。
 

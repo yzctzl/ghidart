@@ -126,6 +126,7 @@ public class VerifyDartObjectChain extends GhidraScript {
           "compressed bits were treated as full pointer without HBS");
       verifyDispatch(record);
       verifyStrippedGetter(record, getter);
+      verifyStrippedMethod(record);
       verifyRefreshScope(root, forward);
       println("DART_COMPRESSED_FIELD_PASS low32 store/read preserves compression; requires actual "
               + "HBS restoration");
@@ -213,6 +214,30 @@ public class VerifyDartObjectChain extends GhidraScript {
     req(DartValueAnalyzer.objectUses(p, getter).stream().noneMatch(
         x -> x.kind().equals("receiver-input") || x.kind().equals("field-read")),
         "ambiguous shared getter retained its receiver");
+  }
+
+  void verifyStrippedMethod(Address record) throws Exception {
+    var facts = p.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    var method = record.add(160);
+    String info = """
+        {"functionInfo":{"refId":120,"ownerRefId":100,"signatureRefId":1,
+         "hasThis":true,"role":"RegularFunction"}}""";
+    facts.add(method, info);
+    var reg = fn(0x3000, "instance_reg", "ldur x0,[x1,#7]", "ret");
+    var stack = fn(0x3100, "instance_stack", "ldr x1,[x15]", "ldur x0,[x1,#7]", "ret");
+    DartObjectGraph.link(p, method, reg.getEntryPoint(), RefType.DATA);
+    DartObjectGraph.link(p, method, stack.getEntryPoint(), RefType.DATA);
+    analyze(reg);
+    req(DartValueAnalyzer.objectUses(p, reg).stream().anyMatch(x -> x.kind().equals("field-read")),
+        "missing field on a register receiver without a signature");
+    analyze(stack);
+    req(stack.getParameterCount() == 1 && stack.getParameter(0).getVariableStorage().isStackStorage()
+        && DartValueAnalyzer.objectUses(p, stack).stream().noneMatch(x -> x.kind().equals("receiver-input")),
+        "one live stack parameter cannot establish arity");
+    facts.add(method, info.replace("true", "false"));
+    analyze(reg);
+    req(DartValueAnalyzer.objectUses(p, reg).stream().noneMatch(x -> x.kind().equals("field-read")),
+        "a static method retained the receiver layout");
   }
 
   // Both implementations ignore this and read only w2. The caller passes

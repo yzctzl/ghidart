@@ -110,6 +110,13 @@ final class DartStubContracts {
     return result;
   }
 
+  // ObjectStore and StubCode can both own these entry points. The SDK
+  // associates the two spellings in object_store.h. Both allocation paths
+  // return through AllocateObjectABI::kResultReg, including the slow path.
+  private static final Set<String> ARRAY_ALLOCATORS = Set.of(
+      "object_store.allocate_array_stub", "stub.AllocateArray",
+      "object_store.allocate_growable_array_stub", "stub.AllocateGrowableArray");
+
   /** Restore only the SDK allocation result, not a logical Dart signature.
    * Native recovery can otherwise combine stale x0/x1 into a 16-byte return.
    * The same Class-owned Code fact used for provenance proves result x0.
@@ -146,10 +153,7 @@ final class DartStubContracts {
           String raw = facts.getString(root.getFromAddress());
           if (raw == null || !raw.contains("\"kind\":\"RootReference\"")) continue;
           String role = JsonParser.parseString(raw).getAsJsonObject().get("name").getAsString();
-          // AllocateArrayABI::kResultReg and the ordinary allocation ABI are R0.
-          // Shared Mint/FPU helpers have different contracts and are excluded.
-          allocation |= Set.of("stub.AllocateArray", "stub.AllocateGrowableArray",
-              "object_store.allocate_array_stub").contains(role);
+          allocation |= ARRAY_ALLOCATORS.contains(role);
         }
       }
       if (!allocation) continue;

@@ -82,6 +82,22 @@ public class VerifyDartObjectChain extends GhidraScript {
           "{\"kind\":\"Field\",\"name\":\"child\",\"object\":{\"refId\":102,\"ownerRefId\":100},"
           + "\"storage\":{\"isStatic\":false,\"offsetOrId\":8}}");
       DartObjectGraph.link(p, record.add(8), a(0x1000), RefType.DATA);
+      // Same SDK helper in split and merged images. A store through the
+      // returned pointer reads x0 but must not kill the forwarded result.
+      String role = compiler.equals("dart")
+          ? "object_store.allocate_growable_array_stub" : "stub.AllocateGrowableArray";
+      var stub = fn(0x1900, "anonymous_stub", "ret");
+      var list = fn(0x1a00, "list", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+          "bl 0x1900", "mov x1,#16", "stur w1,[x0,#11]", "ldp x29,x30,[x15],#16", "ret");
+      facts.add(record.add(24), "{\"kind\":\"Code\",\"object\":{\"refId\":103,\"ownerRef\":1}}");
+      facts.add(record.add(32), "{\"kind\":\"RootReference\",\"name\":\"" + role + "\"}");
+      DartObjectGraph.link(p, record.add(32), record.add(24), RefType.DATA);
+      DartObjectGraph.link(p, record.add(24), stub.getEntryPoint(), RefType.DATA);
+      analyze(list);
+      for (var f : List.of(stub, list)) {
+        req(f.getReturn().getVariableStorage().equals(DartTarget.wordResult(p)),
+            role + " lost allocation result at " + f.getName());
+      }
       analyze(root);
       req(DartValueAnalyzer.objectUses(p, root).stream().anyMatch(
               x -> x.kind().equals("field-read") && x.site().equals("00001314")),

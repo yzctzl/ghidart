@@ -43,7 +43,7 @@ def prepareX64Language = tasks.register('prepareX64Language') {
         libs.@value = libs.@value + ',ghidart.pool'
         xml.properties[0].appendNode('property', [key: 'pcodeInjectLibraryClass',
             value: 'ghidart.analysis.DartPcodeInjectLibrary'])
-        ['Stack', 'x86 Constant Reference Analyzer'].each { name ->
+        ['Stack', 'x86 Constant Reference Analyzer', 'Apply Data Archives'].each { name ->
             xml.properties[0].appendNode('property', [key: "Analyzers.${name}", value: 'false'])
         }
         [R14: 'THR', R15: 'PP'].each { reg, role ->

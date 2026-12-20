@@ -21,6 +21,7 @@ final class DartThreadCalls {
 
   interface Helpers {
     boolean isSharedTail(Function tail);
+    default void prepareSharedTail(Function tail) {}
     Contract recognize(Function caller, Instruction call) throws CancelledException;
   }
 
@@ -66,6 +67,7 @@ final class DartThreadCalls {
       case ARM64 -> new DartArm64Helpers(program, monitor, provedRoles);
     };
     for (Function caller : callers) {
+      if (helpers.isSharedTail(caller)) helpers.prepareSharedTail(caller);
       var callBody = new ghidra.program.model.address.AddressSet(caller.getBody());
       // The decompiler follows shared return tails without transferring body ownership.
       // Apply their call-site ABI in this caller's override namespace too.
@@ -73,7 +75,10 @@ final class DartThreadCalls {
         if (!instruction.getFlowType().isJump() || instruction.getFlowType().isConditional()
             || instruction.getFlows().length != 1) continue;
         var tail = program.getFunctionManager().getFunctionAt(instruction.getFlows()[0]);
-        if (tail != null && helpers.isSharedTail(tail)) callBody.add(tail.getBody());
+        if (tail != null && helpers.isSharedTail(tail)) {
+          helpers.prepareSharedTail(tail);
+          callBody.add(tail.getBody());
+        }
       }
       // Body edits and instruction removal can hide old call sites from the
       // instruction iterator. Inspect our namespace facts before visiting code.

@@ -868,16 +868,111 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
   public static String proveThreadRole(Instruction ins, long offset) {
     if (ins == null || offset < 0 || !mnemonic(ins, "ldr")) return null;
     var program = ins.getProgram();
-    var limit = ins.getRegister(0);
-    if (limit == null || limit.getMinimumByteSize() != 8) return null;
-    var compare = ins.getNext();
-    if (!mnemonic(compare, "cmp") || !compare.getAddress().equals(ins.getFallThrough())
-        || !registerOperand(compare, 0, program, "x15") || !limit.equals(compare.getRegister(1))) {
-      return null;
+    var dst = ins.getRegister(0);
+    if (dst == null) return null;
+    var next = ins.getNext();
+    if (dst.getMinimumByteSize() == 8 && mnemonic(next, "cmp")
+        && next.getAddress().equals(ins.getFallThrough())
+        && registerOperand(next, 0, program, "x15") && dst.equals(next.getRegister(1))) {
+      var branch = next.getNext();
+      if (mnemonic(branch, "b.ls") && branch.getAddress().equals(next.getFallThrough())) {
+        return "stack_limit";
+      }
     }
-    var branch = compare.getNext();
-    return mnemonic(branch, "b.ls") && branch.getAddress().equals(compare.getFallThrough())
-        ? "stack_limit" : null;
+    if (isSentinelLoad(program, ins)) {
+      return "sentinel";
+    }
+    if (dst.getMinimumByteSize() == 8 && next != null && next.getAddress().equals(ins.getFallThrough())) {
+      // Static field table load: ldr table, [THR, #off]; (optional add hi); ldr val, [table, #disp];
+      // (optional spill); ldr tmp, [THR, #sentinel]; cmp val, tmp; ...
+      var load = next;
+      Register base = dst;
+      if (mnemonic(load, "add") && load.getRegister(0) != null
+          && dst.equals(load.getRegister(1)) && load.getScalar(2) != null) {
+        base = load.getRegister(0);
+        load = load.getNext();
+      }
+      if (mnemonic(load, "ldr") && base.equals(memoryBase(load, 1)) && load.getRegister(0) != null) {
+        var valBase = load.getRegister(0).getBaseRegister();
+        var check = load.getNext();
+        if (check != null && check.getAddress().equals(load.getFallThrough())
+            && (mnemonic(check, "stur") || mnemonic(check, "str"))
+            && check.getRegister(0) != null
+            && valBase.equals(check.getRegister(0).getBaseRegister())) {
+          check = check.getNext();
+        }
+        if (check != null && mnemonic(check, "ldr")
+            && program.getRegister("THR").equals(memoryBase(check, 1))
+            && isSentinelLoad(program, check)) {
+          return "field_table_values";
+        }
+      }
+    }
+    return null;
+  }
+
+  private static boolean isSentinelLoad(Program program, Instruction ldr) {
+    if (!mnemonic(ldr, "ldr")) return false;
+    var tmp = ldr.getRegister(0);
+    if (tmp == null) return false;
+    var tmpBase = tmp.getBaseRegister();
+    var cmp = ldr.getNext();
+    if (!mnemonic(cmp, "cmp") || !cmp.getAddress().equals(ldr.getFallThrough())) return false;
+    var cmp0 = cmp.getRegister(0);
+    var cmp1 = cmp.getRegister(1);
+    if (!((cmp1 != null && tmpBase.equals(cmp1.getBaseRegister()))
+        || (cmp0 != null && tmpBase.equals(cmp0.getBaseRegister())))) return false;
+    var branch = cmp.getNext();
+    if (branch == null || !branch.getAddress().equals(cmp.getFallThrough())) return false;
+    var listing = program.getListing();
+    Instruction slow = null;
+    if (mnemonic(branch, "b.ne") && branch.getFallThrough() != null) {
+      slow = listing.getInstructionAt(branch.getFallThrough());
+    } else if (mnemonic(branch, "b.eq") && branch.getFlows().length == 1) {
+      slow = listing.getInstructionAt(branch.getFlows()[0]);
+    }
+    if (slow == null) return false;
+    var pp = program.getRegister("PP");
+    Register ppBase = pp;
+    var fieldLoad = slow;
+    if (mnemonic(fieldLoad, "add") && fieldLoad.getRegister(0) != null
+        && pp.equals(fieldLoad.getRegister(1)) && fieldLoad.getScalar(2) != null) {
+      ppBase = fieldLoad.getRegister(0);
+      fieldLoad = fieldLoad.getNext();
+    }
+    if (!mnemonic(fieldLoad, "ldr") || !ppBase.equals(memoryBase(fieldLoad, 1))
+        || fieldLoad.getFallThrough() == null) return false;
+    var fieldReg = fieldLoad.getRegister(0);
+    if (fieldReg == null) return false;
+    String regName = fieldReg.getBaseRegister().getName();
+    var call = listing.getInstructionAt(fieldLoad.getFallThrough());
+    if (!mnemonic(call, "bl") || call.getFlows().length != 1) return false;
+    if (regName.equals("x9")) return true;
+    if (regName.equals("x2") || regName.equals("x0")) {
+      return readsIncomingReg(program, call.getFlows()[0], regName);
+    }
+    return false;
+  }
+
+  private static boolean readsIncomingReg(Program program, Address entry, String expected) {
+    var written = new HashSet<String>();
+    var ins = program.getListing().getInstructionAt(entry);
+    for (int i = 0; i < 16 && ins != null; i++) {
+      if (ins.getFlowType().isCall() || ins.getFlowType().isJump() || ins.getFlowType().isTerminal()) break;
+      for (var input : ins.getInputObjects()) {
+        if (input instanceof Register reg
+            && expected.equals(reg.getBaseRegister().getName())
+            && !written.contains(expected)) {
+          return true;
+        }
+      }
+      for (var output : ins.getResultObjects()) {
+        if (output instanceof Register reg) written.add(reg.getBaseRegister().getName());
+      }
+      if (ins.getFallThrough() == null) break;
+      ins = program.getListing().getInstructionAt(ins.getFallThrough());
+    }
+    return false;
   }
 
   private static boolean mnemonic(Instruction instruction, String name) {

@@ -62,6 +62,30 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
     return suspendReturn(program, tail) != null;
   }
 
+  /** x64 ReturnStub takes completion_value in RAX, which is outside __dart's
+   * positional inputs. Binding __dart_call_suspend_value lets tail-jumped
+   * Stub_ReturnAsync* sites recover their completion_value argument cleanly.
+   */
+  @Override
+  public void prepareSharedTail(Function tail) {
+    if (tail == null || !DartAbiAnalyzer.automatic(tail)) return;
+    try {
+      if (!"__dart_call_suspend_value".equals(tail.getCallingConventionName())
+          || tail.getParameterCount() != 1) {
+        var word = UnsignedLongLongDataType.dataType;
+        var param = new ghidra.program.model.listing.ParameterImpl(
+            "completion_value", word, program);
+        var ret = new ghidra.program.model.listing.ReturnParameterImpl(word, program);
+        tail.updateFunction("__dart_call_suspend_value", ret,
+            Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true,
+            ghidra.program.model.symbol.SourceType.ANALYSIS, param);
+      }
+    } catch (ghidra.util.exception.InvalidInputException
+        | ghidra.util.exception.DuplicateNameException e) {
+      // Leave default signature intact if the calling convention is unavailable.
+    }
+  }
+
   @Override
   public DartThreadCalls.Contract recognize(Function caller, Instruction call) {
     if (!is(call, "CALL")) return null;
@@ -377,11 +401,14 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
   // runtime variant first pushes a null result slot. Reject earlier ABIs
   // and register reuse unless we see the incoming RDX itself being saved.
   private static boolean pushesField(Function stub) {
-    if (stub == null) return false;
-    var program = stub.getProgram();
+    return stub != null && pushesFieldAt(stub.getProgram(), stub.getEntryPoint(), stub.getBody());
+  }
+
+  private static boolean pushesFieldAt(Program program, Address entry, AddressSetView body) {
+    if (entry == null) return false;
     var field = program.getRegister("RDX");
-    var ins = program.getListing().getInstructionAt(stub.getEntryPoint());
-    for (int i = 0; i < 16 && ins != null && stub.getBody().contains(ins.getAddress()); i++) {
+    var ins = program.getListing().getInstructionAt(entry);
+    for (int i = 0; i < 16 && ins != null && (body == null || body.contains(ins.getAddress())); i++) {
       if (is(ins, "PUSH") && field.equals(ins.getRegister(0))) return true;
       if (!ins.getFlowType().isFallthrough() || ins.getFallThrough() == null) return false;
       for (var output : ins.getResultObjects()) {
@@ -500,21 +527,24 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
     if (is(ins, "AND") && threadOffset(ins, 1) == offset && barrierCheck(ins) != null) {
       return "write_barrier_mask";
     }
-    if (is(ins, "CMP") && threadOffset(ins, 1) == offset
-        && program.getRegister("RSP").equals(ins.getRegister(0))) {
-      var branch = ins.getNext();
-      if (is(branch, "JBE") && branch.getAddress().equals(ins.getFallThrough())
-          && branch.getFlows().length == 1 && branch.getFallThrough() != null) {
-        var slow = program.getListing().getInstructionAt(branch.getFlows()[0]);
-        if (is(slow, "CALL") && slow.getFlowType().isComputed() && threadOffset(slow, 0) >= 0) {
-          var back = slow.getNext();
-          if (is(back, "JMP") && back.getAddress().equals(slow.getFallThrough())
-              && branch.getFallThrough().equals(back.getAddress(0))) {
-            return "stack_limit";
+    if (is(ins, "CMP") && threadOffset(ins, 1) == offset) {
+      if (program.getRegister("RSP").equals(ins.getRegister(0))) {
+        var branch = ins.getNext();
+        if (is(branch, "JBE") && branch.getAddress().equals(ins.getFallThrough())
+            && branch.getFlows().length == 1 && branch.getFallThrough() != null) {
+          var slow = program.getListing().getInstructionAt(branch.getFlows()[0]);
+          if (is(slow, "CALL")
+              && (!slow.getFlowType().isComputed() || threadOffset(slow, 0) >= 0)) {
+            var back = slow.getNext();
+            if (is(back, "JMP") && back.getAddress().equals(slow.getFallThrough())
+                && branch.getFallThrough().equals(back.getAddress(0))) {
+              return "stack_limit";
+            }
           }
         }
+        return null;
       }
-      return null;
+      return isSentinelCompare(ins) ? "sentinel" : null;
     }
     if (is(ins, "ADD") && threadOffset(ins, 1) == offset) {
       var dst = ins.getRegister(0);
@@ -541,6 +571,31 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
             return "dispatch_table";
           }
         }
+        if (dst.getMinimumByteSize() == 8 && is(next, "MOV") && next.getRegister(0) != null) {
+          Long disp = baseDisp(next, 1, dst);
+          if (disp != null && disp >= 0 && disp % 8 == 0) {
+            var valBase = next.getRegister(0).getBaseRegister();
+            var check = next.getNext();
+            if (check != null && check.getAddress().equals(next.getFallThrough())
+                && is(check, "MOV") && check.getRegister(1) != null
+                && valBase.equals(check.getRegister(1).getBaseRegister())) {
+              check = check.getNext();
+            }
+            if (check != null && is(check, "CMP") && threadOffset(check, 1) >= 0
+                && check.getRegister(0) != null
+                && valBase.equals(check.getRegister(0).getBaseRegister())) {
+              Address initTarget = sentinelInitTarget(check);
+              if (initTarget != null) {
+                if (stubLoadsThreadOffset(program, initTarget, offset)) {
+                  return "field_table_values";
+                }
+                if (stubCallsThread(program, initTarget)) {
+                  return "shared_field_table_values";
+                }
+              }
+            }
+          }
+        }
         var rax = program.getRegister("RAX");
         var rbp = program.getRegister("RBP");
         var rsp = program.getRegister("RSP");
@@ -554,6 +609,75 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
       }
     }
     return null;
+  }
+
+  /** Recognize CheckLateUninitialized / static late-init sentinel comparison:
+   * CMP val, [THR + sentinel]; JNZ done / JZ slow -> MOV RDX/RSI, [PP + field]; CALL stub.
+   */
+  private static boolean isSentinelCompare(Instruction cmp) {
+    if (sentinelInitTarget(cmp) != null) return true;
+    if (!is(cmp, "CMP") || threadOffset(cmp, 1) < 0 || cmp.getRegister(0) == null) return false;
+    var program = cmp.getProgram();
+    var listing = program.getListing();
+    var branch = cmp.getNext();
+    if (branch == null || !branch.getAddress().equals(cmp.getFallThrough())) return false;
+    Instruction slow = null;
+    if (is(branch, "JNZ") && branch.getFallThrough() != null) {
+      slow = listing.getInstructionAt(branch.getFallThrough());
+    } else if (is(branch, "JZ") && branch.getFlows().length == 1) {
+      slow = listing.getInstructionAt(branch.getFlows()[0]);
+    }
+    if (!is(slow, "MOV") || poolOffset(slow, 1) < 0 || slow.getFallThrough() == null) return false;
+    var dst = slow.getRegister(0);
+    var call = listing.getInstructionAt(slow.getFallThrough());
+    if (!is(call, "CALL") || call.getFlowType().isComputed()) return false;
+    Address target = directCallTarget(call);
+    if (target == null) return false;
+    if (program.getRegister("RSI").equals(dst)) {
+      var after = call.getFallThrough() == null ? null : listing.getInstructionAt(call.getFallThrough());
+      return after == null || is(after, "INT3") || is(after, "UD2");
+    }
+    return false;
+  }
+
+  private static Address sentinelInitTarget(Instruction cmp) {
+    if (!is(cmp, "CMP") || threadOffset(cmp, 1) < 0 || cmp.getRegister(0) == null) return null;
+    var program = cmp.getProgram();
+    var listing = program.getListing();
+    var branch = cmp.getNext();
+    if (branch == null || !branch.getAddress().equals(cmp.getFallThrough())) return null;
+    Instruction slow = null;
+    if (is(branch, "JNZ") && branch.getFallThrough() != null) {
+      slow = listing.getInstructionAt(branch.getFallThrough());
+    } else if (is(branch, "JZ") && branch.getFlows().length == 1) {
+      slow = listing.getInstructionAt(branch.getFlows()[0]);
+    }
+    if (!is(slow, "MOV") || poolOffset(slow, 1) < 0 || slow.getFallThrough() == null) return null;
+    if (!program.getRegister("RDX").equals(slow.getRegister(0))) return null;
+    var call = listing.getInstructionAt(slow.getFallThrough());
+    if (!is(call, "CALL") || call.getFlowType().isComputed()) return null;
+    Address target = directCallTarget(call);
+    return target != null && pushesFieldAt(program, target, null) ? target : null;
+  }
+
+  private static boolean stubLoadsThreadOffset(Program program, Address entry, long offset) {
+    var ins = program.getListing().getInstructionAt(entry);
+    for (int i = 0; i < 16 && ins != null; i++) {
+      if (is(ins, "MOV") && threadOffset(ins, 1) == offset) return true;
+      if (is(ins, "RET") || ins.getFlowType().isJump() || ins.getFallThrough() == null) break;
+      ins = program.getListing().getInstructionAt(ins.getFallThrough());
+    }
+    return false;
+  }
+
+  private static boolean stubCallsThread(Program program, Address entry) {
+    var ins = program.getListing().getInstructionAt(entry);
+    for (int i = 0; i < 16 && ins != null; i++) {
+      if (is(ins, "CALL") && ins.getFlowType().isComputed() && threadOffset(ins, 0) >= 0) return true;
+      if (is(ins, "RET") || ins.getFlowType().isJump() || ins.getFallThrough() == null) break;
+      ins = program.getListing().getInstructionAt(ins.getFallThrough());
+    }
+    return false;
   }
 
   private static boolean is(Instruction ins, String mnemonic) {

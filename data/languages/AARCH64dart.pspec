@@ -12,6 +12,9 @@
     <!-- Native pointer speculation is retained only for non-managed functions.
          PP/THR references are published by Dart analyzers; SSA runs on demand. -->
     <property key="Analyzers.Basic Constant Reference Analyzer" value="false" />
+    <!-- Dart methods frequently share unqualified names with POSIX C functions
+         (read, write, select, open, close, ...). Never impose libc signatures. -->
+    <property key="Analyzers.Apply Data Archives" value="false" />
     <property key="emulateInstructionStateModifierClass" value="ghidra.program.emulation.AARCH64EmulateInstructionStateModifier" />
     <property key="pcodeInjectLibraryClass" value="ghidart.analysis.DartPcodeInjectLibrary" />
     <property key="useropLibs" value="aarch64,ghidart.pool" />

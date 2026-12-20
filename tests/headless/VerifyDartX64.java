@@ -167,6 +167,41 @@ public class VerifyDartX64 extends GhidraScript {
         "reanalysis must withdraw only the unsupported contract");
     require(decompile(caller).contains(barrier.getName() + "("), "stale non-returning call");
 
+    // A direct TypeTestingStub checks RAX, then the caller reads the same
+    // object's field. Ordinary Function-owned Code must not acquire this ABI.
+    var checked = discover(0x1380, "554889e54889f8e874000000488b40075dc3");
+    var check = new AddressSet(checked.getEntryPoint());
+    facts.add(record, "{\"kind\":\"Code\",\"object\":{\"refId\":100,\"ownerRef\":105}}");
+    facts.add(record.add(40), "{\"kind\":\"Type\",\"type\":{}}");
+    require(analyzer.added(p, check, monitor, log), log.toString());
+    var tested = decompile(checked);
+    require("__dart_type_test".equals(overrideName(0x1387)) && checked.getParameterCount() == 1
+        && tested.contains(mint.getName() + "(" + checked.getParameter(0).getName() + ")")
+        && !tested.contains("extraout_"), tested);
+    facts.add(record.add(40), "{\"kind\":\"Function\"}");
+    require(analyzer.added(p, check, monitor, log), log.toString());
+    require(overrideName(0x1387) == null, "Function-owned Code retained a type check");
+
+    // Identical root, but the second callee overwrites EDX before the push.
+    // Only the first has evidence for the current InitStaticFieldABI.
+    var init = discover(0x1440, "554889e552585dc3");
+    var other = discover(0x1460, "554889e531d252585dc3");
+    var load = discover(0x13a0, "554889e54889fae894000000488b40075dc3");
+    var invalid = discover(0x13c0, "554889e54889fae894000000488b40075dc3");
+    facts.add(record.add(48), "{\"kind\":\"Code\"}");
+    facts.add(record.add(56), "{\"kind\":\"RootReference\",\"name\":\"stub.InitStaticField\"}");
+    DartObjectGraph.link(p, record.add(56), record.add(48), RefType.DATA);
+    DartObjectGraph.link(p, record.add(48), init.getEntryPoint(), RefType.DATA);
+    DartObjectGraph.link(p, record.add(48), other.getEntryPoint(), RefType.DATA);
+    var loads = new AddressSet(load.getBody());
+    loads.add(invalid.getBody());
+    require(analyzer.added(p, loads, monitor, log), log.toString());
+    var loaded = decompile(load);
+    require("__dart_static_init".equals(overrideName(0x13a7)) && load.getParameterCount() == 1
+        && loaded.contains(init.getName() + "(" + load.getParameter(0).getName() + ")")
+        && !loaded.contains("extraout_"), loaded);
+    require(overrideName(0x13c7) == null, "clobbered field register accepted");
+
     // MOV ECX,3; MOV RAX,[THR+0x60]; CALL [RAX+RCX*8]. The slot
     // happens to exist in the Dart dispatch table, but 3 is not a proved CID.
     facts.add(record.add(32), "{\"kind\":\"DispatchCodeIndex\",\"index\":19,\"target\":\""

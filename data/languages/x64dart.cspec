@@ -72,6 +72,24 @@
       </killedbycall>
     </prototype>
   </default_proto>
+  <!-- Direct TypeTestingStub calls test the instance in RAX. On success
+       TypeTestABI preserves it and the type arguments. R9 is the cache,
+       not a source-level argument. InstanceOf has a different result ABI. -->
+  <prototype name="__dart_type_test" extrapop="8" stackshift="8">
+    <input>
+      <pentry minsize="8" maxsize="8"><register name="RAX"/></pentry>
+    </input>
+    <output/>
+    <unaffected>
+      <register name="RAX"/>
+      <register name="RBX"/>
+      <register name="RCX"/>
+      <register name="RDX"/>
+      <register name="THR"/>
+      <register name="RBP"/>
+      <register name="RSP"/>
+    </unaffected>
+  </prototype>
   <callotherfixup targetop="dart_pool_value">
     <pcode dynamic="true">
       <input name="loaded" size="8" />

@@ -50,9 +50,11 @@ final class DartStubContracts {
           List.of("value", "object", "slot"), nothing, false);
       case RANGE_ERROR, RANGE_ERROR_FPU -> new Fixed(role, prefix + "range_error",
           List.of("length", "index"), nothing, true);
-      case TYPE_TEST -> new Fixed(role, "__dart_type_test",
-          List.of("instance", "function_args", "instantiator_args", "cache", "destination"), nothing, false);
-      case STATIC_INIT -> null; // Older SDKs use different field registers.
+      // GenerateTTSCall uses a direct target for an instantiated type.
+      // The instance survives success. Cache and type registers are VM state.
+      case TYPE_TEST -> new Fixed(role, "__dart_type_test", List.of("instance"), nothing, false);
+      case STATIC_INIT -> new Fixed(role, "__dart_static_init", List.of("field"),
+          Undefined8DataType.dataType, false);
     };
   }
 
@@ -62,7 +64,8 @@ final class DartStubContracts {
     var names = new HashSet<String>();
     names.add("__dart_guard_fpu"); // Earlier ARM64 databases.
     for (var target : DartTarget.values()) {
-      for (var role : List.of(Role.GUARD, Role.GUARD_FPU, Role.MINT, Role.MINT_FPU, Role.ARRAY_BARRIER)) {
+      for (var role : List.of(Role.GUARD, Role.GUARD_FPU, Role.MINT, Role.MINT_FPU,
+          Role.ARRAY_BARRIER, Role.TYPE_TEST)) {
         names.add(fixed(target, role).name());
       }
     }

@@ -5,18 +5,26 @@ import ghidra.program.model.address.Address;
 import ghidra.program.model.lang.Register;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Instruction;
+import ghidra.program.model.listing.Program;
 import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.pcode.Varnode;
 import ghidra.program.model.scalar.Scalar;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
 /** x64 SDK call contracts from Code identities or machine-only slow paths. */
 final class DartX64Helpers implements DartThreadCalls.Helpers {
-  private final Map<Address, DartStubContracts.Role> roles;
+  private final Map<Address, DartThreadCalls.Contract> targets = new HashMap<>();
 
-  DartX64Helpers(Map<Address, DartStubContracts.Role> roles) {
-    this.roles = roles;
+  DartX64Helpers(Program program, Map<Address, DartStubContracts.Role> roles) {
+    for (var entry : roles.entrySet()) {
+      var target = entry.getKey();
+      var role = entry.getValue();
+      if (role == DartStubContracts.Role.STATIC_INIT
+          && !pushesField(program.getFunctionManager().getFunctionAt(target))) continue;
+      targets.put(target, DartStubContracts.fixed(DartTarget.X64, role));
+    }
   }
 
   private static final DartThreadCalls.Contract STACK_CHECK =
@@ -31,9 +39,7 @@ final class DartX64Helpers implements DartThreadCalls.Helpers {
   public DartThreadCalls.Contract recognize(Function caller, Instruction call) {
     if (!is(call, "CALL")) return null;
     if (!call.getFlowType().isComputed() && call.getFlows().length == 1) {
-      var role = roles.get(call.getFlows()[0]);
-      if (role == null || role == DartStubContracts.Role.TYPE_TEST) return null;
-      return DartStubContracts.fixed(DartTarget.X64, role);
+      return targets.get(call.getFlows()[0]);
     }
     if (threadOffset(call, 0) < 0) return null;
     var resume = call.getNext();
@@ -50,6 +56,25 @@ final class DartX64Helpers implements DartThreadCalls.Helpers {
         || !caller.getBody().contains(cmp.getAddress()) || threadOffset(cmp, 1) < 0
         || !caller.getProgram().getRegister("RSP").equals(cmp.getRegister(0))) return null;
     return STACK_CHECK;
+  }
+
+  // GenerateInit[Late]StaticFieldStub pushes the incoming Field. The
+  // runtime variant first pushes a null result slot. Reject earlier ABIs
+  // and register reuse unless we see the incoming RDX itself being saved.
+  private static boolean pushesField(Function stub) {
+    if (stub == null) return false;
+    var program = stub.getProgram();
+    var field = program.getRegister("RDX");
+    var ins = program.getListing().getInstructionAt(stub.getEntryPoint());
+    for (int i = 0; i < 16 && ins != null && stub.getBody().contains(ins.getAddress()); i++) {
+      if (is(ins, "PUSH") && field.equals(ins.getRegister(0))) return true;
+      if (!ins.getFlowType().isFallthrough() || ins.getFallThrough() == null) return false;
+      for (var output : ins.getResultObjects()) {
+        if (output instanceof Register reg && field.equals(reg.getBaseRegister())) return false;
+      }
+      ins = program.getListing().getInstructionAt(ins.getFallThrough());
+    }
+    return false;
   }
 
   // EmitDispatchTableCall loads the biased table into a temporary, then

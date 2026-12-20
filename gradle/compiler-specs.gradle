@@ -49,6 +49,13 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
                   'R11', 'R12', 'R13', 'THR', 'PP'], fp: (0..15).collect { 'XMM' + it },
             scratch: ['R11'], field: 'RSI', mint: ['RAX', 'RBX'], range: ['RAX', 'RBX'],
             barrier: ['RAX', 'RDX', 'R13'])
+        // InitStaticField calls into Dart or the runtime. Retain the ordinary
+        // managed clobbers and result, with Field as its only input.
+        def init = x64.default_proto.prototype[0].clone()
+        init.@name = '__dart_static_init'
+        def input = init.input[0]
+        input.pentry.findAll { it.register && it.register[0].@name != 'RDX' }.each { input.remove(it) }
+        x64.append(init)
         write('x64dart-managed', x64)
 
         // Older ARM64 databases may already have __dart_* dynamic prototypes.

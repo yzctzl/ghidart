@@ -59,7 +59,7 @@ final class DartThreadCalls {
     }
     int recovered = 0;
     Helpers helpers = switch (DartTarget.of(program)) {
-      case X64 -> new DartX64Helpers(provedRoles);
+      case X64 -> new DartX64Helpers(program, provedRoles);
       case ARM64 -> new DartArm64Helpers(program, monitor, provedRoles);
     };
     for (Function caller : callers) {

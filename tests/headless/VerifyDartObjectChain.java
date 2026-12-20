@@ -135,6 +135,7 @@ public class VerifyDartObjectChain extends GhidraScript {
       verifyStrippedMethod(record);
       verifyRefreshScope(root, forward);
       verifyLateError(record.add(192));
+      verifyTypeTest(record.add(216));
       println("DART_COMPRESSED_FIELD_PASS low32 store/read preserves compression; requires actual "
               + "HBS restoration");
       println("DART_OBJECT_CHAIN_PASS " + compiler + " allocation -> framed return summary -> field; store/read "
@@ -211,6 +212,20 @@ public class VerifyDartObjectChain extends GhidraScript {
     req(targets(caller) == 0 && !hasField(caller), "one missing slot cannot prove a singleton");
     req(java.util.Arrays.stream(p.getReferenceManager().getReferencesFrom(a(0x231c)))
         .noneMatch(ref -> ref.getReferenceType().isCall()), "stale computed call survived");
+  }
+
+  void verifyTypeTest(Address record) throws Exception {
+    var test = fn(0x3600, "check_map", "ret");
+    var caller = fn(0x3700, "use_map", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "mov x0,x1", "bl 0x3600", "ldur x0,[x0,#7]", "ldp x29,x30,[x15],#16", "ret");
+    var facts = p.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    facts.add(record, "{\"kind\":\"Code\",\"object\":{\"refId\":127,\"ownerRef\":128}}");
+    facts.add(record.add(8), "{\"kind\":\"Type\",\"type\":{}}");
+    DartObjectGraph.link(p, record, test.getEntryPoint(), RefType.DATA);
+    analyze(caller);
+    var code = decompile(caller);
+    req(caller.getParameterCount() == 1 && !code.contains("extraout_")
+        && code.contains("check_map(" + caller.getParameter(0).getName() + ")"), code);
   }
 
   void verifyLateError(Address record) throws Exception {

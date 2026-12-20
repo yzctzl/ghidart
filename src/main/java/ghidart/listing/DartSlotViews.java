@@ -284,7 +284,7 @@ public final class DartSlotViews {
     var target = ghidart.target.DartTarget.of(program);
     var root = new Varnode(thr.getAddress(), thr.getMinimumByteSize());
     var accesses = new LinkedHashMap<Long, List<ThreadAccess>>();
-    var roleCandidates = new LinkedHashMap<String, java.util.Set<Long>>();
+    var roleCandidates = new LinkedHashMap<String, java.util.Map<Long, Integer>>();
     var gdtFunctions = new java.util.LinkedHashSet<ghidra.program.model.listing.Function>();
     var fm = program.getFunctionManager();
     long length = 0;
@@ -316,7 +316,8 @@ public final class DartSlotViews {
                       ? ghidart.analysis.DartArm64Helpers.proveThreadRole(instruction, offset)
                       : null;
               if (role != null) {
-                roleCandidates.computeIfAbsent(role, unused -> new java.util.HashSet<>()).add(offset);
+                roleCandidates.computeIfAbsent(role, unused -> new HashMap<>())
+                    .merge(offset, 1, Integer::sum);
               }
             }
             length = Math.max(length, offset + width);
@@ -355,12 +356,24 @@ public final class DartSlotViews {
     var provedRoles = new HashMap<Long, String>();
     var conflictedOffsets = new java.util.HashSet<Long>();
     for (var entry : roleCandidates.entrySet()) {
-      if (entry.getValue().size() != 1) continue;
-      long offset = entry.getValue().iterator().next();
-      if (provedRoles.containsKey(offset)) {
-        conflictedOffsets.add(offset);
-      } else {
-        provedRoles.put(offset, entry.getKey());
+      String role = entry.getKey();
+      var counts = entry.getValue();
+      if (counts.size() == 1) {
+        long offset = counts.keySet().iterator().next();
+        if (provedRoles.containsKey(offset)) conflictedOffsets.add(offset);
+        else provedRoles.put(offset, role);
+      } else if ("stack_overflow_stub".equals(role) && counts.size() == 2) {
+        // Dart VM stores adjacent without_fpu_regs and with_fpu_regs stack-overflow entry points.
+        var sorted = counts.keySet().stream().sorted().toList();
+        long lo = sorted.get(0), hi = sorted.get(1);
+        if (hi - lo == 8) {
+          long primary = counts.get(lo) >= counts.get(hi) ? lo : hi;
+          long alt = primary == lo ? hi : lo;
+          if (provedRoles.containsKey(primary)) conflictedOffsets.add(primary);
+          else provedRoles.put(primary, "stack_overflow_stub");
+          if (provedRoles.containsKey(alt)) conflictedOffsets.add(alt);
+          else provedRoles.put(alt, "stack_overflow_stub_alt");
+        }
       }
     }
     conflictedOffsets.forEach(provedRoles::remove);
@@ -388,7 +401,7 @@ public final class DartSlotViews {
           if (function != null) touchedFunctions.add(function);
         }
       }
-      publishThreadStruct(program);
+      publishThreadStruct(program, length);
       var thrType = threadPointerType(program);
       if (thrType != null) {
         for (var function : touchedFunctions) {
@@ -406,12 +419,16 @@ public final class DartSlotViews {
   private static final List<String> PROVED_THREAD_ROLES = List.of(
       "stack_limit", "write_barrier_mask", "heap_base", "dispatch_table",
       "field_table_values", "shared_field_table_values", "null_object", "sentinel",
-      "top", "end", "stack_overflow_stub", "write_barrier_entry");
+      "top", "end", "stack_overflow_stub", "stack_overflow_stub_alt", "write_barrier_entry");
 
   /** Publish a sparse /Dart/DartThread structure containing ONLY uniquely proved
    * THR roles from DartSlots_THR. Unproved offsets remain undefined padding.
    */
   public static void publishThreadStruct(Program program) {
+    publishThreadStruct(program, 0);
+  }
+
+  public static void publishThreadStruct(Program program, long observedLength) {
     var proved = new LinkedHashMap<String, Long>();
     for (String role : PROVED_THREAD_ROLES) {
       long offset = provedThreadOffset(program, role);
@@ -429,7 +446,7 @@ public final class DartSlotViews {
     var resolvedVoidFn = dtm.addDataType(voidFn, ghidra.program.model.data.DataTypeConflictHandler.REPLACE_HANDLER);
     var dispatchPtr = dispatchTablePointerType(program);
 
-    int size = 0;
+    int size = (int) Math.min(Math.max(0L, observedLength), 0x40000L);
     for (var entry : proved.entrySet()) {
       int width = "write_barrier_mask".equals(entry.getKey()) ? 4 : 8;
       size = Math.max(size, (int) entry.getValue().longValue() + width);
@@ -448,7 +465,7 @@ public final class DartSlotViews {
         case "field_table_values", "shared_field_table_values" ->
             new ghidra.program.model.data.PointerDataType(tagged, dtm);
         case "null_object", "sentinel" -> tagged;
-        case "stack_overflow_stub", "write_barrier_entry" ->
+        case "stack_overflow_stub", "stack_overflow_stub_alt", "write_barrier_entry" ->
             new ghidra.program.model.data.PointerDataType(resolvedVoidFn, dtm);
         default -> ghidra.program.model.data.UnsignedLongLongDataType.dataType;
       };

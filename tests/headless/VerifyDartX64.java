@@ -150,6 +150,17 @@ public class VerifyDartX64 extends GhidraScript {
     var stopped = decompile(caller);
     require("__dart_guard".equals(overrideName(0x1307))
         && !stopped.contains(barrier.getName() + "("), "false fallthrough " + stopped);
+    facts.add(record.add(16),
+        "{\"kind\":\"RootReference\",\"name\":\"object_store.late_initialization_error_stub_without_fpu_regs_stub\"}");
+    require(analyzer.added(p, selection, monitor, log), log.toString());
+    var field = p.getCompilerSpec().getCallingConvention("__dart_late_error").getStorageLocations(
+        p, new ghidra.program.model.data.DataType[] {ghidra.program.model.data.VoidDataType.dataType,
+            Undefined8DataType.dataType}, true, false)[1];
+    require(field.getFirstVarnode().getAddress().equals(p.getRegister("RSI").getAddress()),
+        "LateInitializationErrorABI field " + field);
+    var late = decompile(caller);
+    require("__dart_late_error".equals(overrideName(0x1307))
+        && !late.contains(barrier.getName() + "(") && !late.contains("extraout_"), late);
     facts.remove(record.add(16));
     require(analyzer.added(p, selection, monitor, log), log.toString());
     require(overrideName(0x1307) == null && "__dart_array_barrier".equals(overrideName(0x1310)),

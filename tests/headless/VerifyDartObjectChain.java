@@ -134,6 +134,7 @@ public class VerifyDartObjectChain extends GhidraScript {
       verifyStrippedGetter(record, getter);
       verifyStrippedMethod(record);
       verifyRefreshScope(root, forward);
+      verifyLateError(record.add(192));
       println("DART_COMPRESSED_FIELD_PASS low32 store/read preserves compression; requires actual "
               + "HBS restoration");
       println("DART_OBJECT_CHAIN_PASS " + compiler + " allocation -> framed return summary -> field; store/read "
@@ -210,6 +211,23 @@ public class VerifyDartObjectChain extends GhidraScript {
     req(targets(caller) == 0 && !hasField(caller), "one missing slot cannot prove a singleton");
     req(java.util.Arrays.stream(p.getReferenceManager().getReferencesFrom(a(0x231c)))
         .noneMatch(ref -> ref.getReferenceType().isCall()), "stale computed call survived");
+  }
+
+  void verifyLateError(Address record) throws Exception {
+    var error = fn(0x3400, "late_failure", "ret");
+    var caller = fn(0x3500, "read_late", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "mov x9,#0x4321", "bl 0x3400", "bl 0x2000", "ldp x29,x30,[x15],#16", "ret");
+    var facts = p.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    facts.add(record, "{\"kind\":\"Code\"}");
+    facts.add(record.add(8), "{\"kind\":\"RootReference\",\"name\":\"stub.LateInitializationErrorSharedWithFPURegs\"}");
+    DartObjectGraph.link(p, record.add(8), record, RefType.DATA);
+    DartObjectGraph.link(p, record, error.getEntryPoint(), RefType.DATA);
+    analyze(caller);
+    String code = decompile(caller);
+    req(code.contains("late_failure(0x4321)") && !code.contains("choose("), code);
+    facts.remove(record.add(8));
+    analyze(caller);
+    req(decompile(caller).contains("choose("), "late field error still masks the next call");
   }
 
   void verifyStrippedGetter(Address record, Function getter) throws Exception {

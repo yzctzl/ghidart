@@ -22,7 +22,8 @@ final class DartStubContracts {
   private DartStubContracts() {}
 
   enum Role {
-    TYPE_TEST, STATIC_INIT, GUARD, GUARD_FPU, RANGE_ERROR, RANGE_ERROR_FPU, MINT, MINT_FPU, ARRAY_BARRIER, NULL_ERROR
+    TYPE_TEST, STATIC_INIT, GUARD, GUARD_FPU, RANGE_ERROR, RANGE_ERROR_FPU, MINT, MINT_FPU,
+    ARRAY_BARRIER, NULL_ERROR, LATE_INITIALIZATION_ERROR
   }
 
   /** L2 root identities and retained Type owners supplement helper ABI when
@@ -97,6 +98,13 @@ final class DartStubContracts {
                 "object_store.null_arg_error_stub_without_fpu_regs_stub",
                 "object_store.null_cast_error_stub_with_fpu_regs_stub",
                 "object_store.null_cast_error_stub_without_fpu_regs_stub" -> Role.NULL_ERROR;
+            // GenerateLateInitializationError passes the Field to the runtime
+            // and never returns, regardless of the FPU save set.
+            case "stub.LateInitializationErrorSharedWithFPURegs",
+                "stub.LateInitializationErrorSharedWithoutFPURegs",
+                "object_store.late_initialization_error_stub_with_fpu_regs_stub",
+                "object_store.late_initialization_error_stub_without_fpu_regs_stub" ->
+                    Role.LATE_INITIALIZATION_ERROR;
             case "stub.RangeErrorSharedWithFPURegs",
                 "object_store.range_error_shared_with_fpu_regs_stub" ->
                     Role.RANGE_ERROR_FPU;

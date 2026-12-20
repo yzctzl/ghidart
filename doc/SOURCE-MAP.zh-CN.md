@@ -149,6 +149,8 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 有些看上去需要七八个参数的函数，实际上连一个参数也没有。比如 x64 的整数装箱慢路径调用 `AllocateMintSharedWithoutFPURegs` 分配空间，返回后，调用者才把原来的整数写进新对象。要是把 Stub 保存的寄存器全当成输入，Ghidra 会在调用前列出一长串参数，又在调用后用 `extraout_RDX` 代替原来的整数。[DartStubContracts](../src/main/java/ghidart/analysis/DartStubContracts.java) 从快照的根引用找到这段 Code 的身份，DartX64Helpers 据此选择调用约定。固定的寄存器保存规则在 [构建时](../build.gradle) 从 [x64 编译器规格](../data/languages/x64dart.cspec) 派生，这样即使先打开 Decompiler 再分析函数，窗口也能识别这些约定。
 
+另一个容易误判的地方是异常分支。读一个尚未初始化的 `late` 字段时，虚拟机会抛出异常。假如反编译器认为这个调用还能返回，它就会继续解释调用后面的字节，有时甚至把相邻函数的一段代码接到当前函数里。排查时可以对照 SDK 的 `StubCodeCompiler::GenerateLateInitializationError`。它只把一个 Field 对象交给运行时，并且明确指定 `allow_return=false`。`LateInitializationErrorABI::kFieldReg` 在 ARM64 上是 x9，在 x64 上是 RSI。插件从快照根引用确认调用目标后，把这两条信息写到调用点。撤掉根引用再分析时，原先被截断的路径就应该重新出现。
+
 同样一条对象池读取，在 x64 上看到的是 `[PP + 0x17]`（PP 是 R15，THR 是 R14，两个物理名都可用），在槽位视图里却应该找 `PP+0x18`。原因在于 R15 保留了对象指针的标签位。扫描指令和分析 SSA 时都从 `DartTarget.poolTag()` 开始累计偏移，后面的槽位查找不用再区分架构。[x64dart.slaspec](../data/languages/x64dart.slaspec) 保留原始读取，只给直接从 R15 加载的 MOV 增加一个标记。槽位的值可以改变时，反编译窗口仍显示读取操作。
 
 以 `await` 为例，带类型检查的版本还要把类型实参传给 VM。看起来几乎一样的两个调用，在 ARM64 上一个只读 x0，另一个还要读 x1。要是共用一个调用约定，Ghidra 就会按先注册的那一种解释后面的调用。[DartArm64Helpers.frameEffect](../src/main/java/ghidart/analysis/DartArm64Helpers.java) 检查保存调用者栈帧时有没有额外压入 x1，给两种原型分别命名。排查时先检查这里返回的参数，再看 `DartThreadCalls.recoverContracts` 有没有写入调用点。后者只更新插件自己写入且未被用户改动的原型。

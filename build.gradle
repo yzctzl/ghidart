@@ -119,6 +119,7 @@ def prepareX64CompilerSpec = tasks.register('prepareX64CompilerSpec') {
         // also uses RBX. Card marking consumes R13 and FpuTMP is volatile.
         def xmm = (0..15).collect { 'XMM' + it }
         add('__dart_guard', [], null, xmm)
+        add('__dart_late_error', ['RSI'], null, xmm)
         add('__dart_mint', [], 'RAX', ['RAX', 'RBX'] + xmm)
         add('__dart_mint_fpu', [], 'RAX', ['RAX', 'RBX'])
         add('__dart_array_barrier', ['RAX', 'RDX', 'R13'], null, ['R13', 'XMM15'])

@@ -97,25 +97,134 @@ public class SnapshotLayoutTest {
   }
 
   private static void enginePairing() {
-    var bytes = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN);
-    bytes.putInt(0x464c457f).put((byte) 2).put((byte) 1);
-    String hash = "a".repeat(32);
-    bytes.position(64).put(hash.getBytes(StandardCharsets.US_ASCII));
     var names = List.of("JumpToFrame", "WriteBarrier", "AllocateArray",
         "StackOverflowSharedWithFPURegs", "UnknownDartCode");
-    bytes.position(320);
-    for (int i = 0; i < names.size(); i++) {
-      int rela = 128 + 24 * i;
-      bytes.putLong(rela, 0x1000 + i * 16).putLong(rela + 8, 8).putLong(rela + 16, bytes.position());
-      bytes.put(names.get(i).getBytes(StandardCharsets.US_ASCII)).put((byte) 0);
+    var withStackPtr = List.of("GetCStackPointer", "JumpToFrame", "WriteBarrier",
+        "AllocateArray", "StackOverflowSharedWithFPURegs", "UnknownDartCode");
+    String hash = "a".repeat(32);
+
+    // 1. ELF64 Rela (stride 16 and stride 8)
+    for (int stride : new int[] {16, 8}) {
+      var bytes = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN);
+      bytes.putInt(0x464c457f).put((byte) 2).put((byte) 1);
+      bytes.position(64).put(hash.getBytes(StandardCharsets.US_ASCII));
+      bytes.position(320);
+      for (int i = 0; i < names.size(); i++) {
+        int rela = 128 + 24 * i;
+        bytes.putLong(rela, 0x1000 + (long) i * stride).putLong(rela + 8, 8).putLong(rela + 16, bytes.position());
+        bytes.put(names.get(i).getBytes(StandardCharsets.US_ASCII)).put((byte) 0);
+      }
+      bytes.putShort(18, (short) 62);
+      require(DartEngineStubs.decode(bytes.array(), hash, DartTarget.X64).equals(names), "x64 Rela stride " + stride);
+      require(DartEngineStubs.decode(bytes.array(), hash, DartTarget.ARM64).isEmpty(), "wrong CPU");
+      bytes.putShort(18, (short) 183);
+      require(DartEngineStubs.decode(bytes.array(), hash, DartTarget.ARM64).isEmpty(), "wrong Rela");
+      for (int i = 0; i < names.size(); i++) bytes.putLong(136 + 24 * i, 1027);
+      require(DartEngineStubs.decode(bytes.array(), hash, DartTarget.ARM64).equals(names), "ARM64 Rela stride " + stride);
     }
-    bytes.putShort(18, (short) 62);
-    require(DartEngineStubs.decode(bytes.array(), hash, DartTarget.X64).equals(names), "x64 Rela");
-    require(DartEngineStubs.decode(bytes.array(), hash, DartTarget.ARM64).isEmpty(), "wrong CPU");
-    bytes.putShort(18, (short) 183);
-    require(DartEngineStubs.decode(bytes.array(), hash, DartTarget.ARM64).isEmpty(), "wrong Rela");
-    for (int i = 0; i < names.size(); i++) bytes.putLong(136 + 24 * i, 1027);
-    require(DartEngineStubs.decode(bytes.array(), hash, DartTarget.ARM64).equals(names), "ARM64 Rela");
+
+    // 2. PE64 (stride 16 StubCodeEntry with GetCStackPointer prefix, and stride 8 entry_names_)
+    byte[] pe16 = buildSyntheticPe(0x8664, hash, withStackPtr, 16);
+    require(DartEngineStubs.decode(pe16, hash, DartTarget.X64).equals(withStackPtr), "PE x64 stride 16");
+    require(DartEngineStubs.decode(pe16, hash, DartTarget.ARM64).isEmpty(), "PE wrong CPU");
+    require(DartEngineStubs.decode(pe16, "b".repeat(32), DartTarget.X64).isEmpty(), "PE wrong hash");
+    byte[] pe8 = buildSyntheticPe(0xaa64, hash, names, 8);
+    require(DartEngineStubs.decode(pe8, hash, DartTarget.ARM64).equals(names), "PE ARM64 stride 8");
+
+    // 3. Mach-O 64 (stride 16, stride 8, and Universal/Fat Mach-O)
+    byte[] machoX64 = buildSyntheticMachO(0x01000007, hash, withStackPtr, 16);
+    byte[] machoArm64 = buildSyntheticMachO(0x0100000c, hash, names, 8);
+    require(DartEngineStubs.decode(machoX64, hash, DartTarget.X64).equals(withStackPtr), "Mach-O x64 stride 16");
+    require(DartEngineStubs.decode(machoX64, hash, DartTarget.ARM64).isEmpty(), "Mach-O wrong CPU");
+    require(DartEngineStubs.decode(machoArm64, hash, DartTarget.ARM64).equals(names), "Mach-O ARM64 stride 8");
+    byte[] fat = buildSyntheticFatMachO(0x01000007, machoX64, 0x0100000c, machoArm64);
+    require(DartEngineStubs.decode(fat, hash, DartTarget.X64).equals(withStackPtr), "Fat Mach-O x64");
+    require(DartEngineStubs.decode(fat, hash, DartTarget.ARM64).equals(names), "Fat Mach-O ARM64");
+  }
+
+  private static byte[] buildSyntheticPe(int machine, String hash, List<String> names, int stride) {
+    var b = ByteBuffer.allocate(2048).order(ByteOrder.LITTLE_ENDIAN);
+    b.putShort(0, (short) 0x5a4d); // MZ
+    int pe = 0x80;
+    b.putInt(0x3c, pe);
+    b.putInt(pe, 0x00004550); // PE\0\0
+    b.putShort(pe + 4, (short) machine);
+    b.putShort(pe + 6, (short) 1); // 1 section
+    int optSize = 0xf0;
+    b.putShort(pe + 20, (short) optSize);
+    int opt = pe + 24;
+    b.putShort(opt, (short) 0x20b); // PE32+
+    long imageBase = 0x180000000L;
+    b.putLong(opt + 24, imageBase);
+    int sec = opt + optSize;
+    int rawPtr = 0x200;
+    int vaddr = 0x1000;
+    int rawSize = 0x600;
+    b.putInt(sec + 8, rawSize);
+    b.putInt(sec + 12, vaddr);
+    b.putInt(sec + 16, rawSize);
+    b.putInt(sec + 20, rawPtr);
+    b.position(rawPtr);
+    b.put(hash.getBytes(StandardCharsets.US_ASCII)).put((byte) 0);
+    int strStart = rawPtr + 0x200;
+    int tblStart = rawPtr + 0x80;
+    int curStr = strStart;
+    for (int i = 0; i < names.size(); i++) {
+      long va = imageBase + vaddr + (curStr - rawPtr);
+      if (stride == 16) {
+        b.putLong(tblStart + i * 16, 0L);
+        b.putLong(tblStart + i * 16 + 8, va);
+      } else {
+        b.putLong(tblStart + i * 8, va);
+      }
+      byte[] raw = names.get(i).getBytes(StandardCharsets.US_ASCII);
+      b.position(curStr).put(raw).put((byte) 0);
+      curStr += raw.length + 1;
+    }
+    return b.array();
+  }
+
+  private static byte[] buildSyntheticMachO(int cpuType, String hash, List<String> names, int stride) {
+    var b = ByteBuffer.allocate(2048).order(ByteOrder.LITTLE_ENDIAN);
+    b.putInt(0, 0xfeedfacf);
+    b.putInt(4, cpuType);
+    b.putInt(16, 1); // 1 load command
+    b.putInt(20, 72); // LC_SEGMENT_64 size
+    int lc = 32;
+    b.putInt(lc, 0x19); // LC_SEGMENT_64
+    b.putInt(lc + 4, 72);
+    b.putLong(lc + 24, 0L); // vmaddr
+    b.putLong(lc + 32, 2048L); // vmsize
+    b.putLong(lc + 40, 0L); // fileoff
+    b.putLong(lc + 48, 2048L); // filesize
+    b.position(0x100).put(hash.getBytes(StandardCharsets.US_ASCII)).put((byte) 0);
+    int tblStart = 0x200;
+    int curStr = 0x400;
+    for (int i = 0; i < names.size(); i++) {
+      if (stride == 16) {
+        b.putLong(tblStart + i * 16, 0L);
+        b.putLong(tblStart + i * 16 + 8, curStr);
+      } else {
+        b.putLong(tblStart + i * 8, curStr);
+      }
+      byte[] raw = names.get(i).getBytes(StandardCharsets.US_ASCII);
+      b.position(curStr).put(raw).put((byte) 0);
+      curStr += raw.length + 1;
+    }
+    return b.array();
+  }
+
+  private static byte[] buildSyntheticFatMachO(int cpu1, byte[] s1, int cpu2, byte[] s2) {
+    int off1 = 0x100;
+    int off2 = off1 + s1.length;
+    var b = ByteBuffer.allocate(off2 + s2.length).order(ByteOrder.BIG_ENDIAN);
+    b.putInt(0, 0xcafebabe);
+    b.putInt(4, 2);
+    b.putInt(8, cpu1).putInt(16, off1).putInt(20, s1.length);
+    b.putInt(28, cpu2).putInt(36, off2).putInt(40, s2.length);
+    System.arraycopy(s1, 0, b.array(), off1, s1.length);
+    System.arraycopy(s2, 0, b.array(), off2, s2.length);
+    return b.array();
   }
 
   private static void require(boolean ok, String subject) {

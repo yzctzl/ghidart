@@ -29,6 +29,7 @@ final class DartObjectIndex {
   private final Program program;
   private final Map<Address, ClassInfo> classes = new HashMap<>();
   private final Map<Address, Address> allocations = new HashMap<>();
+  private final Set<Address> allocatorStubs = new HashSet<>();
   private final Map<String, Address> nativeClasses = new HashMap<>();
   private final Set<Address> conflictingAllocations = new HashSet<>();
   private final Map<Address, Address> instances = new HashMap<>();
@@ -37,6 +38,8 @@ final class DartObjectIndex {
   private final Map<Address, Address> strings = new HashMap<>();
   private final Map<Address, Address> exportedPoolClasses = new HashMap<>();
   private final Map<Address, Address> fieldLayoutClasses = new HashMap<>();
+  private Address contextClass;
+  private Address closureClass;
   // A missing fixed count leaves the position of a stack receiver unknown.
   record Receiver(Address owner, Integer parameters, boolean stackOnly, int optional) {}
   // A stripped signature can lose the parameter count while the function
@@ -111,6 +114,11 @@ final class DartObjectIndex {
       index.classes.put(identity, new ClassInfo(identity, cid, size, word,
           cls.get("unboxedFields").getAsLong(), parent,
           layout.has("typePath") ? layout.get("typePath").getAsString() : null, new HashMap<>()));
+      if (layout.has("vmLayout")) {
+        String vmLayout = layout.get("vmLayout").getAsString();
+        if ("Context".equals(vmLayout) && index.contextClass == null) index.contextClass = identity;
+        else if ("Closure".equals(vmLayout) && index.closureClass == null) index.closureClass = identity;
+      }
     }
 
     for (var cls : index.classes.values()) {
@@ -244,8 +252,34 @@ final class DartObjectIndex {
         for (var ref : DartObjectGraph.from(program, address)) {
           Address target = ref.getToAddress();
           if (program.getFunctionManager().getFunctionAt(target) == null) continue;
+          index.allocatorStubs.add(target);
           Address old = index.allocations.putIfAbsent(target, owner);
           if (old != null && !old.equals(owner)) index.conflictingAllocations.add(target);
+        }
+      }
+      // VM-internal allocation stubs identified via RootReference roles.
+      for (var root : DartObjectGraph.to(program, address)) {
+        String raw = facts.getString(root.getFromAddress());
+        if (raw == null || !raw.contains("\"kind\":\"RootReference\"")) continue;
+        String role = JsonParser.parseString(raw).getAsJsonObject().get("name").getAsString();
+        boolean isAlloc = DartStubContracts.isAllocatorRole(role);
+        Address vmAllocated = switch (role) {
+          case "object_store.allocate_context_stub", "stub.AllocateContext",
+              "object_store.clone_context_stub", "stub.CloneContext" -> index.contextClass;
+          case "object_store.allocate_closure_stub", "object_store.allocate_closure_generic_stub",
+              "object_store.allocate_closure_ta_stub", "object_store.allocate_closure_ta_generic_stub",
+              "stub.AllocateClosure1", "stub.AllocateClosure2",
+              "stub.AllocateClosure3", "stub.AllocateClosure4" -> index.closureClass;
+          default -> null;
+        };
+        if (!isAlloc && vmAllocated == null) continue;
+        for (var ref : DartObjectGraph.from(program, address)) {
+          Address target = ref.getToAddress();
+          if (program.getFunctionManager().getFunctionAt(target) == null) continue;
+          if (isAlloc) index.allocatorStubs.add(target);
+          if (vmAllocated == null) continue;
+          Address old = index.allocations.putIfAbsent(target, vmAllocated);
+          if (old != null && !old.equals(vmAllocated)) index.conflictingAllocations.add(target);
         }
       }
 
@@ -268,6 +302,15 @@ final class DartObjectIndex {
         var signature = raw == null ? null
             : JsonParser.parseString(raw).getAsJsonObject().getAsJsonObject("signature");
         receiver = instanceReceiver(owner, role, signature);
+      } else if ("ClosureFunction".equals(role) && index.closureClass != null) {
+        int signatureRef = info.get("signatureRefId").getAsInt();
+        String raw = signatureRef > 0 ? facts.getString(relative(identity, signatureRef, self)) : null;
+        var signature = raw == null ? null
+            : JsonParser.parseString(raw).getAsJsonObject().getAsJsonObject("signature");
+        if (signature != null && signature.get("hasImplicit").getAsBoolean()
+            && signature.get("numOptional").getAsInt() == 0) {
+          receiver = new Receiver(index.closureClass, signature.get("numFixed").getAsInt() + 1, true, 0);
+        }
       }
       for (var ref : DartObjectGraph.from(program, identity)) {
         Address target = ref.getToAddress();
@@ -375,6 +418,7 @@ final class DartObjectIndex {
 
   ClassInfo layout(Address type) { return classes.get(type); }
   Address allocation(Address site) { return allocations.get(site); }
+  boolean isAllocator(Address site) { return allocatorStubs.contains(site); }
   Address nativeClass(String path) { return nativeClasses.get(path); }
   boolean instanceMethod(Address entry) { return methods.contains(entry); }
   Receiver receiver(Address entry) { return receivers.get(entry); }
@@ -383,6 +427,27 @@ final class DartObjectIndex {
   Address characters(Address identity) { return strings.get(identity); }
   boolean immutable(Address identity) { return immutableInstances.contains(identity); }
   Address fieldLayoutClass(Address field) { return fieldLayoutClasses.get(field); }
+
+  /** Closed-world layout type of a field read at (offset, width) across all candidate classes,
+   * covering both declared Dart fields and VM-internal Context.parent / fixed-layout Closure.context.
+   */
+  Address fieldLayoutClass(Set<Address> candidates, long offset, int width) {
+    Address common = commonField(candidates, offset, width);
+    if (common != null) return fieldLayoutClasses.get(common);
+    if (candidates.size() != 1) return null;
+    Address only = candidates.iterator().next();
+    var cls = classes.get(only);
+    if (cls == null || width != cls.word) return null;
+    if (only.equals(contextClass)) {
+      long parentOffset = cls.word == 4 ? 12L : 16L;
+      return offset == parentOffset ? contextClass : null;
+    }
+    if (only.equals(closureClass)) {
+      long contextOffset = 8L + 4L * cls.word;
+      return offset == contextOffset ? contextClass : null;
+    }
+    return null;
+  }
 
   /** A merged receiver can identify a declaration only if all its candidate
    * classes agree, including the second word of an unboxed double-width field.

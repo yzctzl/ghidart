@@ -237,8 +237,142 @@ final class DartSnapshotTypes {
       // rather than making native tagged pointers use a parallel class model.
       ghidart.importer.B4aFacts.annotateClass(program, item.identity(), cls.classId);
     }
+    if (!"vm".equals(snapshot.scope())) {
+      publishVmLayouts(program, snapshot, path, tagged, word, classesByCid, manager);
+    }
     log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + created
         + " target class layouts, " + existing + " existing layouts preserved, " + skipped
         + " layouts without a bounded fixed extent. Browse Data Type Manager > Dart > L2.");
+  }
+
+  /** Publish sound VM-internal layouts for Context (all Dart 2.10..3.14) and
+   * fixed-layout Closure (pre-MERGED_TABLE Dart 2.10..3.11 only). Variable-length
+   * MERGED_TABLE Closures shift their context slot based on type arguments and
+   * are intentionally excluded so element[0] is never mislabeled as context.
+   */
+  private static void publishVmLayouts(Program program, DartSnapshotAnalyzer.Snapshot snapshot,
+      CategoryPath path, DataType tagged, int word,
+      Map<Integer, DartClusterParser.ClassInfo> classesByCid,
+      ghidra.program.model.data.DataTypeManager manager) {
+    var objects = snapshot.objects();
+    var block = program.getMemory().getBlock("DartObjects_" + snapshot.scope());
+    var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    if (block == null || facts == null) return;
+
+    DataType contextPtr = null;
+    int contextCid = objects.profile.cids.context;
+    if (contextCid > 0) {
+      int slots = 16;
+      int parentOff = word == 4 ? 0x0c : 0x10;
+      int slotsOff = word == 4 ? 0x10 : 0x18;
+      long contextSize = slotsOff + (long) slots * word;
+      String contextName = "CID_" + contextCid + "_Context";
+      var contextCls = classesByCid.get(contextCid);
+      var contextIdentity = contextCls != null
+          ? block.getStart().add(contextCls.refId * 8L)
+          : program.getAddressFactory().getAddressSpace("OTHER").getAddress(0x30_0000_0000L + contextCid);
+      if (contextCls == null) {
+        DartObjectGraph.name(program, contextIdentity, "Class Context");
+      }
+      String stored = facts.getString(contextIdentity);
+      var json = stored == null ? new com.google.gson.JsonObject()
+          : com.google.gson.JsonParser.parseString(stored).getAsJsonObject();
+      json.addProperty("kind", "Class");
+      if (contextCls != null) {
+        json.add("object", JSON.toJsonTree(contextCls));
+      } else {
+        json.add("object", JSON.toJsonTree(Map.of(
+            "refId", -1, "classId", contextCid, "stateBits", 0, "unboxedFields", 0L)));
+      }
+      json.add("layout", JSON.toJsonTree(Map.of(
+          "word", word, "size", contextSize, "parentRef", -1,
+          "typePath", path.getPath() + "/" + contextName, "vmLayout", "Context")));
+      facts.add(contextIdentity, json.toString());
+
+      var old = manager.getDataType(path, contextName);
+      ghidra.program.model.data.Structure contextStruct = null;
+      boolean createdContext = false;
+      if (old instanceof ghidra.program.model.data.Structure existingStruct) {
+        contextStruct = existingStruct;
+      } else if (old == null) {
+        var type = new StructureDataType(path, contextName, (int) contextSize);
+        type.setDescription("Dart VM UntaggedContext (" + snapshot.scope()
+            + "); untagged target layout, word=" + word
+            + ". Variable-length captured slots extend from slot_0.");
+        DataType resolved = manager.addDataType(type, null);
+        if (resolved instanceof ghidra.program.model.data.Structure resolvedStruct) {
+          contextStruct = resolvedStruct;
+          createdContext = true;
+        }
+      }
+      if (contextStruct != null && word == 8) {
+        var candidate = new ghidra.program.model.data.PointerTypedef(
+            "Tagged_" + contextStruct.getName(), contextStruct, 8, manager, 1L);
+        var prev = manager.getDataType(candidate.getCategoryPath(), candidate.getName());
+        if (prev != null) {
+          if (prev.isEquivalent(candidate)) contextPtr = prev;
+        } else {
+          contextPtr = manager.addDataType(candidate, null);
+        }
+      }
+      if (createdContext && contextStruct != null) {
+        contextStruct.replaceAtOffset(0, QWordDataType.dataType, 8, "tags",
+            "Runtime object header");
+        contextStruct.replaceAtOffset(8, DWordDataType.dataType, 4, "num_variables",
+            "Captured variable count");
+        contextStruct.replaceAtOffset(parentOff, word == 8 && contextPtr != null ? contextPtr : tagged,
+            word, "parent", "Enclosing Context");
+        for (int i = 0; i < slots; i++) {
+          contextStruct.replaceAtOffset(slotsOff + i * word, tagged, word,
+              "slot_" + i, "Captured variable slot " + i);
+        }
+      }
+    }
+
+    int closureCid = objects.profile.cids.closure;
+    var closureCls = closureCid > 0 ? classesByCid.get(closureCid) : null;
+    if (objects.profile.codeFormat() != DartVersionProfile.CodeFormat.MERGED_TABLE
+        && closureCls != null && (long) closureCls.instanceSizeInWords * word >= 8L + 6L * word) {
+      long closureSize = 8L + 6L * word;
+      String rawName = objects.classNameByCid.getOrDefault(closureCid, "_Closure");
+      String clean = SymbolUtilities.replaceInvalidChars(rawName, true);
+      if (clean.length() > 120) clean = clean.substring(0, 120);
+      String closureName = "CID_" + closureCid + "_" + clean;
+      var closureIdentity = block.getStart().add(closureCls.refId * 8L);
+      String stored = facts.getString(closureIdentity);
+      var json = stored == null ? new com.google.gson.JsonObject()
+          : com.google.gson.JsonParser.parseString(stored).getAsJsonObject();
+      json.addProperty("kind", "Class");
+      json.add("object", JSON.toJsonTree(closureCls));
+      json.add("layout", JSON.toJsonTree(Map.of(
+          "word", word, "size", closureSize, "parentRef", -1,
+          "typePath", path.getPath() + "/" + closureName, "vmLayout", "Closure")));
+      facts.add(closureIdentity, json.toString());
+
+      var old = manager.getDataType(path, closureName);
+      if (old == null) {
+        var type = new StructureDataType(path, closureName, (int) closureSize);
+        type.setDescription("Dart VM fixed-layout UntaggedClosure (" + snapshot.scope()
+            + "); untagged target layout, word=" + word + ".");
+        DataType resolved = manager.addDataType(type, null);
+        if (resolved instanceof ghidra.program.model.data.Structure closureStruct) {
+          closureStruct.replaceAtOffset(0, QWordDataType.dataType, 8, "tags",
+              "Runtime object header");
+          closureStruct.replaceAtOffset(8, tagged, word,
+              "instantiator_type_arguments", "Instantiator type arguments");
+          closureStruct.replaceAtOffset(8 + word, tagged, word,
+              "function_type_arguments", "Function type arguments");
+          closureStruct.replaceAtOffset(8 + 2 * word, tagged, word,
+              "delayed_type_arguments", "Delayed type arguments");
+          closureStruct.replaceAtOffset(8 + 3 * word, tagged, word,
+              "function", "Closure Function");
+          closureStruct.replaceAtOffset(8 + 4 * word,
+              word == 8 && contextPtr != null ? contextPtr : tagged, word,
+              "context", "Captured lexical Context");
+          closureStruct.replaceAtOffset(8 + 5 * word, tagged, word,
+              "hash", "Identity hash");
+        }
+      }
+    }
   }
 }

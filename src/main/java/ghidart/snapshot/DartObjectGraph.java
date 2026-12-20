@@ -135,6 +135,8 @@ public final class DartObjectGraph {
     var block = program.getMemory().getBlock(address);
     if (block != null) return block.isArtificial() && block.getName().startsWith("DartObjects_");
     if (!address.getAddressSpace().getName().equals("OTHER") || name(program, address) == null) return false;
+    var facts = program.getUsrPropertyManager().getStringPropertyMap(FACTS);
+    if (facts != null && facts.hasProperty(address)) return true;
     var exported = program.getUsrPropertyManager().getStringPropertyMap(B4aFacts.FACTS);
     return exported != null && exported.hasProperty(address);
   }

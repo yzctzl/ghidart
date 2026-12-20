@@ -37,16 +37,19 @@ import java.util.Set;
  * Compressed values remain integers; no runtime heap address is fabricated.
  */
 final class DartObjectUses {
-  record Result(List<ObjectUse> uses, Map<Varnode, String> names, Map<Varnode, DataType> types) {
+  record Result(List<ObjectUse> uses, Map<Varnode, String> names, Map<Varnode, DataType> types,
+      Set<Varnode> splitLocals) {
     // Ghidra may reuse one register for the object and the field loaded from
     // it. Prefer the proved object type over a cosmetic field name. Break
     // ties in instruction order, independent of Varnode identity hash codes.
-    void publishNames(DartFunctionFacts writer) {
+    void publishNames(DartFunctionFacts writer, HighFunction high) {
       var locals = new ArrayList<>(names.keySet());
       locals.removeIf(node -> node.isInput() || node.getDef() == null);
       locals.sort(java.util.Comparator.comparing((Varnode node) -> !types.containsKey(node))
           .thenComparing(node -> node.getDef().getSeqnum()));
-      for (var node : locals) writer.name(node, names.get(node), types.get(node));
+      for (var node : locals) {
+        writer.name(high, node, names.get(node), types.get(node), splitLocals.contains(node));
+      }
     }
   }
 
@@ -320,10 +323,10 @@ final class DartObjectUses {
     if (base.compressed || base.candidates.isEmpty()) return null;
     // Closed-world runtime field layout propagation: when every candidate
     // shares one non-unboxed field whose declared Class is not implemented via
-    // `implements`, every non-null runtime value preserves that Class's prefix
-    // layout (exact=false so virtual dispatch is never narrowed falsely).
-    Address field = index.commonField(base.candidates, base.displacement, width);
-    Address declared = field == null ? null : index.fieldLayoutClass(field);
+    // `implements` (or a VM-internal Context.parent / fixed Closure.context),
+    // every non-null runtime value preserves that Class's prefix layout
+    // (exact=false so virtual dispatch is never narrowed falsely).
+    Address declared = index.fieldLayoutClass(base.candidates, base.displacement, width);
     return declared == null ? null : new ObjectValue(Set.of(declared), 1, Set.of(), width == 4, false);
   }
 
@@ -483,6 +486,7 @@ final class DartObjectUses {
       if (object != null && object != CYCLE && object.type() != null) names.putIfAbsent(node, "object_" + name(object.type()));
     }
     var types = new IdentityHashMap<Varnode, DataType>();
+    var splitLocals = Collections.<Varnode>newSetFromMap(new IdentityHashMap<>());
     for (var node : names.keySet()) {
       var object = value(node, high, values, 0, monitor);
       if (object == null || object == CYCLE || object.displacement != 1 || object.compressed || object.type() == null || node.getHigh() == null) continue;
@@ -498,21 +502,28 @@ final class DartObjectUses {
       // A proved entry receiver is an input contract, not a statement about
       // every later memory version that Ghidra merges with its HighParam.
       // Publish that native parameter type even when an unknown call models a
-      // stack clobber. Locals and return values still require whole-SSA proof.
-      boolean exact = true;
-      // Native C often coalesces the receiver and result in the same
-      // register. A call-site local can name just the new definition.
-      if (!entryReceiver && !DartFunctionFacts.canSplitTypedLocal(node)) {
+      // stack clobber. Locals and return values still require whole-SSA proof,
+      // or exact merge-group proof when DynamicHash isolation splits a mixed local.
+      boolean wholeHigh = true;
+      boolean groupExact = true;
+      short mergeGroup = node.getMergeGroup();
+      if (!entryReceiver) {
         for (var instance : node.getHigh().getInstances()) {
           var incoming = value(instance, high, values, 0, monitor);
-          if (incoming == null || incoming == CYCLE || incoming.compressed
-              || incoming.displacement != 1 || !object.type().equals(incoming.type())) {
-            exact = false;
-            break;
+          boolean matches = incoming != null && incoming != CYCLE && !incoming.compressed
+              && incoming.displacement == 1 && object.type().equals(incoming.type());
+          if (!matches) {
+            wholeHigh = false;
+            if (instance.getMergeGroup() == mergeGroup) {
+              groupExact = false;
+              break;
+            }
           }
         }
       }
-      if (!exact) continue;
+      boolean needsSplit = !entryReceiver && !wholeHigh;
+      if (needsSplit && (!groupExact || !DartFunctionFacts.canSplitTypedLocal(node))) continue;
+      if (!needsSplit && !wholeHigh && !entryReceiver) continue;
       var cls = index.layout(object.type());
       if (cls == null || cls.typePath() == null) continue;
       var manager = program.getDataTypeManager();
@@ -526,6 +537,7 @@ final class DartObjectUses {
       var old = manager.getDataType(pointer.getCategoryPath(), pointer.getName());
       if (old != null && !old.isEquivalent(pointer)) continue; // Preserve edited types.
       types.put(node, old == null ? manager.addDataType(pointer, null) : old);
+      if (needsSplit) splitLocals.add(node);
     }
     var receiver = index.receiver(function.getEntryPoint());
     var input = receiverStorage(function, receiver);
@@ -534,7 +546,7 @@ final class DartObjectUses {
       uses.add(new ObjectUse(function.getEntryPoint().toString(), "receiver-input",
           receiver.owner().toString(), reg == null ? input.toString() : reg.getName()));
     }
-    return new Result(List.copyOf(uses), names, types);
+    return new Result(List.copyOf(uses), names, types, splitLocals);
   }
 
   private String name(Address identity) {
@@ -714,13 +726,19 @@ final class DartObjectUses {
               }
             }
             case PcodeOp.INDIRECT -> {
-              // Only a caller-local spill across an owned helper is type-preserving.
-              // Pointer bits can move during GC; arbitrary memory effects still stop.
+              // Only a caller-local spill across an owned helper or a validated
+              // VM/Class allocation stub is type-preserving. Pointer bits can
+              // move during GC; arbitrary calls and memory effects still stop.
               if (node.getAddress().isStackAddress() && node.getOffset() < 0
                   && op.getInput(1).isConstant()) {
                 var effect = high.getOpRef((int) op.getInput(1).getOffset());
-                if (effect != null && (effect.getOpcode() == PcodeOp.CALL || effect.getOpcode() == PcodeOp.CALLIND)
-                    && DartThreadCalls.preservesSpilledObjectType(program, high.getFunction(), effect.getSeqnum().getTarget())) {
+                boolean preserves = effect != null
+                    && (effect.getOpcode() == PcodeOp.CALL || effect.getOpcode() == PcodeOp.CALLIND)
+                    && (DartThreadCalls.preservesSpilledObjectType(
+                            program, high.getFunction(), effect.getSeqnum().getTarget())
+                        || (effect.getOpcode() == PcodeOp.CALL
+                            && index.isAllocator(effect.getInput(0).getAddress())));
+                if (preserves) {
                   var input = value(op.getInput(0), high, cache, depth + 1, monitor);
                   if (input != null && input != CYCLE
                       && (node.getSize() == op.getInput(0).getSize() || input.compressed)) result = input;

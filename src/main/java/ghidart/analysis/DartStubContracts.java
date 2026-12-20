@@ -234,6 +234,10 @@ final class DartStubContracts {
       "object_store.allocate_float32_array_stub", "stub.AllocateFloat32Array",
       "object_store.allocate_float64_array_stub", "stub.AllocateFloat64Array");
 
+  static boolean isAllocatorRole(String role) {
+    return ALLOCATORS.contains(role);
+  }
+
   /** Restore only the SDK allocation result, not a logical Dart signature.
    * Native recovery can otherwise combine stale x0/x1 into a 16-byte return.
    * The same Class-owned Code fact used for provenance proves result x0.

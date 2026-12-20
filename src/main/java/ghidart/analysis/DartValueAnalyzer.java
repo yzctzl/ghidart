@@ -408,13 +408,14 @@ public final class DartValueAnalyzer {
         }
         try (var writer = new DartFunctionFacts(program, function)) {
           links += writer.link(semanticLinks);
-          semantics.publishNames(writer);
+          semantics.publishNames(writer, high);
           nativeTypes += DartTypeContracts.apply(function, high, semantics.types());
           objectUses += semantics.uses().size();
           if (nameHeapBases) nameHeapBases(program, function, high, writer, monitor);
           if (namePoolValues || nameThreadValues) {
-            valueNames += DartPoolReferences.nameValues(program, function, high,
-                namePoolValues, nameThreadValues, (value, name) -> writer.name(value, name, null), monitor);
+            var currentHigh = high;
+            valueNames += DartPoolReferences.nameValues(program, function, currentHigh,
+                namePoolValues, nameThreadValues, (value, name) -> writer.name(currentHigh, value, name, null), monitor);
           }
           writer.publish(facts.uses(), facts.flows(), facts.calls(), facts.returns(), semantics.uses());
         }
@@ -743,7 +744,7 @@ public final class DartValueAnalyzer {
       if (!DartSsaValues.isHeapBase(program, op) || !op.getOutput().isUnique()
           || op.getOutput().getSize() != 8
           || !function.getBody().contains(op.getSeqnum().getTarget())) continue;
-      writer.name(op.getOutput(), "heap_base", null);
+      writer.name(high, op.getOutput(), "heap_base", null);
     }
   }
 

@@ -240,7 +240,8 @@ final class DartFunctionFacts implements AutoCloseable {
         || node.getHigh() instanceof ghidra.program.model.pcode.HighParam
         || node.getHigh() instanceof ghidra.program.model.pcode.HighGlobal) return false;
     int code = op.getOpcode();
-    return code == ghidra.program.model.pcode.PcodeOp.CALLIND
+    return code == ghidra.program.model.pcode.PcodeOp.CALL
+        || code == ghidra.program.model.pcode.PcodeOp.CALLIND
         || code == ghidra.program.model.pcode.PcodeOp.LOAD
         || code == ghidra.program.model.pcode.PcodeOp.INT_ADD;
   }
@@ -253,7 +254,13 @@ final class DartFunctionFacts implements AutoCloseable {
         && op.getOpcode() == ghidra.program.model.pcode.PcodeOp.CALLIND;
   }
 
-  boolean name(Varnode value, String preferred, ghidra.program.model.data.DataType provedType) {
+  boolean name(ghidra.program.model.pcode.HighFunction high, Varnode value, String preferred,
+      ghidra.program.model.data.DataType provedType) {
+    return name(high, value, preferred, provedType, false);
+  }
+
+  boolean name(ghidra.program.model.pcode.HighFunction high, Varnode value, String preferred,
+      ghidra.program.model.data.DataType provedType, boolean needsSplit) {
     if (value == null || value.isInput()) return false;
     int width = value.getSize();
     if (width != 1 && width != 2 && width != 4 && width != 8) return false;
@@ -262,19 +269,29 @@ final class DartFunctionFacts implements AutoCloseable {
     try {
       var variable = value.getHigh();
       if (variable == null) return false;
-      boolean split = provedType != null && canSplitTypedLocal(value);
+      boolean split = provedType != null && needsSplit && canSplitTypedLocal(value);
       // Merged locals need a whole-variable type proof from DartObjectUses.
       // A single load-site name alone must never name unrelated SSA definitions.
       if (!split && variable.getInstances().length != 1
           && (provedType == null || variable.getSymbol() == null)) return false;
-      // Respect Ghidra's native storage. A register-backed implied expression
-      // (HighOther) can be made explicit at its defining instruction. Unique
-      // temporaries without a symbol are deliberately left inline: fabricating
-      // a hash local for them can save a name that never appears in the C view.
+      // Respect Ghidra's native storage for uniform HighLocals (including
+      // stack-spilled locals). When splitting a mixed-type HighVariable or
+      // typing an implied HighOther, use Ghidra's DynamicHash HASH_SPACE
+      // storage instead of raw register storage so the decompiler never
+      // coalesces unrelated earlier register definitions into this symbol.
       var symbol = variable.getSymbol();
       VariableStorage storage;
       ghidra.program.model.address.Address defined;
-      if (!split && symbol != null) {
+      boolean isolateHash = provedType != null && high != null
+          && (split || symbol == null);
+      if (isolateHash) {
+        var dhash = new ghidra.program.model.pcode.DynamicHash(value, high);
+        if (dhash.getHash() == 0 || dhash.getAddress() == null) return false;
+        storage = new VariableStorage(program,
+            ghidra.program.model.address.AddressSpace.HASH_SPACE.getAddress(dhash.getHash()),
+            value.getSize());
+        defined = dhash.getAddress();
+      } else if (symbol != null) {
         symbol.resolveStorage();
         storage = symbol.getStorage();
         defined = symbol.getPCAddress();
@@ -287,8 +304,6 @@ final class DartFunctionFacts implements AutoCloseable {
       int firstUse = defined == null ? 0 : (int) defined.subtract(function.getEntryPoint());
       for (var local : function.getLocalVariables()) {
         if (!local.getVariableStorage().equals(storage)) continue;
-        // Distinct calls reuse the result register. Only split locals we
-        // created in this pass, never an existing database variable.
         if (!split || local.getFirstUseOffset() == firstUse
             || names.stream().noneMatch(n -> n.symbol() == local.getSymbol().getID())) return false;
       }

@@ -366,10 +366,9 @@ public final class DartSlotViews {
             : "Observed THR byte offset; access widths " + widths + ". Field layout unknown.";
         slot(program, slotTarget, owner, label, desc, SourceType.ANALYSIS);
         for (var access : entry.getValue()) {
-          var refs = program.getReferenceManager();
-          if (refs.getReference(access.site(), slotTarget, -1) != null) continue;
-          refs.addMemoryReference(access.site(), slotTarget, access.type(), SourceType.ANALYSIS, -1);
-          references++;
+          if (linkSlotReference(program, access.site(), slotTarget, access.type(), "THR")) {
+            references++;
+          }
         }
       }
       return references;
@@ -462,10 +461,59 @@ public final class DartSlotViews {
         && !table.getSymbols(exported).hasNext()) exported.getSymbol().delete();
   }
 
+  /** Locate the unique memory operand on the instruction at {@code site} for a
+   * PP or THR access so Ghidra Listing allows direct double-click navigation.
+   * Falls back to {@code -1} (mnemonic) when ambiguous or no memory operand exists.
+   */
+  public static int memoryOperandIndex(Program program, Address site, String preferredBase) {
+    var ins = program.getListing().getInstructionAt(site);
+    if (ins == null) return -1;
+    var base = preferredBase == null ? null : program.getRegister(preferredBase);
+    int baseMatch = -1;
+    int anyMem = -1;
+    int memCount = 0;
+    for (int i = 0; i < ins.getNumOperands(); i++) {
+      int kind = ins.getOperandType(i);
+      if (!ghidra.program.model.lang.OperandType.isDynamic(kind)
+          && !ghidra.program.model.lang.OperandType.isIndirect(kind)) continue;
+      memCount++;
+      anyMem = i;
+      if (base != null) {
+        for (var obj : ins.getOpObjects(i)) {
+          if (base.equals(obj)) {
+            baseMatch = baseMatch == -1 ? i : -2;
+            break;
+          }
+        }
+      }
+    }
+    if (baseMatch >= 0) return baseMatch;
+    return memCount == 1 ? anyMem : -1;
+  }
+
+  /** Link an instruction to a PP/THR slot model on its memory operand, migrating
+   * any older analysis-owned mnemonic (-1) reference to the same slot cleanly.
+   */
+  public static boolean linkSlotReference(Program program, Address site, Address slotTarget,
+      RefType type, String preferredBase) {
+    var refs = program.getReferenceManager();
+    int opIndex = memoryOperandIndex(program, site, preferredBase);
+    if (refs.getReference(site, slotTarget, opIndex) != null) return false;
+    if (opIndex != -1) {
+      var legacy = refs.getReference(site, slotTarget, -1);
+      if (legacy != null) {
+        if (legacy.getSource() != SourceType.ANALYSIS) return false;
+        refs.delete(legacy);
+      }
+    }
+    refs.addMemoryReference(site, slotTarget, type, SourceType.ANALYSIS, opIndex);
+    return true;
+  }
+
   public static void access(Program program, Address site, Address record, RefType type) {
     Address model = forRecord(program, record);
     if (model != null) {
-      program.getReferenceManager().addMemoryReference(site, model, type, SourceType.ANALYSIS, -1);
+      linkSlotReference(program, site, model, type, "PP");
     }
   }
 }

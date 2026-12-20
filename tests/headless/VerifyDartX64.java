@@ -51,10 +51,12 @@ public class VerifyDartX64 extends GhidraScript {
     var pool = ghidart.listing.DartSlotViews.exportedStructure(p, "DartObjectPool", 32, monitor);
     int hits = DartPoolReferences.scan(p, List.of(range), (site, offset, type) -> {
       require(site.equals(toAddr(0x1007)) && offset == 24, "tagged PP offset " + offset);
-      p.getReferenceManager().addMemoryReference(site, pool.add(offset), type, SourceType.ANALYSIS, -1);
+      ghidart.listing.DartSlotViews.linkSlotReference(p, site, pool.add(offset), type, "PP");
       return true;
     }, monitor);
     require(hits == 1, "one PP read");
+    require(p.getReferenceManager().getReference(toAddr(0x1007), pool.add(24), 1) != null,
+        "PP read must bind to memory operand 1 for Listing navigation");
     var facts = p.getUsrPropertyManager().createStringPropertyMap(B4aFacts.POOL_FACTS);
     var slot = pool.add(24);
     facts.add(slot, "{\"stable\":true,\"string\":\"fixture\"}");
@@ -71,9 +73,9 @@ public class VerifyDartX64 extends GhidraScript {
     ghidart.listing.DartSlotViews.publishThreadAccesses(p, region, monitor);
     var thr = p.getAddressFactory().getAddressSpace("THR");
     var refs = p.getReferenceManager();
-    require(refs.getReference(toAddr(0x1105), thr.getAddress(0x38), -1).getReferenceType().isRead()
-        && refs.getReference(toAddr(0x1110), thr.getAddress(0x240), -1).getReferenceType().isRead(),
-        "THR stack limit and slow path must point back to their instructions");
+    require(refs.getReference(toAddr(0x1105), thr.getAddress(0x38), 1).getReferenceType().isRead()
+        && refs.getReference(toAddr(0x1110), thr.getAddress(0x240), 0).getReferenceType().isRead(),
+        "THR stack limit and slow path must bind to their memory operands");
     require(ghidart.listing.DartSlotViews.publishThreadAccesses(p, region, monitor) == 0,
         "duplicate THR references on reanalysis");
     require(ghidart.listing.DartSlotViews.provedThreadOffset(p, "stack_limit") == 0x38,

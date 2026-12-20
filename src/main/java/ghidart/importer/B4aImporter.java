@@ -393,10 +393,7 @@ public final class B4aImporter {
       // The offset model is shared with L2. Do not substitute another pool
       // for a body for which L2 already established pool provenance.
       if (type == RefType.WRITE) written.add(slot.model());
-      var refs = program.getReferenceManager();
-      if (refs.getReference(site, slot.model(), -1) == null) {
-        refs.addMemoryReference(site, slot.model(), type, SourceType.ANALYSIS, -1);
-      }
+      DartSlotViews.linkSlotReference(program, site, slot.model(), type, "PP");
       if (type == RefType.READ && slot.destination() != null) {
         DartSlotViews.dataReference(program, site, slot.destination());
       }

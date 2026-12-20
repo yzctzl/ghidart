@@ -1,8 +1,8 @@
-name: Watch Dart stable
+name: Watch upstream releases
 
 on:
   schedule:
-    - cron: '23 3 * * 1'
+    - cron: '23 3 * * *'
   workflow_dispatch:
 
 permissions:
@@ -10,7 +10,7 @@ permissions:
   issues: write
 
 concurrency:
-  group: dart-stable-watch
+  group: upstream-release-watch
   cancel-in-progress: false
 
 jobs:
@@ -23,5 +23,5 @@ jobs:
       - uses: actions/github-script@v9
         with:
           script: |
-            const watch = require('./.github/scripts/watch-dart.cjs');
+            const watch = require('./.github/scripts/watch-upstream.cjs');
             await watch({github, context, core});

@@ -40,9 +40,10 @@ module.exports = async function ({github, context}) {
   const {issue, label} = context.payload;
   if (label && !['bug', 'needs-reproduction', 'enhancement', 'question'].includes(label.name)) return;
   if (!issue || issue.pull_request || issue.state !== 'open') return;
-  // The stable watch is a maintenance notice, not a user bug report.
+  // Upstream watch issues are maintenance notices, not user bug reports.
   if (issue.user?.login === 'github-actions[bot]' &&
-      issue.body?.includes('<!-- ghidart-dart-stable-watch -->')) return;
+      (issue.body?.includes('<!-- ghidart-dart-stable-watch -->') ||
+        issue.body?.includes('<!-- ghidart-ghidra-release-watch -->'))) return;
   const repo = context.repo;
   const number = issue.number;
   const labels = (issue.labels || []).map(label => typeof label === 'string' ? label : label.name);

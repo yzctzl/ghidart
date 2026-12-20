@@ -114,8 +114,9 @@ jobs:
           echo "GRADLE_BINARY=$RUNNER_TEMP/gradle/gradle-$GRADLE_VERSION/bin/gradle" >> "$GITHUB_ENV"
       - name: Check maintenance script syntax
         run: |
-          node --check .github/scripts/watch-dart.cjs
+          node --check .github/scripts/watch-upstream.cjs
           node --check .github/scripts/check-issue.cjs
+          node --test tests/scripts/watch-upstream.test.cjs
       - name: Build and test extension
         run: '"$GRADLE_BINARY" --no-daemon check buildExtension'
       - name: Verify extension archive

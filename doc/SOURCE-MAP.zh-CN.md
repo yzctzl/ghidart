@@ -253,7 +253,7 @@ Ghidra 的构建脚本会从项目目录收集文件，Git 忽略的文件也可
 | 操作 | 先看哪里 |
 | --- | --- |
 | 编译、打包或发布 ZIP | [release.yml](../.github/workflows/release.yml) 按发布基线选择 Ghidra 发行版，PR 和主分支构建运行 `check` 并检查发布包，符合规则的 tag push 发布 ZIP。手动运行可选 `latest` 或指定 Ghidra tag。公开测试只依赖合成输入。检查真实快照和导出时使用本地回归。 |
-| 确认下一个 Dart stable | [upstream-watch.yml](../.github/workflows/upstream-watch.yml) 定时或手动执行 [watch-dart.cjs](../.github/scripts/watch-dart.cjs)，查询官方稳定版元数据并维护一个跟踪 Issue。验证了新版本后才更新 [compatibility.json](../.github/compatibility.json)，同时记录样本证据和范围。这个基线驱动监控和默认构建，真实覆盖要看各类验收。工作流不下载 SDK、不处理 beta/dev，也不调用付费 Agent。 |
+| 确认下一个 Dart stable 或 Ghidra 发行版 | [upstream-watch.yml](../.github/workflows/upstream-watch.yml) 每日定时或手动执行 [watch-upstream.cjs](../.github/scripts/watch-upstream.cjs)，分别查询 Dart 官方稳定版与 Ghidra 官方最新发行版元数据。若存在未关闭的跟踪 Issue 则原地更新；若历史 Issue 已关闭则绝不重新打开，仅在新版本发布时创建新的跟踪 Issue。验证了新版本后才更新 [compatibility.json](../.github/compatibility.json)，同时记录样本证据和范围。工作流不下载 SDK 或 Ghidra 安装包、不处理 beta/dev/prerelease，也不调用付费 Agent。 |
 | 排查 Issue 为什么被提醒或标记 | 先读 [Bug 表单](../.github/ISSUE_TEMPLATE/bug.yml) 或[二进制分析支持表单](../.github/ISSUE_TEMPLATE/analysis-support.yml)，再看 [issue-check.yml](../.github/workflows/issue-check.yml) 怎样取最新正文，[check-issue.cjs](../.github/scripts/check-issue.cjs) 怎样检查复现资料。[功能建议表单](../.github/ISSUE_TEMPLATE/feature.yml)和一般问题不要求提交样本；[表单配置](../.github/ISSUE_TEMPLATE/config.yml)也允许空白 Issue。缺资料只提醒并作临时标记，补齐后复查。[labels.yml](../.github/workflows/labels.yml) 仅创建缺失标签。 |
 | 维护 GitHub Actions 依赖 | [dependabot.yml](../.github/dependabot.yml) 将 Actions 更新合并提交，便于一起查构建和发布行为。 |
 

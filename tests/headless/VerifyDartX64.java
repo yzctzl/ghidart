@@ -302,6 +302,22 @@ public class VerifyDartX64 extends GhidraScript {
     var patchableC = decompile(patchableCaller);
     require(patchableC.contains("code **") && !patchableC.contains("pool_code_callee"),
         "Patchable PP Code call must remain indirect: " + patchableC);
+
+    // x64 INT3 has COMPUTED_CALL_TERMINATOR flow in Ghidra SLEIGH.
+    // A stub ending in CALL [THR+0x208]; INT3 must be proved no-return,
+    // while a stub that pops RBP and returns must stay returning.
+    var noRetBytes = HexFormat.of().parseHex("554889e541ff9608020000cc");
+    p.getMemory().setBytes(toAddr(0x1780), noRetBytes);
+    var noRetRange = new AddressSet(toAddr(0x1780), toAddr(0x1780 + noRetBytes.length - 1));
+    var disNoRet = new ghidra.app.cmd.disassemble.DisassembleCommand(toAddr(0x1780), noRetRange, true);
+    disNoRet.enableCodeAnalysis(false);
+    disNoRet.applyTo(p, monitor);
+    var noRetStub = p.getFunctionManager().createFunction("x64_int3_noreturn", toAddr(0x1780), noRetRange, SourceType.ANALYSIS);
+    var retStub = discover(0x17a0, "554889e541ff96080200005dc3");
+    int noRetCount = DartFunctionAnalyzer.recoverNoReturns(p,
+        new AddressSet(noRetStub.getEntryPoint()).union(new AddressSet(retStub.getEntryPoint())), monitor);
+    require(noRetCount == 1 && noRetStub.hasNoReturn(), "x64 CALL [THR]; INT3 stub not proved no-return");
+    require(!retStub.hasNoReturn(), "x64 returning stub falsely marked no-return");
   }
 
   private String overrideName(long site) {

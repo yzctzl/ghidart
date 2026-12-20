@@ -716,7 +716,8 @@ public final class DartFunctionAnalyzer {
               || (callee != null && callee.hasNoReturn());
         }
         // CALL_RETURN is a tail call, not proof that the target cannot return.
-        mayReturn |= flow.isCall() && flow.isTerminal() && !noReturn;
+        // Exclude trap instructions: x64 INT3 has COMPUTED_CALL_TERMINATOR flow.
+        mayReturn |= flow.isCall() && flow.isTerminal() && !noReturn && !trap;
         if (!trap && !noReturn && instruction.getFallThrough() != null) {
           work.add(instruction.getFallThrough());
         }

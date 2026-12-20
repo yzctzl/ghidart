@@ -42,7 +42,7 @@ public class VerifyDartX64 extends GhidraScript {
           "ABI storage " + i + ": " + slots[i]);
     }
     require(slots[9].isStackStorage() && slots[9].getStackOffset() == 8, "stack return address");
-    var block = p.getMemory().createInitializedBlock("managed", toAddr(0x1000), 0x800, (byte) 0, monitor, false);
+    var block = p.getMemory().createInitializedBlock("managed", toAddr(0x1000), 0x1000, (byte) 0, monitor, false);
     block.setExecute(true);
 
     // Unaligned frame; load [PP+0x17] then return. The slot is at 0x18.
@@ -320,6 +320,28 @@ public class VerifyDartX64 extends GhidraScript {
         new AddressSet(noRetStub.getEntryPoint()).union(new AddressSet(retStub.getEntryPoint())), monitor);
     require(noRetCount == 1 && noRetStub.hasNoReturn(), "x64 CALL [THR]; INT3 stub not proved no-return");
     require(!retStub.hasNoReturn(), "x64 returning stub falsely marked no-return");
+
+    // WriteBarrierWrappersStub: consecutive 13-byte per-register wrappers + INT3 padding.
+    String wbGood = "524889c241ff96f80100005ac3" // RAX
+        + "524889ca41ff96f80100005ac3"           // RCX
+        + "524889d241ff96f80100005ac3"           // RDX
+        + "cccccc";                              // INT3 padding
+    var wbGoodBytes = HexFormat.of().parseHex(wbGood);
+    p.getMemory().setBytes(toAddr(0x17c0), wbGoodBytes);
+    var wrappers = ghidart.analysis.DartStubContracts.writeBarrierWrappers(
+        p, toAddr(0x17c0), toAddr(0x17c0 + wbGoodBytes.length - 1));
+    require(wrappers.size() == 3
+        && "RAX".equals(wrappers.get(0).register()) && wrappers.get(0).threadOffset() == 0x1f8
+        && "RCX".equals(wrappers.get(1).register()) && wrappers.get(1).entry().equals(toAddr(0x17cd))
+        && "RDX".equals(wrappers.get(2).register()) && wrappers.get(2).entry().equals(toAddr(0x17da)),
+        "x64 WriteBarrierWrappers decode failed: " + wrappers);
+    // Negative: mismatched THR offset on second wrapper must reject the entire split.
+    String wbBad = "524889c241ff96f80100005ac3" + "524889ca41ff96000200005ac3";
+    var wbBadBytes = HexFormat.of().parseHex(wbBad);
+    p.getMemory().setBytes(toAddr(0x17f0), wbBadBytes);
+    require(ghidart.analysis.DartStubContracts.writeBarrierWrappers(
+        p, toAddr(0x17f0), toAddr(0x17f0 + wbBadBytes.length - 1)).isEmpty(),
+        "mismatched WriteBarrierWrappers THR offset must be rejected");
   }
 
   private String overrideName(long site) {

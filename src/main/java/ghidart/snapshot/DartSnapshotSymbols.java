@@ -162,6 +162,7 @@ final class DartSnapshotSymbols {
     }
     // ObjectStore roots identify shared stubs even when their Code has no named
     // Function owner. Use the decoded role, never an instruction hash or address.
+    var writeBarrierRoots = new HashSet<Address>();
     for (var role : objects.roots.references().entrySet()) {
       monitor.checkCancelled();
       var record = objects.objects.get(role.getValue());
@@ -170,6 +171,10 @@ final class DartSnapshotSymbols {
       if (target == null) continue;
       var function = program.getFunctionManager().getFunctionAt(target);
       if (function == null || function.getSymbol().getSource() != SourceType.ANALYSIS) continue;
+      if (role.getKey().equals("object_store.write_barrier_wrappers_stub")
+          || role.getKey().equals("stub.WriteBarrierWrappers")) {
+        writeBarrierRoots.add(target);
+      }
       if (role.getKey().startsWith("stub.")
           && function.getName().equals("Stub_" + role.getKey().substring(5))) continue;
       String name = clean(role.getKey().replaceFirst("^object_store\\.", ""));
@@ -179,6 +184,13 @@ final class DartSnapshotSymbols {
         function.setName(name, SourceType.ANALYSIS);
       } else {
         label(target, name, parent);
+      }
+    }
+    if (!writeBarrierRoots.isEmpty()) {
+      Namespace runtimeScope = namespace(namespace(root, "Runtime", false), snapshot.scope(), false);
+      for (Address wbTarget : writeBarrierRoots) {
+        monitor.checkCancelled();
+        splitWriteBarrierWrappers(wbTarget, runtimeScope);
       }
     }
     // Merged Code clusters serialize these helper identities explicitly. The
@@ -399,6 +411,82 @@ final class DartSnapshotSymbols {
   private static String preview(String value) {
     String text = value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\0", "\\0");
     return "\"" + text.substring(0, Math.min(100, text.length())) + (text.length() > 100 ? "…" : "") + "\"";
+  }
+
+  private void splitWriteBarrierWrappers(Address target, Namespace parent)
+      throws InvalidInputException, DuplicateNameException, CircularDependencyException {
+    Address base = program.getImageBase();
+    ghidart.importer.DartCodeIndex.CodeUnit unit = null;
+    for (var candidate : snapshot.units()) {
+      if (candidate.primaryEntry() != null && base.add(candidate.primaryEntry()).equals(target)) {
+        unit = candidate;
+        break;
+      }
+    }
+    if (unit == null) return;
+    Address start = base.add(unit.start());
+    Address end = base.add(unit.end() - 1);
+    var wrappers = ghidart.analysis.DartStubContracts.writeBarrierWrappers(program, start, end);
+    if (wrappers.isEmpty() || !wrappers.getFirst().entry().equals(target)) return;
+    var fm = program.getFunctionManager();
+    var outer = fm.getFunctionAt(target);
+    if (outer == null || outer.getSymbol().getSource() != SourceType.ANALYSIS) return;
+    var payload = new ghidra.program.model.address.AddressSet(start, end);
+    for (var it = fm.getFunctionsOverlapping(payload); it.hasNext();) {
+      var overlapping = it.next();
+      if (overlapping.getSymbol().getSource() == SourceType.USER_DEFINED
+          || overlapping.getSymbol().getSource() == SourceType.IMPORTED) return;
+    }
+    var seeds = new ghidra.program.model.address.AddressSet();
+    for (var w : wrappers) {
+      if (program.getListing().getInstructionAt(w.entry()) == null) seeds.add(w.entry());
+    }
+    if (!seeds.isEmpty()) {
+      var cmd = new ghidra.app.cmd.disassemble.DisassembleCommand(seeds, payload, true);
+      cmd.enableCodeAnalysis(false);
+      cmd.applyTo(program, monitor);
+    }
+    var first = wrappers.getFirst();
+    String outerName = outer.getName();
+    var firstBody = new ghidra.program.model.address.AddressSet(first.entry(), first.end());
+    try {
+      outer.setBody(firstBody);
+    } catch (ghidra.program.database.function.OverlappingFunctionException e) {
+      return;
+    }
+    String firstName = clean("write_barrier_wrapper_" + first.register());
+    outer.setParentNamespace(parent);
+    if (!outerName.equals(firstName)) {
+      outer.setName(firstName, SourceType.ANALYSIS);
+      label(first.entry(), outerName, parent);
+    }
+    comment(first.entry(), "Dart WriteBarrierWrapper for " + first.register()
+        + " (calls THR+0x" + Long.toHexString(first.threadOffset()) + ")");
+    for (int i = 1; i < wrappers.size(); i++) {
+      var w = wrappers.get(i);
+      String name = clean("write_barrier_wrapper_" + w.register());
+      var body = new ghidra.program.model.address.AddressSet(w.entry(), w.end());
+      var sub = fm.getFunctionAt(w.entry());
+      if (sub == null) {
+        try {
+          sub = fm.createFunction(name, parent, w.entry(), body, SourceType.ANALYSIS);
+        } catch (ghidra.program.database.function.OverlappingFunctionException e) {
+          continue;
+        }
+      } else if (sub.getSymbol().getSource() == SourceType.ANALYSIS) {
+        try {
+          sub.setBody(body);
+          sub.setParentNamespace(parent);
+          sub.setName(name, SourceType.ANALYSIS);
+        } catch (ghidra.program.database.function.OverlappingFunctionException e) {
+          continue;
+        }
+      }
+      if (sub != null) {
+        comment(w.entry(), "Dart WriteBarrierWrapper for " + w.register()
+            + " (calls THR+0x" + Long.toHexString(w.threadOffset()) + ")");
+      }
+    }
   }
 
   private void comment(Address address, String text) {

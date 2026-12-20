@@ -692,6 +692,83 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
     return false;
   }
 
+  /** Decode GenerateWriteBarrierWrappersStub on x64: consecutive 5-instruction
+   * mini-stubs (PUSH objReg; MOV objReg, srcReg; CALL [THR+off]; POP objReg; RET)
+   * sharing one object register and one THR entry offset, followed only by padding.
+   */
+  static List<DartStubContracts.WrapperEntry> writeBarrierWrappers(
+      Program program, Address start, Address end) {
+    var block = program.getMemory().getBlock(start);
+    if (block == null || !block.isExecute() || !block.isInitialized()
+        || !block.contains(end) || end.subtract(start) > 4096) {
+      return List.of();
+    }
+    var decoder = new ghidra.app.util.PseudoDisassembler(program);
+    var entries = new ArrayList<DartStubContracts.WrapperEntry>();
+    var seenRegs = new java.util.HashSet<String>();
+    Register sharedObj = null;
+    long sharedOff = -1;
+    Address cur = start;
+    try {
+      while (cur.compareTo(end) <= 0) {
+        var i0 = decoder.disassemble(cur);
+        if (i0 == null) return List.of();
+        if (isPadding(i0)) {
+          cur = cur.add(i0.getLength());
+          while (cur.compareTo(end) <= 0) {
+            var pad = decoder.disassemble(cur);
+            if (pad == null || !isPadding(pad)) return List.of();
+            cur = cur.add(pad.getLength());
+          }
+          break;
+        }
+        var i1 = nextPseudo(decoder, i0, end);
+        var i2 = nextPseudo(decoder, i1, end);
+        var i3 = nextPseudo(decoder, i2, end);
+        var i4 = nextPseudo(decoder, i3, end);
+        if (i1 == null || i2 == null || i3 == null || i4 == null) return List.of();
+        Register obj = is(i0, "PUSH") ? i0.getRegister(0) : null;
+        if (obj == null || obj.getMinimumByteSize() != 8) return List.of();
+        if (!is(i1, "MOV") || !obj.equals(i1.getRegister(0))) return List.of();
+        Register src = i1.getRegister(1);
+        if (src == null || src.getMinimumByteSize() != 8) return List.of();
+        long off = is(i2, "CALL") && i2.getFlowType().isComputed() ? threadOffset(i2, 0) : -1;
+        if (off < 0) return List.of();
+        if (!is(i3, "POP") || !obj.equals(i3.getRegister(0)) || !is(i4, "RET")) return List.of();
+        if (sharedObj == null) {
+          sharedObj = obj;
+          sharedOff = off;
+        } else if (!sharedObj.equals(obj) || sharedOff != off) {
+          return List.of();
+        }
+        if (!seenRegs.add(src.getName())) return List.of();
+        Address entryEnd = i4.getMaxAddress();
+        if (entryEnd.compareTo(end) > 0) return List.of();
+        entries.add(new DartStubContracts.WrapperEntry(cur, entryEnd, src.getName(), off));
+        cur = entryEnd.add(1);
+      }
+    } catch (ghidra.program.model.lang.InsufficientBytesException
+        | ghidra.program.model.lang.UnknownInstructionException
+        | ghidra.program.model.lang.UnknownContextException e) {
+      return List.of();
+    }
+    return entries.size() >= 2 ? List.copyOf(entries) : List.of();
+  }
+
+  private static Instruction nextPseudo(ghidra.app.util.PseudoDisassembler decoder,
+      Instruction prev, Address end)
+      throws ghidra.program.model.lang.InsufficientBytesException,
+             ghidra.program.model.lang.UnknownInstructionException,
+             ghidra.program.model.lang.UnknownContextException {
+    if (prev == null) return null;
+    Address next = prev.getMaxAddress().add(1);
+    return next.compareTo(end) > 0 ? null : decoder.disassemble(next);
+  }
+
+  private static boolean isPadding(Instruction ins) {
+    return is(ins, "NOP") || is(ins, "INT3") || is(ins, "UD2");
+  }
+
   private static boolean is(Instruction ins, String mnemonic) {
     return ins != null && mnemonic.equals(ins.getMnemonicString());
   }

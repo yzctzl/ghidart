@@ -1198,6 +1198,115 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
         && Long.valueOf(expected).equals(values.get(root));
   }
 
+  /** Decode GenerateWriteBarrierWrappersStub on ARM64: consecutive mini-stubs
+   * saving LR and objectReg onto VMSP, moving srcReg into objectReg, calling
+   * [THR + off] via LR, restoring objectReg and LR, and returning.
+   */
+  static List<DartStubContracts.WrapperEntry> writeBarrierWrappers(
+      Program program, Address start, Address end) {
+    var block = program.getMemory().getBlock(start);
+    if (block == null || !block.isExecute() || !block.isInitialized()
+        || !block.contains(end) || end.subtract(start) > 4096) {
+      return List.of();
+    }
+    var decoder = new ghidra.app.util.PseudoDisassembler(program);
+    var lr = program.getRegister("LR");
+    var entries = new ArrayList<DartStubContracts.WrapperEntry>();
+    var seenRegs = new HashSet<String>();
+    Register sharedObj = null;
+    long sharedOff = -1;
+    Address cur = start;
+    try {
+      while (cur.compareTo(end) <= 0) {
+        var i0 = decoder.disassemble(cur);
+        if (i0 == null) return List.of();
+        if (isArm64Padding(i0)) {
+          cur = cur.add(i0.getLength());
+          while (cur.compareTo(end) <= 0) {
+            var pad = decoder.disassemble(cur);
+            if (pad == null || !isArm64Padding(pad)) return List.of();
+            cur = cur.add(pad.getLength());
+          }
+          break;
+        }
+        // Variant A (8 insns): str LR,[VMSP,#-8]!; str obj,[VMSP,#-8]!; mov obj,src;
+        //   ldr LR,[THR,#off]; blr LR; ldr obj,[VMSP],#8; ldr LR,[VMSP],#8; ret
+        // Variant B (6 insns): stp obj,LR,[VMSP,#-16]!; mov obj,src;
+        //   ldr LR,[THR,#off]; blr LR; ldp obj,LR,[VMSP],#16; ret
+        Register obj;
+        boolean paired;
+        Instruction mov;
+        if (stackSave(program, i0, List.of(lr), true)) {
+          var i1 = nextArm64(decoder, i0, end);
+          obj = i1 == null ? null : i1.getRegister(0);
+          if (obj == null || obj.getMinimumByteSize() != 8
+              || !stackSave(program, i1, List.of(obj), true)) return List.of();
+          paired = false;
+          mov = nextArm64(decoder, i1, end);
+        } else if (mnemonic(i0, "stp")) {
+          obj = i0.getRegister(0);
+          if (obj == null || obj.getMinimumByteSize() != 8
+              || !stackSave(program, i0, List.of(obj, lr), true)) return List.of();
+          paired = true;
+          mov = nextArm64(decoder, i0, end);
+        } else {
+          return List.of();
+        }
+        if (mov == null || !mnemonic(mov, "mov") || !obj.equals(mov.getRegister(0))) return List.of();
+        Register src = mov.getRegister(1);
+        if (src == null || src.getMinimumByteSize() != 8) return List.of();
+        var ldr = nextArm64(decoder, mov, end);
+        Long off = ldr == null ? null : DartRuntimeCalls.threadLoad(program, List.of(ldr), "x30");
+        if (off == null || off < 0) return List.of();
+        var blr = nextArm64(decoder, ldr, end);
+        if (blr == null || !mnemonic(blr, "blr") || !lr.equals(blr.getRegister(0))) return List.of();
+        Instruction ret;
+        if (paired) {
+          var ldp = nextArm64(decoder, blr, end);
+          if (ldp == null || !stackSave(program, ldp, List.of(obj, lr), false)) return List.of();
+          ret = nextArm64(decoder, ldp, end);
+        } else {
+          var popObj = nextArm64(decoder, blr, end);
+          if (popObj == null || !stackSave(program, popObj, List.of(obj), false)) return List.of();
+          var popLr = nextArm64(decoder, popObj, end);
+          if (popLr == null || !stackSave(program, popLr, List.of(lr), false)) return List.of();
+          ret = nextArm64(decoder, popLr, end);
+        }
+        if (ret == null || !returnsToLr(program, ret)) return List.of();
+        if (sharedObj == null) {
+          sharedObj = obj;
+          sharedOff = off;
+        } else if (!sharedObj.equals(obj) || sharedOff != off) {
+          return List.of();
+        }
+        if (!seenRegs.add(src.getName())) return List.of();
+        Address entryEnd = ret.getMaxAddress();
+        if (entryEnd.compareTo(end) > 0) return List.of();
+        entries.add(new DartStubContracts.WrapperEntry(cur, entryEnd, src.getName(), off));
+        cur = entryEnd.add(1);
+      }
+    } catch (ghidra.program.model.lang.InsufficientBytesException
+        | ghidra.program.model.lang.UnknownInstructionException
+        | ghidra.program.model.lang.UnknownContextException e) {
+      return List.of();
+    }
+    return entries.size() >= 2 ? List.copyOf(entries) : List.of();
+  }
+
+  private static Instruction nextArm64(ghidra.app.util.PseudoDisassembler decoder,
+      Instruction prev, Address end)
+      throws ghidra.program.model.lang.InsufficientBytesException,
+             ghidra.program.model.lang.UnknownInstructionException,
+             ghidra.program.model.lang.UnknownContextException {
+    if (prev == null) return null;
+    Address next = prev.getMaxAddress().add(1);
+    return next.compareTo(end) > 0 ? null : decoder.disassemble(next);
+  }
+
+  private static boolean isArm64Padding(Instruction ins) {
+    return mnemonic(ins, "nop") || mnemonic(ins, "udf") || mnemonic(ins, "brk");
+  }
+
   private static Long constantOrOffset(
       java.util.Map<ghidra.program.model.pcode.Varnode, Long> values,
       ghidra.program.model.pcode.Varnode node) {

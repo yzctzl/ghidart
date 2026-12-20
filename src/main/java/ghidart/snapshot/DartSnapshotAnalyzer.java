@@ -1087,7 +1087,7 @@ public final class DartSnapshotAnalyzer {
     }, monitor, log);
     complete &= enhance(program, OWNER + "." + snapshot.scope() + ".poolFacts", 1,
         "PP slot facts", () -> publishPoolFacts(program, snapshot, anchor, monitor), monitor, log);
-    complete &= enhance(program, option, 11, "symbol hierarchy", () -> {
+    complete &= enhance(program, option, 12, "symbol hierarchy", () -> {
       DartSnapshotSymbols.publish(program, snapshot, anchor, monitor, log);
     }, monitor, log);
     String typeOption = OWNER + "." + snapshot.scope() + ".classTypes";

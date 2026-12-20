@@ -22,8 +22,25 @@ import java.util.Set;
 /** Recover SDK helper contracts from retained Code identities before ABI analysis.
  * This pass runs without a decompiled caller or a receiver layout.
  */
-final class DartStubContracts {
+public final class DartStubContracts {
   private DartStubContracts() {}
+
+  /** Structurally proved per-register sub-entry inside WriteBarrierWrappersStub. */
+  public record WrapperEntry(Address entry, Address end, String register, long threadOffset) {}
+
+  /** Structurally decode every per-register write-barrier wrapper inside a
+   * validated WriteBarrierWrappers payload. Returns empty unless every
+   * non-padding instruction in [start..end] belongs to a consistent wrapper set.
+   */
+  public static List<WrapperEntry> writeBarrierWrappers(Program program, Address start, Address end) {
+    if (program == null || start == null || end == null || start.compareTo(end) > 0) {
+      return List.of();
+    }
+    return switch (DartTarget.of(program)) {
+      case X64 -> DartX64Helpers.writeBarrierWrappers(program, start, end);
+      case ARM64 -> DartArm64Helpers.writeBarrierWrappers(program, start, end);
+    };
+  }
 
   enum Role {
     TYPE_TEST, STATIC_INIT, GUARD, GUARD_FPU, RANGE_ERROR, RANGE_ERROR_FPU, MINT, MINT_FPU,

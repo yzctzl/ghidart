@@ -3,6 +3,7 @@ package ghidart.analysis;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import ghidart.importer.B4aFacts;
+import ghidart.snapshot.DartDispatchTable;
 import ghidart.snapshot.DartObjectGraph;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Program;
@@ -47,14 +48,15 @@ final class DartObjectIndex {
     this.program = program;
   }
 
+  record Metadata(DartObjectIndex objects, DartDispatchTable tables) {}
+
   /** Index metadata once per analysis invocation, not once per function. */
-  static DartObjectIndex read(Program program, TaskMonitor monitor) throws CancelledException {
+  static Metadata read(Program program, TaskMonitor monitor) throws CancelledException {
     var index = new DartObjectIndex(program);
     var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
     // L2 may retain the VM while rejecting the isolate. Its facts remain useful
     // in VM code, and the matching export still supplies application layouts.
     if (program.getMemory().getBlock("DartObjects_isolate") == null) index.readExport(monitor);
-    if (facts == null) return index;
     monitor.setMessage("Indexing validated Dart class, field, instance and receiver facts");
     monitor.setIndeterminate(true);
 
@@ -62,10 +64,7 @@ final class DartObjectIndex {
     var codeEntries = new HashMap<Address, JsonObject>();
     var functionFacts = new HashMap<Address, JsonObject>();
 
-    for (var it = facts.getPropertyIterator(); it.hasNext();) {
-      monitor.checkCancelled();
-      Address address = it.next();
-      String json = facts.getString(address);
+    var tables = DartDispatchTable.read(program, monitor, (address, json) -> {
       if (json.contains("\"kind\":\"Class\"") || json.contains("\"kind\":\"Field\"")) {
         declarations.put(address, JsonParser.parseString(json).getAsJsonObject());
       } else if (json.contains("\"functionInfo\"")) {
@@ -79,7 +78,8 @@ final class DartObjectIndex {
           if (payload != null) index.strings.put(address, payload);
         }
       }
-    }
+    });
+    if (facts == null) return new Metadata(index, tables);
 
     // 1. Classes
     for (var entry : declarations.entrySet()) {
@@ -216,7 +216,7 @@ final class DartObjectIndex {
     index.conflictingAllocations.forEach(index.allocations::remove);
     index.conflictingReceivers.forEach(index.receivers::remove);
 
-    return index;
+    return new Metadata(index, tables);
   }
 
   // The precompiler can drop Function.signature through a weak reference.

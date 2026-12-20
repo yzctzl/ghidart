@@ -21,14 +21,22 @@ public final class DartDispatchTable {
   private DartDispatchTable(Program program) { this.program = program; }
 
   public static DartDispatchTable read(Program program, TaskMonitor monitor) throws CancelledException {
+    monitor.setMessage("Indexing Dart dispatch targets");
+    return read(program, monitor, (address, record) -> {});
+  }
+
+  /** The selected-function index needs the same records. Stream them once,
+   * keeping the independent script lookup free of class and instance indexes. */
+  public static DartDispatchTable read(Program program, TaskMonitor monitor,
+      java.util.function.BiConsumer<Address, String> visit) throws CancelledException {
     var index = new DartDispatchTable(program);
     var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
     if (facts == null) return index;
-    monitor.setMessage("Indexing Dart dispatch targets");
     for (var it = facts.getPropertyIterator(); it.hasNext();) {
       monitor.checkCancelled();
       Address address = it.next();
       String raw = facts.getString(address);
+      visit.accept(address, raw);
       if (!raw.contains("\"DispatchCodeIndex\"")) continue;
       var value = JsonParser.parseString(raw).getAsJsonObject();
       if (!value.has("kind") || !"DispatchCodeIndex".equals(value.get("kind").getAsString())) continue;

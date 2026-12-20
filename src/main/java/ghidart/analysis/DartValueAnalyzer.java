@@ -231,40 +231,29 @@ public final class DartValueAnalyzer {
           : DartAbiAnalyzer.prepareSelection(program, roots, options, monitor, log);
       if (!prepared) return false;
     }
-    var tables = DartDispatchTable.read(program, monitor);
-    if (!roots.isEmpty()) prepareReturnSummaries(program, roots, tables, monitor, log);
-    return analyzeSelected(program, entries, tables, !roots.isEmpty(), monitor, log);
-  }
-
-  private static DecompInterface ssaDecompiler() {
+    long started = System.nanoTime();
+    var metadata = DartObjectIndex.read(program, monitor);
     var decompiler = new DecompInterface();
     decompiler.toggleCCode(false);
     decompiler.toggleSyntaxTree(true);
-    return decompiler;
-  }
-
-  /** Summaries share the fact store but do not create names, types or XREFs in
-   * callees. Two levels/128 entries and a 30-second scheduling budget prevent
-   * one interactive request from becoming a whole-application value analysis.
-   */
-  private void prepareReturnSummaries(Program program, List<Function> roots, DartDispatchTable tables,
-      TaskMonitor monitor, MessageLog log) throws CancelledException {
-    var prepared = new HashSet<Address>();
-    var decompiler = ssaDecompiler();
     try {
       if (!decompiler.openProgram(program)) {
-        log.appendMsg(getName(), "Return summaries unavailable: " + decompiler.getLastMessage());
-        return;
+        log.appendMsg(getName(), decompiler.getLastMessage());
+        return false;
       }
+      var prepared = new HashSet<Address>();
       for (var root : roots) {
         monitor.checkCancelled();
-        prepareRoot(program, root, prepared, decompiler, tables, monitor, log);
+        prepareRoot(program, root, prepared, decompiler, metadata.tables(), monitor, log);
       }
+      return analyzeSelected(program, entries, metadata, decompiler, !roots.isEmpty(), started, monitor, log);
     } finally {
       decompiler.dispose();
     }
   }
 
+  /** Summaries do not create names, types or XREFs in callees. Bound each
+   * neighbourhood and flush its SSA before reusing the native process. */
   private void prepareRoot(Program program, Function root, Set<Address> prepared,
       DecompInterface decompiler, DartDispatchTable tables, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
@@ -319,13 +308,14 @@ public final class DartValueAnalyzer {
         + " unavailable." + (bounded ? " Scope/time limit reached; deeper returns remain unknown." : ""));
   }
 
-  private boolean analyzeSelected(Program program, AddressSetView entries, DartDispatchTable tables,
-      boolean interactive, TaskMonitor monitor, MessageLog log) throws CancelledException {
-    var index = DartObjectIndex.read(program, monitor);
+  private boolean analyzeSelected(Program program, AddressSetView entries, DartObjectIndex.Metadata metadata,
+      DecompInterface decompiler, boolean interactive, long started, TaskMonitor monitor, MessageLog log)
+      throws CancelledException {
+    var index = metadata.objects();
+    var tables = metadata.tables();
     var objects = new DartObjectUses(program, index);
     boolean refineCalls = interactive && recoverAbi
         && !DartOptions.functionOptions(program).getBoolean(DartOptions.MEMORY_OPTION, false);
-    var decompiler = ssaDecompiler();
     int functions = 0;
     int uses = 0;
     int links = 0;
@@ -335,116 +325,107 @@ public final class DartValueAnalyzer {
     int skipped = 0;
     int failed = 0;
     int timedOut = 0;
-    long started = System.nanoTime();
-    try {
-      monitor.setMessage(getName() + ": counting selected functions");
-      long total = 0;
-      var count = program.getFunctionManager().getFunctions(entries, true);
-      while (count.hasNext()) {
-        monitor.checkCancelled();
-        count.next();
-        total++;
-      }
-      monitor.initialize(total);
-      monitor.setIndeterminate(false);
-      monitor.setShowProgressValue(true);
-      if (!decompiler.openProgram(program)) {
-        log.appendMsg(getName(), decompiler.getLastMessage());
-        return false;
-      }
-      var selected = new ghidra.program.model.util.AcyclicCallGraphBuilder(program, entries, false)
-          .getDependencyGraph(monitor);
-      monitor.initialize(total);
-      monitor.setIndeterminate(false);
-      long visited = 0;
-      while (!selected.isEmpty()) {
-        monitor.checkCancelled();
-        var function = program.getFunctionManager().getFunctionAt(selected.pop());
-        if (function == null) continue;
-        visited++;
-        String current = getName() + " " + visited + "/" + total + " at "
-            + function.getEntryPoint();
-        monitor.setMessage(current + ": decompiling (limit " + timeoutSeconds + " s)");
-        try {
-          if (function.isExternal()) {
-            skipped++;
-            continue;
-          }
-          // Revoke old facts even if the new body cannot be decompiled. Never
-          // delete a pre-existing or subsequently user-owned reference.
-          invalidate(program, function);
-          if (DartFunctionAnalyzer.incomplete(function)) {
-            skipped++;
-            continue;
-          }
-          var result = decompiler.decompileFunction(function, timeoutSeconds, monitor);
-          monitor.checkCancelled();
-          if (!result.decompileCompleted() || result.getHighFunction() == null) {
-            failed++;
-            if (result.isTimedOut()) timedOut++;
-            if (failed <= 5) {
-              log.appendMsg(getName(), function.getEntryPoint() + ": "
-                  + (result.isTimedOut() ? "decompiler timeout" : result.getErrorMessage()));
-            }
-            continue;
-          }
-          monitor.setMessage(current + ": collecting SSA uses");
-          var high = result.getHighFunction();
-          var dispatch = interactive
-              ? new DartDispatchCalls(function, decompiler, timeoutSeconds, monitor) : null;
-          var pass = analyzeCalls(program, high, objects, tables, dispatch, monitor);
-          if (refineCalls && dispatch.recover(high, pass.values(), pass.facts().targets(), index, log)) {
-            high = dispatch.reanalyze();
-            if (high != null) pass = analyzeCalls(program, high, objects, tables, dispatch, monitor);
-            if (high == null || !dispatch.stable(pass.facts().targets())) {
-              DartThreadCalls.clearDispatch(program, function);
-              log.appendMsg(getName(), "Unstable dispatch inputs at " + function.getEntryPoint());
-              failed++;
-              continue;
-            }
-          }
-          var facts = pass.facts();
-          monitor.setMessage(current + ": saving references and names");
-          var semantics = objects.collect(function, high, pass.objects(), monitor);
-          var semanticLinks = new ArrayList<>(facts.links());
-          for (var use : semantics.uses()) {
-            semanticLinks.add(new Link(use.site(), use.declaration(), "declaration"));
-          }
-          for (var use : facts.uses()) {
-            if (use.origin() == null || !use.origin().startsWith("THR_TABLE:")) continue;
-            if (!use.kind().equals("read") && !use.kind().equals("write")) continue;
-            long pointer = Long.parseUnsignedLong(use.origin().substring(10), 16);
-            try {
-              Address model = ghidart.listing.DartSlotViews.indirectSlot(
-                  program, pointer, use.value(), use.width(), monitor);
-              if (model != null) semanticLinks.add(new Link(use.site(), model.toString(), use.kind()));
-            } catch (java.io.IOException e) {
-              throw new IllegalStateException("Cannot publish indirect THR access", e);
-            }
-          }
-          try (var writer = new DartFunctionFacts(program, function)) {
-            links += writer.link(semanticLinks);
-            semantics.publishNames(writer);
-            nativeTypes += DartTypeContracts.apply(function, high, semantics.types());
-            objectUses += semantics.uses().size();
-            if (nameHeapBases) nameHeapBases(program, function, high, writer, monitor);
-            if (namePoolValues || nameThreadValues) {
-              valueNames += DartPoolReferences.nameValues(program, function, high,
-                  namePoolValues, nameThreadValues, (value, name) -> writer.name(value, name, null), monitor);
-            }
-            writer.publish(facts.uses(), facts.flows(), facts.calls(), facts.returns(), semantics.uses());
-          }
-          functions++;
-          uses += facts.uses().size();
-        } finally {
-          // References and native local symbols can affect subsequent SSA.
-          // Flush on failures too, rather than retaining a failed function.
-          decompiler.flushCache();
-          monitor.setProgress(visited);
+    monitor.setMessage(getName() + ": counting selected functions");
+    long total = 0;
+    var count = program.getFunctionManager().getFunctions(entries, true);
+    while (count.hasNext()) {
+      monitor.checkCancelled();
+      count.next();
+      total++;
+    }
+    monitor.initialize(total);
+    monitor.setIndeterminate(false);
+    monitor.setShowProgressValue(true);
+    var selected = new ghidra.program.model.util.AcyclicCallGraphBuilder(program, entries, false)
+        .getDependencyGraph(monitor);
+    monitor.initialize(total);
+    monitor.setIndeterminate(false);
+    long visited = 0;
+    while (!selected.isEmpty()) {
+      monitor.checkCancelled();
+      var function = program.getFunctionManager().getFunctionAt(selected.pop());
+      if (function == null) continue;
+      visited++;
+      String current = getName() + " " + visited + "/" + total + " at "
+          + function.getEntryPoint();
+      monitor.setMessage(current + ": decompiling (limit " + timeoutSeconds + " s)");
+      try {
+        if (function.isExternal()) {
+          skipped++;
+          continue;
         }
+        // Revoke old facts even if the new body cannot be decompiled. Never
+        // delete a pre-existing or subsequently user-owned reference.
+        invalidate(program, function);
+        if (DartFunctionAnalyzer.incomplete(function)) {
+          skipped++;
+          continue;
+        }
+        var result = decompiler.decompileFunction(function, timeoutSeconds, monitor);
+        monitor.checkCancelled();
+        if (!result.decompileCompleted() || result.getHighFunction() == null) {
+          failed++;
+          if (result.isTimedOut()) timedOut++;
+          if (failed <= 5) {
+            log.appendMsg(getName(), function.getEntryPoint() + ": "
+                + (result.isTimedOut() ? "decompiler timeout" : result.getErrorMessage()));
+          }
+          continue;
+        }
+        monitor.setMessage(current + ": collecting SSA uses");
+        var high = result.getHighFunction();
+        var dispatch = interactive
+            ? new DartDispatchCalls(function, decompiler, timeoutSeconds, monitor) : null;
+        var pass = analyzeCalls(program, high, objects, tables, dispatch, monitor);
+        if (refineCalls && dispatch.recover(high, pass.values(), pass.facts().targets(), index, log)) {
+          high = dispatch.reanalyze();
+          if (high != null) pass = analyzeCalls(program, high, objects, tables, dispatch, monitor);
+          if (high == null || !dispatch.stable(pass.facts().targets())) {
+            DartThreadCalls.clearDispatch(program, function);
+            log.appendMsg(getName(), "Unstable dispatch inputs at " + function.getEntryPoint());
+            failed++;
+            continue;
+          }
+        }
+        var facts = pass.facts();
+        monitor.setMessage(current + ": saving references and names");
+        var semantics = objects.collect(function, high, pass.objects(), monitor);
+        var semanticLinks = new ArrayList<>(facts.links());
+        for (var use : semantics.uses()) {
+          semanticLinks.add(new Link(use.site(), use.declaration(), "declaration"));
+        }
+        for (var use : facts.uses()) {
+          if (use.origin() == null || !use.origin().startsWith("THR_TABLE:")) continue;
+          if (!use.kind().equals("read") && !use.kind().equals("write")) continue;
+          long pointer = Long.parseUnsignedLong(use.origin().substring(10), 16);
+          try {
+            Address model = ghidart.listing.DartSlotViews.indirectSlot(
+                program, pointer, use.value(), use.width(), monitor);
+            if (model != null) semanticLinks.add(new Link(use.site(), model.toString(), use.kind()));
+          } catch (java.io.IOException e) {
+            throw new IllegalStateException("Cannot publish indirect THR access", e);
+          }
+        }
+        try (var writer = new DartFunctionFacts(program, function)) {
+          links += writer.link(semanticLinks);
+          semantics.publishNames(writer);
+          nativeTypes += DartTypeContracts.apply(function, high, semantics.types());
+          objectUses += semantics.uses().size();
+          if (nameHeapBases) nameHeapBases(program, function, high, writer, monitor);
+          if (namePoolValues || nameThreadValues) {
+            valueNames += DartPoolReferences.nameValues(program, function, high,
+                namePoolValues, nameThreadValues, (value, name) -> writer.name(value, name, null), monitor);
+          }
+          writer.publish(facts.uses(), facts.flows(), facts.calls(), facts.returns(), semantics.uses());
+        }
+        functions++;
+        uses += facts.uses().size();
+      } finally {
+        // References and native local symbols can affect subsequent SSA.
+        // Flush on failures too, rather than retaining a failed function.
+        decompiler.flushCache();
+        monitor.setProgress(visited);
       }
-    } finally {
-      decompiler.dispose();
     }
     long seconds = (System.nanoTime() - started) / 1_000_000_000;
     String summary = functions + " functions, " + uses + " machine-value uses, "

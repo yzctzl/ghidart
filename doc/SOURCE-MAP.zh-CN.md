@@ -147,11 +147,15 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 看 [dispatch.dart](../tests/fixtures/dispatch.dart) 里的 `localNested`，第二个参数从函数入口一直留在 RSI 中。x64 的栈检查慢路径也有一次间接调用。如果把它当作普通函数，反编译器就会认为 RSI 可能被改写，后面调用 `fetch` 时便找不到原来的参数。[DartX64Helpers](../src/main/java/ghidart/analysis/DartX64Helpers.java) 检查 RSP 和 THR 槽位的比较、进入慢路径的条件，以及返回后是否跳回原来的继续执行点。只有这条路径成立，才会为这个调用点应用 `__dart_stack_check`。至于 `fetch` 实际读的是 SIL 的一个字节，两个实现都必须给出一致的物理位置，才能让 [DartDispatchCalls](../src/main/java/ghidart/analysis/DartDispatchCalls.java) 把这个参数交还给反编译器。
 
-有些看上去需要七八个参数的函数，实际上连一个参数也没有。比如 x64 的整数装箱慢路径调用 `AllocateMintSharedWithoutFPURegs` 分配空间，返回后，调用者才把原来的整数写进新对象。要是把 Stub 保存的寄存器全当成输入，Ghidra 会在调用前列出一长串参数，又在调用后用 `extraout_RDX` 代替原来的整数。[DartStubContracts](../src/main/java/ghidart/analysis/DartStubContracts.java) 从快照的根引用找到这段 Code 的身份，DartX64Helpers 据此选择调用约定。固定的寄存器保存规则在 [构建时](../build.gradle) 从 [x64 编译器规格](../data/languages/x64dart.cspec) 派生，这样即使先打开 Decompiler 再分析函数，窗口也能识别这些约定。
+有些看上去需要七八个参数的函数，实际上连一个参数也没有。比如 x64 的整数装箱慢路径调用 `AllocateMintSharedWithoutFPURegs` 分配空间，返回后，调用者才把原来的整数写进新对象。要是把 Stub 保存的寄存器全当成输入，Ghidra 会在调用前列出一长串参数，又在调用后用 `extraout_RDX` 代替原来的整数。[DartStubContracts](../src/main/java/ghidart/analysis/DartStubContracts.java) 从快照的根引用找到这段 Code 的身份，DartX64Helpers 据此选择调用约定。
+
+有时打开反编译窗口以后再分析函数，结果和重新打开窗口不一样。原生反编译器在打开程序时就加载了调用约定。为此，[构建脚本](../gradle/compiler-specs.gradle) 提前生成栈检查、Mint 分配、数组写屏障和异常处理的寄存器模型。[DartStubContracts](../src/main/java/ghidart/analysis/DartStubContracts.java) 决定哪个调用点能用哪种约定。比如栈检查和空值异常都可能保存寄存器，但只有前者能回到下一条指令。
 
 另一个容易误判的地方是异常分支。读一个尚未初始化的 `late` 字段时，虚拟机会抛出异常。假如反编译器认为这个调用还能返回，它就会继续解释调用后面的字节，有时甚至把相邻函数的一段代码接到当前函数里。排查时可以对照 SDK 的 `StubCodeCompiler::GenerateLateInitializationError`。它只把一个 Field 对象交给运行时，并且明确指定 `allow_return=false`。`LateInitializationErrorABI::kFieldReg` 在 ARM64 上是 x9，在 x64 上是 RSI。插件从快照根引用确认调用目标后，把这两条信息写到调用点。撤掉根引用再分析时，原先被截断的路径就应该重新出现。
 
 同样一条对象池读取，在 x64 上看到的是 `[PP + 0x17]`（PP 是 R15，THR 是 R14，两个物理名都可用），在槽位视图里却应该找 `PP+0x18`。原因在于 R15 保留了对象指针的标签位。扫描指令和分析 SSA 时都从 `DartTarget.poolTag()` 开始累计偏移，后面的槽位查找不用再区分架构。[x64dart.slaspec](../data/languages/x64dart.slaspec) 保留原始读取，只给直接从 R15 加载的 MOV 增加一个标记。槽位的值可以改变时，反编译窗口仍显示读取操作。
+
+看 Windows 版 LocalSend 的 `PersistenceService.getSecurityContext`。它把 `jsonDecode` 解出来的值交给 `TypeTestingStub_Map` 检查，然后把同一个值传给 `fromJson`。直接调用这种 Stub 时，目标类型在编译期已经确定，检查成功后原对象还在 RAX 中。把它当普通函数，原对象就可能在调用处丢失。把 SDK 里列出的类型参数、缓存等寄存器都当成用户参数，调用者又会凭空多出几个输入。这里靠 Code 的所有者或 b4a 的类型检查标记确认身份。名字里带 `Map` 不足以作出判断。
 
 以 `await` 为例，带类型检查的版本还要把类型实参传给 VM。看起来几乎一样的两个调用，在 ARM64 上一个只读 x0，另一个还要读 x1。要是共用一个调用约定，Ghidra 就会按先注册的那一种解释后面的调用。[DartArm64Helpers.frameEffect](../src/main/java/ghidart/analysis/DartArm64Helpers.java) 检查保存调用者栈帧时有没有额外压入 x1，给两种原型分别命名。排查时先检查这里返回的参数，再看 `DartThreadCalls.recoverContracts` 有没有写入调用点。后者只更新插件自己写入且未被用户改动的原型。
 
@@ -172,6 +176,8 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 ### 间接调用缺少目标
 
 发现函数时，`DartSsaValues.jumpTargets` 只使用从机器码算出的有限目标。函数建好以后，值分析还能查 [DartDispatchTable](../src/main/java/ghidart/snapshot/DartDispatchTable.java)。先用调用者所属的 Code 选表，再看槽里的目标。同一个槽号在两个加载单元中可能指向不同函数，表选错了，连后面传播的返回值类型也会跟着错。脚本可以用 `DartProgramFacts.Index.read` 查同一张表。
+
+分析一个函数时，分发表和类声明都要从同一份快照记录中读取。[DartObjectIndex.read](../src/main/java/ghidart/analysis/DartObjectIndex.java) 在遍历分发表记录的同时收集声明。知道每个类的布局以后，才有条件解释实例的槽位，所以还要读第二遍。这样就不用把所有实例留在内存里等类声明。值分析只在本次请求内复用这些索引和原生反编译进程，重新分析会读到当前数据库中的修改。
 
 看一下 [dispatch.dart](../tests/fixtures/dispatch.dart) 里的 `factory.create().fetch(flag).text`。单看声明，`create` 返回 `Source`，任何实现了这个接口的类都可能接收下一次调用。要知道这里实际会调用谁，可以从 `fetch` 往回看。它用来查表的类 ID 来自哪个对象？这个对象又是谁返回的？
 

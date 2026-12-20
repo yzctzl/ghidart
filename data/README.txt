@@ -1,10 +1,7 @@
-Runtime language files packaged with the extension.
+The ARM64 and x64 language definitions in languages/ select the Dart processor
+and compiler specifications. The .slaspec files extend the instruction sources
+from the selected Ghidra installation. Gradle compiles them during the build.
 
-languages/AARCH64.ldefs selects the official decoder and Dart configuration.
-languages/AARCH64dart.pspec defines register roles and processor defaults.
-languages/AARCH64dart.cspec defines the Dart calling convention.
-languages/AARCH64dart.opinion supplies loader language hints.
-
-AARCH64.sla, AARCH64.dwarf and manuals/AARCH64.idx are copied from the selected
-Ghidra installation during the build. They are generated, ignored files;
-ghidart does not maintain a separate ARM64 instruction decoder.
+Edit the base .cspec files for the managed ABI and gradle/compiler-specs.gradle
+for fixed VM helper conventions. The generated -managed and -r23 files are
+loaded when the decompiler opens a program.

@@ -133,7 +133,19 @@ def verifySources = tasks.register('verifySources') {
     }
 }
 
+// Ghidra checks the version field against its own release. Show our Git
+// version in the description, which is visible in both extension views.
+def buildDate = java.time.LocalDate.now().toString()
+def pluginVersion = file('.git').exists() ? providers.exec {
+    commandLine 'git', 'describe', '--tags', '--always', '--match', '[0-9]*', '--match', 'v[0-9]*'
+}.standardOutput.asText.get().trim().replaceFirst('^v', '') : 'dev'
+
 tasks.named('buildExtension') {
+    inputs.property('pluginVersion', pluginVersion)
+    inputs.property('buildDate', buildDate)
+    filesMatching('**/extension.properties') {
+        filter(org.apache.tools.ant.filters.ReplaceTokens, tokens: [pluginVersion: pluginVersion, buildDate: buildDate])
+    }
     includeEmptyDirs = false
     dependsOn verifySources, prepareX64Language, prepareAarch64Language, tasks.named('compileDartLanguage')
     // Ghidra copies the project directory, including ignored local files.
@@ -147,6 +159,7 @@ tasks.named('buildExtension') {
 
 // Check the shipped artifact against the source language declarations.
 tasks.register('verifyExtension') {
+    def hostVersion = project.ghidra_version
     group = 'verification'
     dependsOn tasks.named('buildExtension')
     doLast {
@@ -168,6 +181,12 @@ tasks.register('verifyExtension') {
             }
             required.each { path ->
                 if (!zip.getEntry("ghidart/${path}")) throw new GradleException("Missing ${path} in extension")
+            }
+            def metadata = new Properties()
+            zip.getInputStream(zip.getEntry('ghidart/extension.properties')).withCloseable { metadata.load(it) }
+            if (!metadata.author || metadata.createdOn != buildDate || metadata.version != hostVersion ||
+                    !metadata.description?.startsWith("ghidart ${pluginVersion} ")) {
+                throw new GradleException("Invalid extension metadata: ${metadata}")
             }
             zip.entries().each { entry ->
                 if (entry.name.tokenize('/').any { it in ['local', 'samples', 'tests'] || it.startsWith('.') })

@@ -74,13 +74,30 @@ final class DartSsaValues {
     this.tables = tables;
   }
 
-  /** Seed only the extracted CID, never the header word. Size, hash and GC
-   * flags are runtime values even on an object of a known class. */
-  void bindClassIds(Varnode node, Set<Integer> ids) {
-    var terms = new LinkedHashSet<Term>();
-    for (int id : ids) terms.add(new Term(null, id));
-    classIds.add(node);
-    cache.put(node, Set.copyOf(terms));
+  @FunctionalInterface
+  interface ClassIds {
+    Set<Integer> read(PcodeOp extraction) throws CancelledException;
+  }
+
+  private ClassIds lookup;
+
+  void resolveClassIdsWith(ClassIds lookup) {
+    this.lookup = lookup;
+  }
+
+  // A partial target set cannot establish a return type or a call contract.
+  Set<Address> knownFunctions(Set<Term> targets) {
+    var program = function.getProgram();
+    var entries = new LinkedHashSet<Address>();
+    for (var target : targets) {
+      if (target.origin() != null || !architecture.aligned(target.value())) return Set.of();
+      var address = program.getAddressFactory().getDefaultAddressSpace().getAddress(target.value());
+      var block = program.getMemory().getBlock(address);
+      if (block == null || !block.isExecute()
+          || program.getFunctionManager().getFunctionAt(address) == null) return Set.of();
+      entries.add(address);
+    }
+    return entries;
   }
 
   Set<Term> read(Varnode node) throws CancelledException {
@@ -139,6 +156,16 @@ final class DartSsaValues {
       return Set.of(new Term("ARG:" + parameter.getSlot(), 0));
     }
     if (op == null) return Set.of();
+    // Only the extracted CID is known. The rest of the header is runtime state.
+    if (lookup != null && (op.getOpcode() == PcodeOp.INT_RIGHT || op.getOpcode() == PcodeOp.INT_AND)) {
+      var ids = lookup.read(op);
+      if (!ids.isEmpty()) {
+        classIds.add(node);
+        var terms = new LinkedHashSet<Term>();
+        for (int id : ids) terms.add(new Term(null, id));
+        return Set.copyOf(terms);
+      }
+    }
     if (op.getOpcode() == PcodeOp.LOAD && node.getSize() == 8) {
       var addresses = read(op.getInput(1));
       var result = new LinkedHashSet<Term>();

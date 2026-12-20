@@ -87,9 +87,19 @@ final class DartObjectUses {
   }
 
   private static final ObjectValue CYCLE = new ObjectValue(Set.of(), 0, Set.of(), false, false);
-  private static final class Values extends IdentityHashMap<Varnode, ObjectValue> {
+  static final class Values {
+    final Map<Varnode, ObjectValue> objects = new IdentityHashMap<>();
     final DartSsaValues.Loads loads = new DartSsaValues.Loads();
     final Map<Address, ObjectValue> dispatchResults = new HashMap<>();
+    final Set<Varnode> active = Collections.newSetFromMap(new IdentityHashMap<>());
+    final DartDispatchCalls dispatch;
+    final DartSsaValues ssa;
+
+    Values(DartDispatchCalls dispatch, DartSsaValues ssa) {
+      this.ssa = ssa;
+      this.dispatch = dispatch;
+    }
+
     boolean cyclic;
     int remaining = 100_000;
   }
@@ -218,14 +228,14 @@ final class DartObjectUses {
   /** Bind verified parameter and stable pool returns to this call. A field
    * or arbitrary memory read cannot borrow the class of its base pointer. */
   private ObjectValue returnedObject(Function callee, PcodeOp call, HighFunction high,
-      Values cache, Set<Varnode> active, int depth, TaskMonitor monitor) throws CancelledException {
+      Values cache, int depth, TaskMonitor monitor) throws CancelledException {
     if (call.getNumInputs() != callee.getParameterCount() + 1) return null;
     var returned = DartFunctionFacts.values(program, callee).returns();
     if (returned.isEmpty()) return null;
     ObjectValue common = null;
     for (var item : returned) {
       if (item.width() != 8 || !DartFunctionFacts.contract(callee).equals(item.contract())) return null;
-      var incoming = summaryObject(item.tree(), callee, call, high, cache, active, depth, monitor);
+      var incoming = summaryObject(item.tree(), callee, call, high, cache, depth, monitor);
       if (incoming == null || incoming == CYCLE || incoming.compressed || incoming.displacement != 1) return null;
       common = common == null ? incoming : common.merge(incoming);
       if (common == null) return null;
@@ -234,7 +244,7 @@ final class DartObjectUses {
   }
 
   private ObjectValue summaryObject(DartValueAnalyzer.ValueExpression tree, Function callee,
-      PcodeOp call, HighFunction high, Values cache, Set<Varnode> active, int depth,
+      PcodeOp call, HighFunction high, Values cache, int depth,
       TaskMonitor monitor) throws CancelledException {
     if (tree == null || tree.width() != 8 || depth >= 64) return null;
     if (tree.kind().equals("load")) {
@@ -252,12 +262,12 @@ final class DartObjectUses {
       var parameter = callee.getParameter(ordinal);
       if (parameter == null || !parameter.getVariableStorage().getSerializationString()
           .equals(tree.value().substring(separator + 1)) || call.getInput(ordinal + 1).getSize() != 8) return null;
-      return value(call.getInput(ordinal + 1), high, cache, active, depth + 1, monitor);
+      return value(call.getInput(ordinal + 1), high, cache, depth + 1, monitor);
     }
     if (!tree.kind().equals("alternatives")) return null;
     ObjectValue common = null;
     for (var branch : tree.inputs()) {
-      var incoming = summaryObject(branch, callee, call, high, cache, active, depth + 1, monitor);
+      var incoming = summaryObject(branch, callee, call, high, cache, depth + 1, monitor);
       if (incoming == null || incoming == CYCLE) return null;
       common = common == null ? incoming : common.merge(incoming);
       if (common == null) return null;
@@ -309,37 +319,36 @@ final class DartObjectUses {
     return common == null ? null : common.at(1, width == 4);
   }
 
-  // SDK UntaggedObject::ClassIdTag occupies the high bits of the low
-  // header word. The load must start at offset zero of an exact object.
-  // Supply just this leaf to the ordinary SSA evaluator: selector bias,
-  // scaling, table origin and scope remain the existing resolver's job.
-  void bindClassIds(HighFunction high, DartSsaValues values, int bits, TaskMonitor monitor)
-      throws CancelledException {
-    if (bits <= 0 || bits >= Integer.SIZE) return;
-    var cache = new Values();
-    var active = Collections.newSetFromMap(new IdentityHashMap<Varnode, Boolean>());
-    for (var it = high.getPcodeOps(); it.hasNext();) {
-      monitor.checkCancelled();
-      var mask = it.next();
-      // A logical shift of the 32-bit tags word already removes all
-      // non-CID bits. Wider loads also need to discard the upper word.
-      PcodeOp shift = mask;
-      if (mask.getOpcode() == PcodeOp.INT_AND && mask.getInput(1).isConstant()
-          && mask.getInput(1).getOffset() == (1L << bits) - 1) {
-        shift = mask.getInput(0).getDef();
-      } else if (mask.getOpcode() != PcodeOp.INT_RIGHT || mask.getOutput().getSize() != 4) {
-        continue;
-      }
-      if (shift == null || shift.getOpcode() != PcodeOp.INT_RIGHT
-          || !shift.getInput(1).isConstant() || shift.getInput(1).getOffset() != Integer.SIZE - bits) continue;
-      var load = shift.getInput(0).getDef();
-      if (load == null || load.getOpcode() != PcodeOp.LOAD || load.getOutput().getSize() < 4) continue;
-      var base = value(load.getInput(1), high, cache, active, 0, monitor);
-      if (base == null || !base.exact || base.compressed || base.displacement != 0) continue;
-      var ids = new HashSet<Integer>();
-      for (var type : base.candidates) ids.add(index.layout(type).cid());
-      values.bindClassIds(mask.getOutput(), ids);
+  // A receiver can itself be the result of a previous dispatch. Resolve its
+  // header on demand in the same SSA graph, independent of block order.
+  Values analyze(HighFunction high, DartSsaValues values, DartDispatchCalls dispatch,
+      int bits, TaskMonitor monitor) {
+    var cache = new Values(dispatch, values);
+    if (bits > 0 && bits < Integer.SIZE)
+      values.resolveClassIdsWith(mask -> classIds(mask, bits, high, cache, monitor));
+    return cache;
+  }
+
+  private Set<Integer> classIds(PcodeOp mask, int bits, HighFunction high, Values cache,
+      TaskMonitor monitor) throws CancelledException {
+    // A logical shift of the 32-bit tags word already removes all
+    // non-CID bits. Wider loads also need to discard the upper word.
+    PcodeOp shift = mask;
+    if (mask.getOpcode() == PcodeOp.INT_AND && mask.getInput(1).isConstant()
+        && mask.getInput(1).getOffset() == (1L << bits) - 1) {
+      shift = mask.getInput(0).getDef();
+    } else if (mask.getOpcode() != PcodeOp.INT_RIGHT || mask.getOutput().getSize() != 4) {
+      return Set.of();
     }
+    if (shift == null || shift.getOpcode() != PcodeOp.INT_RIGHT
+        || !shift.getInput(1).isConstant() || shift.getInput(1).getOffset() != Integer.SIZE - bits) return Set.of();
+    var load = shift.getInput(0).getDef();
+    if (load == null || load.getOpcode() != PcodeOp.LOAD || load.getOutput().getSize() < 4) return Set.of();
+    var base = value(load.getInput(1), high, cache, 0, monitor);
+    if (base == null || !base.exact || base.compressed || base.displacement != 0) return Set.of();
+    var ids = new HashSet<Integer>();
+    for (var type : base.candidates) ids.add(index.layout(type).cid());
+    return ids;
   }
 
   /** Read the actual output of each target. A target may ignore its receiver,
@@ -347,15 +356,14 @@ final class DartObjectUses {
    * Do not bind parameters by ordinal across this edge. */
   private ObjectValue dispatchResult(HighFunction high, TaskMonitor monitor) throws CancelledException {
     if (!wordResult.equals(high.getFunctionPrototype().getReturnStorage())) return null;
-    var cache = new Values();
-    var active = Collections.newSetFromMap(new IdentityHashMap<Varnode, Boolean>());
+    var cache = new Values(null, null);
     ObjectValue common = null;
     for (var it = high.getPcodeOps(); it.hasNext();) {
       monitor.checkCancelled();
       var op = it.next();
       if (op.getOpcode() != PcodeOp.RETURN) continue;
       if (op.getNumInputs() != 2 || op.getInput(1).getSize() != 8) return null;
-      var object = value(op.getInput(1), high, cache, active, 0, monitor);
+      var object = value(op.getInput(1), high, cache, 0, monitor);
       if (object == null || object.displacement != 1 || object.compressed) return null;
       common = common == null ? object : common.merge(object);
       if (common == null) return null;
@@ -363,40 +371,35 @@ final class DartObjectUses {
     return common;
   }
 
-  private void collectResults(Values values, Map<Address, Set<Address>> calls, DartDispatchCalls callee,
-      TaskMonitor monitor) throws CancelledException {
-    var targets = new HashMap<Address, ObjectValue>();
-    for (var call : calls.entrySet()) {
-      if (!callee.accepts(call.getKey())) continue;
-      ObjectValue common = null;
-      for (var entry : call.getValue()) {
-        if (!targets.containsKey(entry)) {
-          var body = callee.decompile(entry);
-          targets.put(entry, body == null ? null : dispatchResult(body, monitor));
-        }
-        var result = targets.get(entry);
-        if (result == null) { common = null; break; }
-        common = common == null ? result : common.merge(result);
-        if (common == null) break;
+  private ObjectValue indirectResult(Values cache, PcodeOp call, TaskMonitor monitor)
+      throws CancelledException {
+    if (cache.dispatch == null || !cache.dispatch.accepts(call.getSeqnum().getTarget())) return null;
+    var targets = cache.ssa.knownFunctions(cache.ssa.read(call.getInput(0)));
+    ObjectValue common = null;
+    for (var entry : targets) {
+      if (!cache.dispatchResults.containsKey(entry)) {
+        var body = cache.dispatch.decompile(entry);
+        cache.dispatchResults.put(entry, body == null ? null : dispatchResult(body, monitor));
       }
-      if (common != null) values.dispatchResults.put(call.getKey(), common);
+      var result = cache.dispatchResults.get(entry);
+      if (result == null) return null;
+      common = common == null ? result : common.merge(result);
+      if (common == null) return null;
     }
+    return common;
   }
 
-  Result collect(Function function, HighFunction high, Map<Address, Set<Address>> calls,
-      DartDispatchCalls callee, TaskMonitor monitor) throws CancelledException {
+  Result collect(Function function, HighFunction high, Values values, TaskMonitor monitor)
+      throws CancelledException {
     var uses = new ArrayList<ObjectUse>();
     var names = new IdentityHashMap<Varnode, String>();
-    var values = new Values();
-    if (callee != null) collectResults(values, calls, callee, monitor);
-    var active = Collections.newSetFromMap(new IdentityHashMap<Varnode, Boolean>());
     for (var it = high.getPcodeOps(); it.hasNext();) {
       monitor.checkCancelled();
       var op = it.next();
       Address site = op.getSeqnum().getTarget();
       if (!function.getBody().contains(site)) continue;
       if (op.getOpcode() == PcodeOp.LOAD || op.getOpcode() == PcodeOp.STORE) {
-        var object = value(op.getInput(1), high, values, active, 0, monitor);
+        var object = value(op.getInput(1), high, values, 0, monitor);
         if (object == null || object.compressed || object.candidates.isEmpty()) continue;
         int width = op.getOpcode() == PcodeOp.LOAD ? op.getOutput().getSize() : op.getInput(2).getSize();
 
@@ -415,7 +418,7 @@ final class DartObjectUses {
           }
         }
       } else if (op.getOpcode() == PcodeOp.CALL || op.getOpcode() == PcodeOp.CALLIND) {
-        var result = value(op.getOutput(), high, values, active, 0, monitor);
+        var result = value(op.getOutput(), high, values, 0, monitor);
         if (result != null && result.type() != null && op.getOpcode() == PcodeOp.CALL
             && index.allocation(op.getInput(0).getAddress()) != null) {
           uses.add(new ObjectUse(site.toString(), "allocation", result.type().toString(), ""));
@@ -427,14 +430,14 @@ final class DartObjectUses {
           names.putIfAbsent(op.getOutput(), "object_" + name(result.type()));
         }
         for (int input = 1; input < op.getNumInputs(); input++) {
-          var argument = value(op.getInput(input), high, values, active, 0, monitor);
+          var argument = value(op.getInput(input), high, values, 0, monitor);
           if (argument != null && argument.displacement == 1 && !argument.compressed && argument.type() != null) {
             uses.add(new ObjectUse(site.toString(), "call-argument", argument.type().toString(), Integer.toString(input - 1)));
           }
         }
       } else if (op.getOpcode() == PcodeOp.RETURN) {
         for (int input = 1; input < op.getNumInputs(); input++) {
-          var result = value(op.getInput(input), high, values, active, 0, monitor);
+          var result = value(op.getInput(input), high, values, 0, monitor);
           if (result != null && result.displacement == 1 && !result.compressed && result.type() != null) {
             uses.add(new ObjectUse(site.toString(), "return", result.type().toString(), ""));
           }
@@ -449,7 +452,7 @@ final class DartObjectUses {
       var op = it.next();
       if (!function.getBody().contains(op.getSeqnum().getTarget()) || op.getOutput() == null
           || (op.getOpcode() != PcodeOp.LOAD && op.getOpcode() != PcodeOp.MULTIEQUAL)) continue;
-      var object = value(op.getOutput(), high, values, active, 0, monitor);
+      var object = value(op.getOutput(), high, values, 0, monitor);
       if (object != null && object != CYCLE && object.displacement == 1
           && !object.compressed && object.type() != null) {
         names.putIfAbsent(op.getOutput(), "object_" + name(object.type()));
@@ -461,19 +464,19 @@ final class DartObjectUses {
       var symbol = it.next();
       if (!symbol.isParameter() || symbol.getHighVariable() == null) continue;
       var node = symbol.getHighVariable().getRepresentative();
-      var object = value(node, high, values, active, 0, monitor);
+      var object = value(node, high, values, 0, monitor);
       if (object != null && object != CYCLE && object.type() != null) names.putIfAbsent(node, "receiver_" + name(object.type()));
     }
     for (var it = high.getPcodeOps(); it.hasNext();) {
       var op = it.next();
       if (op.getOpcode() != PcodeOp.RETURN || op.getNumInputs() != 2) continue;
       var node = op.getInput(1);
-      var object = value(node, high, values, active, 0, monitor);
+      var object = value(node, high, values, 0, monitor);
       if (object != null && object != CYCLE && object.type() != null) names.putIfAbsent(node, "object_" + name(object.type()));
     }
     var types = new IdentityHashMap<Varnode, DataType>();
     for (var node : names.keySet()) {
-      var object = value(node, high, values, active, 0, monitor);
+      var object = value(node, high, values, 0, monitor);
       if (object == null || object == CYCLE || object.displacement != 1 || object.compressed || object.type() == null || node.getHigh() == null) continue;
       // One HighVariable can contain several SSA definitions. Typing only the
       // allocation result would incorrectly type unrelated register reuses or
@@ -493,7 +496,7 @@ final class DartObjectUses {
       // register. A call-site local can name just the new definition.
       if (!entryReceiver && !DartFunctionFacts.indirectResult(node)) {
         for (var instance : node.getHigh().getInstances()) {
-          var incoming = value(instance, high, values, active, 0, monitor);
+          var incoming = value(instance, high, values, 0, monitor);
           if (incoming == null || incoming == CYCLE || incoming.compressed
               || incoming.displacement != 1 || !object.type().equals(incoming.type())) {
             exact = false;
@@ -559,11 +562,11 @@ final class DartObjectUses {
   }
 
   private ObjectValue value(Varnode node, HighFunction high, Values cache,
-      Set<Varnode> active, int depth, TaskMonitor monitor) throws CancelledException {
+      int depth, TaskMonitor monitor) throws CancelledException {
     monitor.checkCancelled();
     if (node == null || depth >= 64 || --cache.remaining < 0 || (node.getSize() != 8 && node.getSize() != 4)) return null;
-    if (cache.containsKey(node)) return cache.get(node);
-    if (!active.add(node)) {
+    if (cache.objects.containsKey(node)) return cache.objects.get(node);
+    if (!cache.active.add(node)) {
       // Intermediate answers inside a mutually recursive PHI are contextual.
       // Do not memoize them as facts before all external inputs are checked.
       cache.cyclic = true;
@@ -585,7 +588,7 @@ final class DartObjectUses {
             case PcodeOp.LOAD -> {
               var stored = cache.loads.storedValue(op);
               if (stored != null) {
-                result = value(stored.getInput(2), high, cache, active, depth + 1, monitor);
+                result = value(stored.getInput(2), high, cache, depth + 1, monitor);
                 break;
               }
               // 1. PP slot load
@@ -595,14 +598,13 @@ final class DartObjectUses {
               }
 
               // 2. Field load on immutable instance
-              var base = value(op.getInput(1), high, cache, active, depth + 1, monitor);
+              var base = value(op.getInput(1), high, cache, depth + 1, monitor);
               if (base != null) result = fieldValue(base, node.getSize());
             }
             case PcodeOp.CALLIND -> {
-              var site = op.getSeqnum().getTarget();
-              if (cache.dispatchResults.containsKey(site) && DartFunctionFacts.indirectResult(node)
+              if (DartFunctionFacts.indirectResult(node)
                   && wordResult.getFirstVarnode().getAddress().equals(node.getAddress()))
-                result = cache.dispatchResults.get(site);
+                result = indirectResult(cache, op, monitor);
             }
             case PcodeOp.CALL -> {
               if (node.getSize() != 8) break;
@@ -636,21 +638,21 @@ final class DartObjectUses {
                 }
                 int parameter = forwardedParameter(callee);
                 if (parameter >= 0 && op.getNumInputs() == callee.getParameterCount() + 1) {
-                  result = value(op.getInput(parameter + 1), high, cache, active, depth + 1, monitor);
+                  result = value(op.getInput(parameter + 1), high, cache, depth + 1, monitor);
                 } else {
-                  result = returnedObject(callee, op, high, cache, active, depth + 1, monitor);
+                  result = returnedObject(callee, op, high, cache, depth + 1, monitor);
                 }
               }
             }
             case PcodeOp.SUBPIECE -> {
               if (node.getSize() != 4 || op.getInput(0).getSize() != 8
                   || !op.getInput(1).isConstant() || op.getInput(1).getOffset() != 0) break;
-              var input = value(op.getInput(0), high, cache, active, depth + 1, monitor);
+              var input = value(op.getInput(0), high, cache, depth + 1, monitor);
               if (input != null && input != CYCLE && !input.compressed && input.displacement == 1)
                 result = input.at(1, true);
             }
             case PcodeOp.COPY, PcodeOp.CAST, PcodeOp.INT_ZEXT -> {
-              var input = value(op.getInput(0), high, cache, active, depth + 1, monitor);
+              var input = value(op.getInput(0), high, cache, depth + 1, monitor);
               if (input != null && input != CYCLE
                   && (op.getInput(0).getSize() == node.getSize() || input.compressed)) result = input;
             }
@@ -658,12 +660,12 @@ final class DartObjectUses {
               var a = op.getInput(0);
               var b = op.getInput(1);
               if (op.getOpcode() == PcodeOp.INT_ADD && node.getSize() == 8) {
-                var pointer = value(a, high, cache, active, depth + 1, monitor);
+                var pointer = value(a, high, cache, depth + 1, monitor);
                 if (pointer != null && pointer != CYCLE && pointer.compressed && heapBase(op, b, 0)) {
                   result = pointer.at(pointer.displacement, false);
                   break;
                 }
-                pointer = value(b, high, cache, active, depth + 1, monitor);
+                pointer = value(b, high, cache, depth + 1, monitor);
                 if (pointer != null && pointer != CYCLE && pointer.compressed && heapBase(op, a, 0)) {
                   result = pointer.at(pointer.displacement, false);
                   break;
@@ -671,7 +673,7 @@ final class DartObjectUses {
               }
               if (a.isConstant() && op.getOpcode() == PcodeOp.INT_ADD) { var swap = a; a = b; b = swap; }
               if (b.isConstant()) {
-                var base = value(a, high, cache, active, depth + 1, monitor);
+                var base = value(a, high, cache, depth + 1, monitor);
                 if (base != null && base != CYCLE && !base.candidates.isEmpty()) {
                   long offset = b.getOffset();
                   if (op.getOpcode() == PcodeOp.INT_SUB) offset = -offset;
@@ -705,7 +707,7 @@ final class DartObjectUses {
                 var effect = high.getOpRef((int) op.getInput(1).getOffset());
                 if (effect != null && (effect.getOpcode() == PcodeOp.CALL || effect.getOpcode() == PcodeOp.CALLIND)
                     && DartThreadCalls.preservesSpilledObjectType(program, high.getFunction(), effect.getSeqnum().getTarget())) {
-                  var input = value(op.getInput(0), high, cache, active, depth + 1, monitor);
+                  var input = value(op.getInput(0), high, cache, depth + 1, monitor);
                   if (input != null && input != CYCLE
                       && (node.getSize() == op.getInput(0).getSize() || input.compressed)) result = input;
                 }
@@ -713,7 +715,7 @@ final class DartObjectUses {
             }
             case PcodeOp.MULTIEQUAL -> {
               for (var input : op.getInputs()) {
-                var incoming = value(input, high, cache, active, depth + 1, monitor);
+                var incoming = value(input, high, cache, depth + 1, monitor);
                 if (incoming == CYCLE) continue;
                 if (incoming == null) { result = null; break; }
                 result = result == null ? incoming : result.merge(incoming);
@@ -724,8 +726,8 @@ final class DartObjectUses {
         }
       }
     } finally {
-      active.remove(node);
-      if (!cache.cyclic && result != CYCLE) cache.put(node, result);
+      cache.active.remove(node);
+      if (!cache.cyclic && result != CYCLE) cache.objects.put(node, result);
     }
     return depth == 0 && result == CYCLE ? null : result;
   }

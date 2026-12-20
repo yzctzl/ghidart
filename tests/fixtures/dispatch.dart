@@ -31,6 +31,29 @@ Object localNested(bool choose, bool flag) {
   return holder.source.fetch(flag).text;
 }
 
+abstract class Factory {
+  Source create();
+}
+
+class First implements Factory {
+  const First();
+  @pragma('vm:never-inline')
+  Source create() => const One();
+}
+
+class Second implements Factory {
+  const Second();
+  @pragma('vm:never-inline')
+  Source create() => const Two();
+}
+
+@pragma('vm:never-inline')
+Object chained(bool choose, bool flag) {
+  final factory = choose ? const First() : const Second();
+  return factory.create().fetch(flag).text;
+}
+
 void main(List<String> args) {
+  print(chained(args.isEmpty, args.length > 1));
   print(localNested(args.isEmpty, args.length > 2));
 }

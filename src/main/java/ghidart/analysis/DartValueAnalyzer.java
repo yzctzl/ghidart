@@ -392,10 +392,10 @@ public final class DartValueAnalyzer {
           var high = result.getHighFunction();
           var dispatch = interactive
               ? new DartDispatchCalls(function, decompiler, timeoutSeconds, monitor) : null;
-          var pass = analyzeCalls(program, high, objects, tables, monitor);
+          var pass = analyzeCalls(program, high, objects, tables, dispatch, monitor);
           if (refineCalls && dispatch.recover(high, pass.values(), pass.facts().targets(), index, log)) {
             high = dispatch.reanalyze();
-            if (high != null) pass = analyzeCalls(program, high, objects, tables, monitor);
+            if (high != null) pass = analyzeCalls(program, high, objects, tables, dispatch, monitor);
             if (high == null || !dispatch.stable(pass.facts().targets())) {
               DartThreadCalls.clearDispatch(program, function);
               log.appendMsg(getName(), "Unstable dispatch inputs at " + function.getEntryPoint());
@@ -405,7 +405,7 @@ public final class DartValueAnalyzer {
           }
           var facts = pass.facts();
           monitor.setMessage(current + ": saving references and names");
-          var semantics = objects.collect(function, high, facts.targets(), dispatch, monitor);
+          var semantics = objects.collect(function, high, pass.objects(), monitor);
           var semanticLinks = new ArrayList<>(facts.links());
           for (var use : semantics.uses()) {
             semanticLinks.add(new Link(use.site(), use.declaration(), "declaration"));
@@ -456,14 +456,14 @@ public final class DartValueAnalyzer {
     return true;
   }
 
-  private record Pass(DartSsaValues values, Facts facts) {}
+  private record Pass(DartSsaValues values, DartObjectUses.Values objects, Facts facts) {}
 
   private static Pass analyzeCalls(Program program, HighFunction high, DartObjectUses objects,
-      DartDispatchTable tables, TaskMonitor monitor) throws CancelledException {
+      DartDispatchTable tables, DartDispatchCalls dispatch, TaskMonitor monitor) throws CancelledException {
     var function = high.getFunction();
     var values = new DartSsaValues(program, function, monitor, tables::dispatchTarget);
-    objects.bindClassIds(high, values, tables.classIdBits(), monitor);
-    return new Pass(values, collect(program, function, high, monitor, values));
+    var cache = objects.analyze(high, values, dispatch, tables.classIdBits(), monitor);
+    return new Pass(values, cache, collect(program, function, high, monitor, values));
   }
 
   private static Facts collect(Program program, Function function, HighFunction high,
@@ -500,12 +500,13 @@ public final class DartValueAnalyzer {
           }
         }
         case PcodeOp.CALL, PcodeOp.CALLIND -> {
+          var contract = callContract(program, op, values);
           for (int i = 0; i < op.getNumInputs(); i++) {
             var node = op.getInput(i);
             calls.add(new CallInput(site.toString(), i - 1, node.getSize(),
                 expression(program, node, 0), List.copyOf(sources(program, values, high,
                     node, java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()),
-                    new int[] {512})), tree(loads, node, 0, new int[] {256}), callContract(program, op, values)));
+                    new int[] {512})), tree(loads, node, 0, new int[] {256}), contract));
           }
           var instruction = program.getListing().getInstructionAt(site);
           if (instruction != null && instruction.getFlowType().isComputed()
@@ -517,12 +518,9 @@ public final class DartValueAnalyzer {
               uses.add(new Use(site.toString(), op.getSeqnum().getTime(),
                   "call-target", 0, target.getSize(), term.origin(), term.value()));
             }
-            if (knownFunctions(program, targets)) {
-              for (var term : targets) {
-                var to = program.getAddressFactory().getDefaultAddressSpace().getAddress(term.value());
-                links.add(new Link(site.toString(), to.toString(), "call"));
-                resolved.computeIfAbsent(site, key -> new LinkedHashSet<>()).add(to);
-              }
+            for (var to : values.knownFunctions(targets)) {
+              links.add(new Link(site.toString(), to.toString(), "call"));
+              resolved.computeIfAbsent(site, key -> new LinkedHashSet<>()).add(to);
             }
           }
           for (int i = 1; i < op.getNumInputs(); i++) {
@@ -655,14 +653,8 @@ public final class DartValueAnalyzer {
     // function's ordinary contract merely because a native XREF names it.
     var caller = program.getFunctionManager().getFunctionContaining(op.getSeqnum().getTarget());
     if (caller != null && DartRuntimeCalls.hasOverride(program, caller, op.getSeqnum().getTarget())) return null;
-    var targets = new LinkedHashSet<Address>();
-    if (op.getOpcode() == PcodeOp.CALL) targets.add(op.getInput(0).getAddress());
-    else {
-      var resolved = values.read(op.getInput(0));
-      if (!knownFunctions(program, resolved)) return null;
-      for (var value : resolved)
-        targets.add(program.getAddressFactory().getDefaultAddressSpace().getAddress(value.value()));
-    }
+    var targets = op.getOpcode() == PcodeOp.CALL ? Set.of(op.getInput(0).getAddress())
+        : values.knownFunctions(values.read(op.getInput(0)));
     if (targets.size() != 1) return null;
     var target = program.getFunctionManager().getFunctionAt(targets.iterator().next());
     return target != null && op.getNumInputs() == target.getParameterCount() + 1
@@ -846,17 +838,5 @@ public final class DartValueAnalyzer {
       candidates.add(new Link(op.getSeqnum().getTarget().toString(), address.toString(), kind));
     }
     links.addAll(candidates);
-  }
-
-  private static boolean knownFunctions(Program program, Set<Term> targets) {
-    if (targets.isEmpty()) return false;
-    for (var target : targets) {
-      if (target.origin() != null) return false;
-      Address address = program.getAddressFactory().getDefaultAddressSpace().getAddress(target.value());
-      var block = program.getMemory().getBlock(address);
-      if (!DartTarget.of(program).aligned(target.value()) || block == null || !block.isExecute()
-          || program.getFunctionManager().getFunctionAt(address) == null) return false;
-    }
-    return true;
   }
 }

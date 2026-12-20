@@ -171,7 +171,11 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 发现函数时，`DartSsaValues.jumpTargets` 只使用从机器码算出的有限目标。函数建好以后，值分析还能查 [DartDispatchTable](../src/main/java/ghidart/snapshot/DartDispatchTable.java)。先用调用者所属的 Code 选表，再看槽里的目标。同一个槽号在两个加载单元中可能指向不同函数，表选错了，连后面传播的返回值类型也会跟着错。脚本可以用 `DartProgramFacts.Index.read` 查同一张表。
 
-例如 `create(flag).fetch(arg).text`，如果 `create` 的两条分支分别从对象池取出 `One` 和 `Two`，我们就知道该用哪两个类 ID 查表。仅知道它们都实现了 `Source` 还不够，别的类也可以实现这个接口。先看 `DartObjectUses.returnedObject` 能否解释每一条返回路径，再看 `bindClassIds` 识别到的对象头读取。这里只给提取出的类 ID 赋值，对象头里其余的位仍然未知。后面的下标运算交给 `DartSsaValues`，所以编译器换了表里存放方法的位置，计算过程也会跟着变。
+看一下 [dispatch.dart](../tests/fixtures/dispatch.dart) 里的 `factory.create().fetch(flag).text`。单看声明，`create` 返回 `Source`，任何实现了这个接口的类都可能接收下一次调用。要知道这里实际会调用谁，可以从 `fetch` 往回看。它用来查表的类 ID 来自哪个对象？这个对象又是谁返回的？
+
+`DartSsaValues` 算到提取类 ID 的那条指令时，`DartObjectUses.classIds` 会检查读取的位置是不是对象头。这里的对象来自前一次间接调用，于是 `indirectResult` 先查出 `First.create` 和 `Second.create`，再检查两个方法的返回路径。它们分别从对象池取出 `One` 和 `Two`。有了这两个类 ID，沿原来的下标运算继续算，就能找到 `One.fetch` 和 `Two.fetch`。如果只能解释第一个工厂的返回值，两个工厂的交叉引用仍然成立，但不能断定后面只会调用 `One.fetch`。
+
+这里的两次调用都写在同一个函数里，查看候选方法时仍然只向下看一层。如果 `create` 本身是直接调用，入口已经确定，`DartObjectUses.returnedObject` 就可以直接读取它的返回摘要。两种情况都只给提取出的类 ID 赋值，对象头里其余的位仍然未知。
 
 有时候找到了两个 `fetch`，反编译窗口里却只看到一对空括号。比如 `holder.source.fetch(flag)`，两个实现都只检查 `flag`，根本用不到 `this`。单独反编译它们时，Ghidra 能看到的第一个参数在 `w2`。如果把它当成第一个位置参数，调用者就会把 `x1` 中的接收者错当成 `flag`。更麻烦的是，当调用者收到 `flag` 后直接传下去，漏掉这一次读取，连调用者自己的参数表里也看不到它了。
 

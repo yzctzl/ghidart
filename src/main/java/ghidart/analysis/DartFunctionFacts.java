@@ -273,13 +273,17 @@ final class DartFunctionFacts implements AutoCloseable {
         defined = value.getDef().getSeqnum().getTarget();
       }
       if (storage.isUnassignedStorage() || storage.size() != value.getSize()) return false;
+      int firstUse = defined == null ? 0 : (int) defined.subtract(function.getEntryPoint());
       for (var local : function.getLocalVariables()) {
-        if (local.getVariableStorage().equals(storage)) return false;
+        if (!local.getVariableStorage().equals(storage)) continue;
+        // Distinct calls reuse the result register. Only split locals we
+        // created in this pass, never an existing database variable.
+        if (!split || local.getFirstUseOffset() == firstUse
+            || names.stream().noneMatch(n -> n.symbol() == local.getSymbol().getID())) return false;
       }
       String name = preferred;
       for (int suffix = 1; program.getSymbolTable().getVariableSymbol(name, function) != null;
           suffix++) name = preferred + "_" + suffix;
-      int firstUse = defined == null ? 0 : (int) defined.subtract(function.getEntryPoint());
       var type = provedType != null ? provedType
           : variable.getDataType();
       if (type == null || type.getLength() != value.getSize()) {

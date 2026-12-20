@@ -60,7 +60,10 @@ final class DartDispatchCalls {
   }
 
   boolean accepts(Address site) {
-    return installed.containsKey(site) || !DartRuntimeCalls.hasOverride(program, caller, site);
+    var instruction = program.getListing().getInstructionAt(site);
+    return instruction != null && caller.getBody().contains(site)
+        && instruction.getFlowType().isComputed() && instruction.getFlowType().isCall()
+        && (installed.containsKey(site) || !DartRuntimeCalls.hasOverride(program, caller, site));
   }
 
   boolean stable(Map<Address, Set<Address>> targets) {

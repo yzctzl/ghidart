@@ -181,6 +181,19 @@ public class VerifyDartObjectChain extends GhidraScript {
     req(decompile(caller).contains("->child"), "native C lost the common field");
     analyze(caller);
     req(decompile(caller).contains("->child"), "repeat analysis lost the common field");
+    // Both targets return Owner. Its CID selects just the first method
+    // for the second call. Remove one return source and re-run in place.
+    var chain = fn(0x3300, "dispatch_twice", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "bl 0x2000", "mov x1,x0", "ldur x0,[x1,#-1]", "ubfx x0,x0,#12,#20",
+        "ldr x30,[x21,x0,LSL #3]", "blr x30", "mov x1,x0", "ldur x0,[x1,#-1]",
+        "ubfx x0,x0,#12,#20", "ldr x30,[x21,x0,LSL #3]", "blr x30",
+        "ldur x0,[x0,#7]", "ldp x29,x30,[x15],#16", "ret");
+    analyze(chain);
+    req(targets(chain) == 3 && decompile(chain).contains("->child"), "lost second dispatch");
+    DartObjectGraph.unlink(p, a(0x2200), record.add(64), RefType.READ);
+    analyze(chain);
+    req(targets(chain) == 2 && !decompile(chain).contains("->child"), "stale second dispatch");
+    DartObjectGraph.link(p, a(0x2200), record.add(64), RefType.READ);
     verifyNestedDispatch(record);
     verifyDispatchInputs(record);
     DartObjectGraph.unlink(p, a(0x2200), record.add(64), RefType.READ);

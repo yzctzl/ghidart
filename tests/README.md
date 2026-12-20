@@ -84,12 +84,13 @@ The runner reads the ELF or thin Mach-O header. Include both ARM64 and
 x64 images. On x64, run both Linux (full pointers) and Android (compressed
 pointers) with the same input kernel to exercise both field loads.
 
-Two implementations ignore their receiver and read the flag in the next
-register. The caller forwards that flag unchanged. Check that both targets
-are linked, the flag reaches the indirect call, and the returned object
-exposes its text field in native C. The script analyzes the caller twice,
-without first analyzing the implementations. A compiler which inlines or
-devirtualizes this call needs a new fixture to exercise the same behavior.
+In `localNested`, the receiver comes from a field. In `chained`, the
+receiver comes from one of two factory calls. Both callers must pass
+their second argument to `fetch`, even when the compiler spills it across
+`create`. The script checks each site's target set and the native C field
+access twice without analyzing the implementations first. Rebuild both
+fixtures from the current source if `chained` is missing. Inlining or
+devirtualization can remove the indirect calls this test needs.
 
 ### SDK and platform compatibility
 

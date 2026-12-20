@@ -1,5 +1,7 @@
 # Ghi-Dart：Ghidra 上的 Dart AOT 逆向插件的架构与实现
 
+[English](ARTICLE.md) · **简体中文**
+
 我们平时逆向普通 Android `so`，套路基本固定：搜字符串、看 XREF、进函数按 F5、顺着参数和结构体偏移往下读。但是如果拿这套习惯去看 Flutter 的 `libapp.so`，很可能走不下去了——文件里搜得到字符串，交叉引用却是空的；好不容易摸到业务函数，盯着反汇编看了半天，压根没见哪条指令碰过那个字符串地址；切到反编译窗口更头大，原本一个参数的函数冒出七八个 `param`，栈读写全是来路不明的指针加减，字段访问清一色是 `*(uint *)(x0 + 7)`。
 
 拿仓库测试样例 [tests/fixtures/main.dart](../tests/fixtures/main.dart) 里最简单的一行代码看一眼：

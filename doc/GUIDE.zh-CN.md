@@ -1,5 +1,7 @@
 # 在 Ghidra 里读一个 Dart 函数
 
+[English](GUIDE.md) · **简体中文**
+
 下面用[样例](../tests/fixtures/main.dart)中的 `use` 做个实验。它的源码只有一行。
 
 ```dart

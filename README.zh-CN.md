@@ -52,11 +52,12 @@ ARM64 机器码分析以 Dart 2.10 为目标起点，快照解析覆盖已适配
 
 ## 文档
 
-- [Dart AOT 分析的整体流程](doc/ANALYSIS.zh-CN.md)
-- [在 Ghidra 中追踪和验收一个函数](doc/GUIDE.zh-CN.md)
-- [快照解码与发布](doc/SNAPSHOT.zh-CN.md)
-- [源码地图](doc/SOURCE-MAP.zh-CN.md)
-- [b4a 接口](doc/B4A_INTERFACE.md) · 英文
+- [Dart AOT 分析的整体流程](doc/ANALYSIS.zh-CN.md)（[English](doc/ANALYSIS.md)）
+- [在 Ghidra 中追踪和验收一个函数](doc/GUIDE.zh-CN.md)（[English](doc/GUIDE.md)）
+- [快照解码与发布](doc/SNAPSHOT.zh-CN.md)（[English](doc/SNAPSHOT.md)）
+- [架构与实现深度解析](doc/ARTICLE.zh-CN.md)（[English](doc/ARTICLE.md)）
+- [源码地图](doc/SOURCE-MAP.zh-CN.md)（[English](doc/SOURCE-MAP.md)）
+- [b4a 接口约定](doc/B4A_INTERFACE.zh-CN.md)（[English](doc/B4A_INTERFACE.md)）
 
 ## 问题反馈
 

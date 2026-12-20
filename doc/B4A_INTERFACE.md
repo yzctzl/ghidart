@@ -1,5 +1,7 @@
 # b4a data format, version 1
 
+**English** · [简体中文](B4A_INTERFACE.zh-CN.md)
+
 `b4a.json` is the shared public output of `b4a.py`. Ghidra, IDA, Frida and other
 consumers use the same document. It contains both snapshot facts and available
 analysis results. It does not contain the original executable.

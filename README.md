@@ -94,15 +94,16 @@ Historical regression covers **42 ELF fixtures across 21 selected versions**;
 two Mach-O fixtures were validated previously. The selected native decompiler
 checks retain a known string-literal delivery gap. Not every SDK version or
 platform combination has been tested, including 3.14.2 Mach-O. See
-[what the tests check](doc/GUIDE.zh-CN.md#这几种验收分别能说明什么).
+[what the tests check](doc/GUIDE.md#what-each-verification-layer-proves).
 
 ## Documentation
 
-- [Dart AOT analysis overview](doc/ANALYSIS.zh-CN.md) · Chinese
-- [Guide to following and checking a function in Ghidra](doc/GUIDE.zh-CN.md) · Chinese
-- [Snapshot decoding and publication](doc/SNAPSHOT.zh-CN.md) · Chinese
-- [Source map](doc/SOURCE-MAP.zh-CN.md) · Chinese
-- [b4a interface](doc/B4A_INTERFACE.md) · English
+- [Dart AOT analysis overview](doc/ANALYSIS.md) ([简体中文](doc/ANALYSIS.zh-CN.md))
+- [Guide to following and checking a function in Ghidra](doc/GUIDE.md) ([简体中文](doc/GUIDE.zh-CN.md))
+- [Snapshot decoding and publication](doc/SNAPSHOT.md) ([简体中文](doc/SNAPSHOT.zh-CN.md))
+- [Architecture and implementation deep dive](doc/ARTICLE.md) ([简体中文](doc/ARTICLE.zh-CN.md))
+- [Source map](doc/SOURCE-MAP.md) ([简体中文](doc/SOURCE-MAP.zh-CN.md))
+- [b4a interface](doc/B4A_INTERFACE.md) ([简体中文](doc/B4A_INTERFACE.zh-CN.md))
 
 ## Report an issue
 

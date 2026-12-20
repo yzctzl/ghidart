@@ -34,7 +34,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 
-final class DartArm64Helpers implements DartThreadCalls.Helpers {
+public final class DartArm64Helpers implements DartThreadCalls.Helpers {
   private final Program program;
   private final TaskMonitor monitor;
   private final Map<Address, Contract> targets = new HashMap<>();
@@ -862,6 +862,22 @@ final class DartArm64Helpers implements DartThreadCalls.Helpers {
     // The official decoder omits the implicit x30 operand of the usual RET.
     return mnemonic(instruction, "ret")
         && (instruction.getNumOperands() == 0 || registerOperand(instruction, 0, program, "x30"));
+  }
+
+  /** Structurally prove ARM64 THR slot roles from machine code alone. */
+  public static String proveThreadRole(Instruction ins, long offset) {
+    if (ins == null || offset < 0 || !mnemonic(ins, "ldr")) return null;
+    var program = ins.getProgram();
+    var limit = ins.getRegister(0);
+    if (limit == null || limit.getMinimumByteSize() != 8) return null;
+    var compare = ins.getNext();
+    if (!mnemonic(compare, "cmp") || !compare.getAddress().equals(ins.getFallThrough())
+        || !registerOperand(compare, 0, program, "x15") || !limit.equals(compare.getRegister(1))) {
+      return null;
+    }
+    var branch = compare.getNext();
+    return mnemonic(branch, "b.ls") && branch.getAddress().equals(compare.getFallThrough())
+        ? "stack_limit" : null;
   }
 
   private static boolean mnemonic(Instruction instruction, String name) {

@@ -76,6 +76,8 @@ public class VerifyDartX64 extends GhidraScript {
         "THR stack limit and slow path must point back to their instructions");
     require(ghidart.listing.DartSlotViews.publishThreadAccesses(p, region, monitor) == 0,
         "duplicate THR references on reanalysis");
+    require(ghidart.listing.DartSlotViews.provedThreadOffset(p, "stack_limit") == 0x38,
+        "structural THR stack_limit role not proved");
     helperRoles();
     println("X64_PASS managed ABI, bounded CFG, PP literals, stack checks and SDK helper roles");
   }
@@ -218,14 +220,17 @@ public class VerifyDartX64 extends GhidraScript {
     require(uses.stream().noneMatch(u -> u.kind().equals("call-target") && u.origin() == null)
         && !indexed.getCalledFunctions(monitor).contains(mint), "false dispatch: " + uses);
 
-    // x64 StoreBarrier: MOV R11B,[RBX-1]; SHR R11D,2; AND R11D,[THR+0x38];
+    // x64 StoreBarrier: MOV R11B,[RBX-1]; SHR R11D,2; AND R11D,[THR+0x50];
     // TEST [RAX-1],R11B; JZ done; CALL wrapper. Stale upper bytes of R11 must
     // not survive as extraout_R11 or CONCAT71, and RDX must survive wrapper.
     discover(0x1580, "554889e55dc3");
     var storeBarrier = discover(0x1500,
-        "554889e548894317448a5bff41c1eb0245235e38448458ff7405e8610000004889d05dc3");
+        "554889e548894317448a5bff41c1eb0245235e50448458ff7405e8610000004889d05dc3");
     var badBarrier = discover(0x1540,
-        "554889e5448a5bff41c1eb0345235e38448458ff7405e8250000004889d05dc3");
+        "554889e5448a5bff41c1eb0345235e50448458ff7405e8250000004889d05dc3");
+    ghidart.listing.DartSlotViews.publishThreadAccesses(p, storeBarrier.getBody(), monitor);
+    require(ghidart.listing.DartSlotViews.provedThreadOffset(p, "write_barrier_mask") == 0x50,
+        "structural THR write_barrier_mask role not proved");
     var barrierSet = new AddressSet(storeBarrier.getBody());
     barrierSet.add(badBarrier.getBody());
     require(analyzer.added(p, barrierSet, monitor, log), log.toString());

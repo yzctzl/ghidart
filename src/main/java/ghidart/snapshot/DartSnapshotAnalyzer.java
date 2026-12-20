@@ -841,7 +841,10 @@ public final class DartSnapshotAnalyzer {
       Address address = anchor.add((long) type.refId * 8);
       detail(facts, address, "type", type);
       Integer classRef = objects.classRefByCid.get(objects.typeClassId(type));
-      if (classRef != null) reference(program, address, anchor.add((long) classRef * 8));
+      if (classRef != null) {
+        detail(facts, address, "typeClassRef", classRef);
+        reference(program, address, anchor.add((long) classRef * 8));
+      }
       for (int ref : type.refs) {
         if (ref > 0) reference(program, anchor.add((long) type.refId * 8), anchor.add((long) ref * 8));
       }

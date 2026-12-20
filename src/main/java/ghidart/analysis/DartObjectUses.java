@@ -316,7 +316,15 @@ final class DartObjectUses {
       common = common == null ? object : common.merge(object);
       if (common == null) return null;
     }
-    return common == null ? null : common.at(1, width == 4);
+    if (common != null) return common.at(1, width == 4);
+    if (base.compressed || base.candidates.isEmpty()) return null;
+    // Closed-world runtime field layout propagation: when every candidate
+    // shares one non-unboxed field whose declared Class is not implemented via
+    // `implements`, every non-null runtime value preserves that Class's prefix
+    // layout (exact=false so virtual dispatch is never narrowed falsely).
+    Address field = index.commonField(base.candidates, base.displacement, width);
+    Address declared = field == null ? null : index.fieldLayoutClass(field);
+    return declared == null ? null : new ObjectValue(Set.of(declared), 1, Set.of(), width == 4, false);
   }
 
   // A receiver can itself be the result of a previous dispatch. Resolve its
@@ -444,14 +452,14 @@ final class DartObjectUses {
         }
       }
     }
-    // Pool loads and PHIs can already have a proved Class without being an
-    // allocation or a field result. Deliver that fact to the native local as
-    // well: otherwise a returned const instance remains undefined8 forever.
+    // Pool loads, decompressed compressed-pointer adds, and PHIs can already
+    // have a proved Class without being an allocation or a field result.
     for (var it = high.getPcodeOps(); it.hasNext();) {
       monitor.checkCancelled();
       var op = it.next();
       if (!function.getBody().contains(op.getSeqnum().getTarget()) || op.getOutput() == null
-          || (op.getOpcode() != PcodeOp.LOAD && op.getOpcode() != PcodeOp.MULTIEQUAL)) continue;
+          || (op.getOpcode() != PcodeOp.LOAD && op.getOpcode() != PcodeOp.INT_ADD
+              && op.getOpcode() != PcodeOp.MULTIEQUAL)) continue;
       var object = value(op.getOutput(), high, values, 0, monitor);
       if (object != null && object != CYCLE && object.displacement == 1
           && !object.compressed && object.type() != null) {
@@ -494,7 +502,7 @@ final class DartObjectUses {
       boolean exact = true;
       // Native C often coalesces the receiver and result in the same
       // register. A call-site local can name just the new definition.
-      if (!entryReceiver && !DartFunctionFacts.indirectResult(node)) {
+      if (!entryReceiver && !DartFunctionFacts.canSplitTypedLocal(node)) {
         for (var instance : node.getHigh().getInstances()) {
           var incoming = value(instance, high, values, 0, monitor);
           if (incoming == null || incoming == CYCLE || incoming.compressed
@@ -551,12 +559,18 @@ final class DartObjectUses {
     }
     if (DartTarget.of(program) == DartTarget.X64) {
       // Assembler::DecompressPointer adds a Thread word directly to the
-      // proven compressed reference. A separate Thread read is insufficient.
-      if (op.getOpcode() != PcodeOp.LOAD || node.getSize() != 8
-          || !op.getSeqnum().getTarget().equals(add.getSeqnum().getTarget())) return false;
-      var ins = program.getListing().getInstructionAt(add.getSeqnum().getTarget());
-      return ins != null && "ADD".equals(ins.getMnemonicString())
-          && DartX64Helpers.threadOffset(ins, 1) >= 0;
+      // proven compressed reference, or reuses a loop-hoisted load from the
+      // structurally proved THR heap_base slot.
+      if (op.getOpcode() != PcodeOp.LOAD || node.getSize() != 8) return false;
+      var ins = program.getListing().getInstructionAt(op.getSeqnum().getTarget());
+      if (ins == null) return false;
+      if (op.getSeqnum().getTarget().equals(add.getSeqnum().getTarget())) {
+        return "ADD".equals(ins.getMnemonicString())
+            && DartX64Helpers.threadOffset(ins, 1) >= 0;
+      }
+      long heapBase = ghidart.listing.DartSlotViews.provedThreadOffset(program, "heap_base");
+      return heapBase >= 0 && "MOV".equals(ins.getMnemonicString())
+          && DartX64Helpers.threadOffset(ins, 1) == heapBase;
     }
     return DartSsaValues.isHeapBase(program, op);
   }

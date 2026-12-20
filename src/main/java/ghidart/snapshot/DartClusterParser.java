@@ -248,12 +248,14 @@ public final class DartClusterParser {
     public final int nameRefId;
     public final int libraryRefId;
     public final int superTypeRefId;
+    public final int interfacesRefId;
     public final int declarationTypeRefId;
     public final int allocationStubRefId;
     public final int classId;
     public final int instanceSizeInWords;
     public final int nextFieldOffInWords;
     public final int typeArgsOffInWords;
+    public final int stateBits;
     public final long unboxedFields;
 
     public ClassInfo(
@@ -261,22 +263,25 @@ public final class DartClusterParser {
         int nameRefId,
         int libraryRefId,
         int superTypeRefId,
+        int interfacesRefId,
         int declarationTypeRefId,
         int allocationStubRefId,
         int classId,
         int instanceSizeInWords,
         int nextFieldOffInWords,
-        int typeArgsOffInWords, long unboxedFields) {
+        int typeArgsOffInWords, int stateBits, long unboxedFields) {
       this.refId = refId;
       this.nameRefId = nameRefId;
       this.libraryRefId = libraryRefId;
       this.superTypeRefId = superTypeRefId;
+      this.interfacesRefId = interfacesRefId;
       this.declarationTypeRefId = declarationTypeRefId;
       this.allocationStubRefId = allocationStubRefId;
       this.classId = classId;
       this.instanceSizeInWords = instanceSizeInWords;
       this.nextFieldOffInWords = nextFieldOffInWords;
       this.typeArgsOffInWords = typeArgsOffInWords;
+      this.stateBits = stateBits;
       this.unboxedFields = unboxedFields;
     }
   }
@@ -2811,18 +2816,21 @@ public final class DartClusterParser {
       objects.add(new ObjectData(ref, cm.cid, refs,
           scalars.stream().mapToLong(Long::longValue).toArray(), -1, 0));
       namedOut.add(new NamedObject(cm.cid, ref, nameRef, -1, -1));
+      int interfacesRef = layout.interfaces() >= 0 && layout.interfaces() < refs.length
+          ? refs[layout.interfaces()] : -1;
       classesOut.add(
           new ClassInfo(
               ref,
               nameRef,
               libraryRef,
               refs[layout.superType()],
+              interfacesRef,
               declTypeRef,
               allocStubRef,
               classId,
               instanceSize,
               nextFieldOff,
-              typeArgsOff, unboxedFields));
+              typeArgsOff, stateBits, unboxedFields));
       ref++;
     }
   }

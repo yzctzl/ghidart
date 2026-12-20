@@ -77,6 +77,13 @@ public class VerifyDartCorpus extends GhidraScript {
       dc.dispose();
     }
     println(String.format(
+        "CORPUS_THR_ROLES stack_limit=%d write_barrier_mask=%d heap_base=%d dispatch_table=%d null_object=%d",
+        ghidart.listing.DartSlotViews.provedThreadOffset(currentProgram, "stack_limit"),
+        ghidart.listing.DartSlotViews.provedThreadOffset(currentProgram, "write_barrier_mask"),
+        ghidart.listing.DartSlotViews.provedThreadOffset(currentProgram, "heap_base"),
+        ghidart.listing.DartSlotViews.provedThreadOffset(currentProgram, "dispatch_table"),
+        ghidart.listing.DartSlotViews.provedThreadOffset(currentProgram, "null_object")));
+    println(String.format(
         "CORPUS_SUMMARY arch=%s fns=%d/%d fields=%d extraout=%d concat=%d rawPP=%d rawTHR=%d",
         currentProgram.getLanguageID(), analyzed, functions.size(),
         totalFields, totalExtraout, totalConcat, totalRawPp, totalRawThr));

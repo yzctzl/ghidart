@@ -232,8 +232,19 @@ final class DartFunctionFacts implements AutoCloseable {
     return owned.size();
   }
 
-  // A register local with firstUse at the call splits a merged HighVariable
-  // without changing the input or another use of the same result register.
+  // A register local with firstUse at its defining op splits a merged
+  // HighVariable without changing the input or another use of the same register.
+  static boolean canSplitTypedLocal(Varnode node) {
+    var op = node.getDef();
+    if (!node.isRegister() || node.getSize() != 8 || op == null
+        || node.getHigh() instanceof ghidra.program.model.pcode.HighParam
+        || node.getHigh() instanceof ghidra.program.model.pcode.HighGlobal) return false;
+    int code = op.getOpcode();
+    return code == ghidra.program.model.pcode.PcodeOp.CALLIND
+        || code == ghidra.program.model.pcode.PcodeOp.LOAD
+        || code == ghidra.program.model.pcode.PcodeOp.INT_ADD;
+  }
+
   static boolean indirectResult(Varnode node) {
     var op = node.getDef();
     return node.isRegister() && node.getSize() == 8 && op != null
@@ -251,7 +262,7 @@ final class DartFunctionFacts implements AutoCloseable {
     try {
       var variable = value.getHigh();
       if (variable == null) return false;
-      boolean split = provedType != null && indirectResult(value);
+      boolean split = provedType != null && canSplitTypedLocal(value);
       // Merged locals need a whole-variable type proof from DartObjectUses.
       // A single load-site name alone must never name unrelated SSA definitions.
       if (!split && variable.getInstances().length != 1

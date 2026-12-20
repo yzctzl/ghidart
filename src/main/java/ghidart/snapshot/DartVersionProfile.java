@@ -39,7 +39,10 @@ public final class DartVersionProfile {
   public final CodeFormat codeEncoding;
 
   /** Class::from()..to_snapshot(FullAOT), product layouts in SDK raw_object.h. */
-  public record ClassLayout(int library, int declarationType, int allocationStub, int superType) {}
+  public record ClassLayout(int library, int declarationType, int allocationStub, int superType) {
+    /** UntaggedClass always places interfaces, script, library contiguously. */
+    public int interfaces() { return library - 2; }
+  }
   public final ClassLayout classLayout;
 
   /** SDK InstructionsSection::HeaderSize rounds its five ARM64 words to this alignment. */

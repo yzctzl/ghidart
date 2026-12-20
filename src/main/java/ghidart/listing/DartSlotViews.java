@@ -119,6 +119,10 @@ public final class DartSlotViews {
         if (source == SourceType.IMPORTED) {
           if (!primary.getParentNamespace().getName().equals("Export")) owner = primary.getParentNamespace();
           primary.setNameAndNamespace(DartNamespaces.clean(name), owner, source);
+        } else if (primary.getSource() == SourceType.ANALYSIS
+            && !name.startsWith("offset_")
+            && primary.getName().equals("offset_" + Long.toHexString(address.getOffset()))) {
+          primary.setName(DartNamespaces.clean(name), source);
         } else if (primary.getParentNamespace().getName().equals("Export")) {
           primary.setNamespace(owner);
         }
@@ -249,20 +253,37 @@ public final class DartSlotViews {
     return List.copyOf(lines);
   }
 
+  /** Return the byte offset of a uniquely proved or imported THR slot role, or -1. */
+  public static long provedThreadOffset(Program program, String role) {
+    var block = program.getMemory().getBlock("DartSlots_THR");
+    if (block == null || role == null) return -1;
+    var table = program.getSymbolTable();
+    long found = -1;
+    for (var symbol : table.getSymbols(role)) {
+      if (!block.contains(symbol.getAddress())) continue;
+      long offset = symbol.getAddress().getOffset();
+      if (found >= 0 && found != offset) return -1;
+      found = offset;
+    }
+    return found;
+  }
+
   private record ThreadAccess(Address site, RefType type, int width) {}
 
   /** Observe fixed THR accesses without a snapshot layout or b4a export.
    * Only address arithmetic inside one decoded instruction is followed. Loads
    * are not evaluated, indexed addresses are unknown, and no field type/name is
-   * guessed. One-byte anchors avoid inventing field extents or overlapping a
-   * neighboring observed offset; the comment records actual access widths.
+   * guessed. Structural machine-code idioms may name uniquely proved roles
+   * (stack_limit, write_barrier_mask, heap_base, dispatch_table, null_object).
    */
   public static int publishThreadAccesses(Program program, AddressSetView region,
       TaskMonitor monitor) throws IOException, CancelledException {
     var thr = program.getRegister("THR");
     if (thr == null) return 0;
+    var target = ghidart.target.DartTarget.of(program);
     var root = new Varnode(thr.getAddress(), thr.getMinimumByteSize());
     var accesses = new LinkedHashMap<Long, List<ThreadAccess>>();
+    var roleCandidates = new LinkedHashMap<String, java.util.Set<Long>>();
     long length = 0;
     var instructions = program.getListing().getInstructions(region, true);
     monitor.initialize(region.getNumAddresses(), "Linking observed THR offsets");
@@ -281,6 +302,16 @@ public final class DartSlotViews {
             accesses.computeIfAbsent(offset, unused -> new ArrayList<>()).add(
                 new ThreadAccess(instruction.getAddress(),
                     opcode == PcodeOp.LOAD ? RefType.READ : RefType.WRITE, width));
+            if (opcode == PcodeOp.LOAD) {
+              String role = target == ghidart.target.DartTarget.X64
+                  ? ghidart.analysis.DartX64Helpers.proveThreadRole(instruction, offset)
+                  : target == ghidart.target.DartTarget.ARM64
+                      ? ghidart.analysis.DartArm64Helpers.proveThreadRole(instruction, offset)
+                      : null;
+              if (role != null) {
+                roleCandidates.computeIfAbsent(role, unused -> new java.util.HashSet<>()).add(offset);
+              }
+            }
             length = Math.max(length, offset + width);
           }
         }
@@ -307,21 +338,37 @@ public final class DartSlotViews {
     }
     monitor.setProgress(region.getNumAddresses());
     if (accesses.isEmpty()) return 0;
+    var provedRoles = new HashMap<Long, String>();
+    var conflictedOffsets = new java.util.HashSet<Long>();
+    for (var entry : roleCandidates.entrySet()) {
+      if (entry.getValue().size() != 1) continue;
+      long offset = entry.getValue().iterator().next();
+      if (provedRoles.containsKey(offset)) {
+        conflictedOffsets.add(offset);
+      } else {
+        provedRoles.put(offset, entry.getKey());
+      }
+    }
+    conflictedOffsets.forEach(provedRoles::remove);
     Address start = model(program, "THR", length, monitor);
     try {
       Namespace owner = exportedOwner(program, "DartThread");
       int references = 0;
       for (var entry : accesses.entrySet()) {
         monitor.checkCancelled();
-        Address target = start.add(entry.getKey());
+        Address slotTarget = start.add(entry.getKey());
         String widths = entry.getValue().stream().map(access -> access.width()).distinct().sorted()
             .map(Object::toString).collect(java.util.stream.Collectors.joining(", "));
-        slot(program, target, owner, "offset_" + Long.toHexString(entry.getKey()),
-            "Observed THR byte offset; access widths " + widths + ". Field layout unknown.", SourceType.ANALYSIS);
+        String role = provedRoles.get(entry.getKey());
+        String label = role != null ? role : "offset_" + Long.toHexString(entry.getKey());
+        String desc = role != null
+            ? "Structurally proved THR role (" + role + "); access widths " + widths + "."
+            : "Observed THR byte offset; access widths " + widths + ". Field layout unknown.";
+        slot(program, slotTarget, owner, label, desc, SourceType.ANALYSIS);
         for (var access : entry.getValue()) {
           var refs = program.getReferenceManager();
-          if (refs.getReference(access.site(), target, -1) != null) continue;
-          refs.addMemoryReference(access.site(), target, access.type(), SourceType.ANALYSIS, -1);
+          if (refs.getReference(access.site(), slotTarget, -1) != null) continue;
+          refs.addMemoryReference(access.site(), slotTarget, access.type(), SourceType.ANALYSIS, -1);
           references++;
         }
       }

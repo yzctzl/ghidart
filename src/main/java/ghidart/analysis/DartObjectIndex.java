@@ -36,6 +36,7 @@ final class DartObjectIndex {
   private final Map<Address, InstanceFact> instanceFacts = new HashMap<>();
   private final Map<Address, Address> strings = new HashMap<>();
   private final Map<Address, Address> exportedPoolClasses = new HashMap<>();
+  private final Map<Address, Address> fieldLayoutClasses = new HashMap<>();
   // A missing fixed count leaves the position of a stack receiver unknown.
   record Receiver(Address owner, Integer parameters, boolean stackOnly, int optional) {}
   // A stripped signature can lose the parameter count while the function
@@ -61,12 +62,15 @@ final class DartObjectIndex {
     monitor.setIndeterminate(true);
 
     var declarations = new HashMap<Address, JsonObject>();
+    var typeRecords = new HashMap<Address, JsonObject>();
     var codeEntries = new HashMap<Address, JsonObject>();
     var functionFacts = new HashMap<Address, JsonObject>();
 
     var tables = DartDispatchTable.read(program, monitor, (address, json) -> {
       if (json.contains("\"kind\":\"Class\"") || json.contains("\"kind\":\"Field\"")) {
         declarations.put(address, JsonParser.parseString(json).getAsJsonObject());
+      } else if (json.contains("\"typeClassRef\"")) {
+        typeRecords.put(address, JsonParser.parseString(json).getAsJsonObject());
       } else if (json.contains("\"functionInfo\"")) {
         functionFacts.put(address, JsonParser.parseString(json).getAsJsonObject());
       } else if (json.contains("\"kind\":\"Code\"")) {
@@ -81,13 +85,21 @@ final class DartObjectIndex {
     });
     if (facts == null) return new Metadata(index, tables);
 
-    // 1. Classes
+    // 1. Classes & closed-world implementation tracking (ImplementedBit + interfaces)
+    var hasStateBits = new HashSet<Address>();
+    var implemented = new HashSet<Address>();
     for (var entry : declarations.entrySet()) {
       monitor.checkCancelled();
       var json = entry.getValue();
       if (!json.get("kind").getAsString().equals("Class")) continue;
       var cls = json.getAsJsonObject("object");
       Address identity = entry.getKey();
+      if (cls.has("stateBits")) {
+        hasStateBits.add(identity);
+        // Dart VM Class::ImplementedBit (bit 1 of state_bits_): true iff any
+        // class implements this class via `implements` (breaking layout prefix).
+        if ((cls.get("stateBits").getAsInt() & 2) != 0) implemented.add(identity);
+      }
       if (!json.has("layout")) continue;
       var layout = json.getAsJsonObject("layout");
       int cid = cls.get("classId").getAsInt();
@@ -105,7 +117,51 @@ final class DartObjectIndex {
       if (cls.typePath != null) index.nativeClasses.put(cls.typePath, cls.identity);
     }
 
-    // 2. Fields
+    var typeClasses = new HashMap<Address, Address>();
+    for (var entry : typeRecords.entrySet()) {
+      monitor.checkCancelled();
+      var json = entry.getValue();
+      if (!json.has("type") || !json.has("typeClassRef")) continue;
+      int selfRef = json.getAsJsonObject("type").get("refId").getAsInt();
+      Address target = relative(entry.getKey(), json.get("typeClassRef").getAsInt(), selfRef);
+      if (index.classes.containsKey(target)) typeClasses.put(entry.getKey(), target);
+    }
+
+    // Defense-in-depth: also mark every class listed in any Class.interfaces
+    // array (and its superclasses) as implemented.
+    for (var entry : declarations.entrySet()) {
+      monitor.checkCancelled();
+      var json = entry.getValue();
+      if (!json.get("kind").getAsString().equals("Class")) continue;
+      var cls = json.getAsJsonObject("object");
+      if (!cls.has("interfacesRefId")) continue;
+      int ifacesRef = cls.get("interfacesRefId").getAsInt();
+      if (ifacesRef <= 0) continue;
+      Address ifacesAddr = relative(entry.getKey(), ifacesRef, cls.get("refId").getAsInt());
+      for (var edge : DartObjectGraph.from(program, ifacesAddr)) {
+        Address ifaceClass = typeClasses.get(edge.getToAddress());
+        var seen = new HashSet<Address>();
+        while (ifaceClass != null && seen.add(ifaceClass)) {
+          implemented.add(ifaceClass);
+          var info = index.classes.get(ifaceClass);
+          ifaceClass = info == null ? null : info.parent;
+        }
+      }
+    }
+
+    // Verify subclass prefix compatibility defensively.
+    for (var cls : index.classes.values()) {
+      var seen = new HashSet<Address>();
+      Address ancestor = cls.parent;
+      while (ancestor != null && seen.add(ancestor)) {
+        var parentInfo = index.classes.get(ancestor);
+        if (parentInfo == null) break;
+        if (cls.size < parentInfo.size) implemented.add(ancestor);
+        ancestor = parentInfo.parent;
+      }
+    }
+
+    // 2. Fields & sound closed-world declared field layout types
     for (var entry : declarations.entrySet()) {
       monitor.checkCancelled();
       var json = entry.getValue();
@@ -116,7 +172,22 @@ final class DartObjectIndex {
       Address owner = relative(entry.getKey(), field.get("ownerRefId").getAsInt(), field.get("refId").getAsInt());
       var cls = index.classes.get(owner);
       long offset = storage.get("offsetOrId").getAsLong();
-      if (cls != null && offset >= 8 && offset + cls.word <= cls.size) cls.fields.put(offset, entry.getKey());
+      if (cls != null && offset >= 8 && offset + cls.word <= cls.size) {
+        cls.fields.put(offset, entry.getKey());
+        long slot = offset / cls.word;
+        boolean unboxed = slot >= 0 && slot < 64 && ((cls.unboxed >>> slot) & 1L) != 0;
+        if (!unboxed && field.has("typeRefId") && field.get("typeRefId").getAsInt() > 0) {
+          Address typeAddr = relative(entry.getKey(), field.get("typeRefId").getAsInt(),
+              field.get("refId").getAsInt());
+          Address declared = typeClasses.get(typeAddr);
+          if (declared != null && hasStateBits.contains(declared) && !implemented.contains(declared)) {
+            var targetLayout = index.classes.get(declared);
+            if (targetLayout != null && targetLayout.size > 8 && targetLayout.typePath != null) {
+              index.fieldLayoutClasses.put(entry.getKey(), declared);
+            }
+          }
+        }
+      }
     }
 
     // 3. Instances (CID -> Class)
@@ -311,6 +382,7 @@ final class DartObjectIndex {
   Address instanceType(Address identity) { return instances.get(identity); }
   Address characters(Address identity) { return strings.get(identity); }
   boolean immutable(Address identity) { return immutableInstances.contains(identity); }
+  Address fieldLayoutClass(Address field) { return fieldLayoutClasses.get(field); }
 
   /** A merged receiver can identify a declaration only if all its candidate
    * classes agree, including the second word of an unboxed double-width field.

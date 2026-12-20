@@ -491,6 +491,71 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
     return found;
   }
 
+  /** Structurally prove a Dart Thread slot's role from a single machine-code
+   * idiom without relying on SDK offsets or snapshot metadata.
+   */
+  public static String proveThreadRole(Instruction ins, long offset) {
+    if (ins == null || offset < 0) return null;
+    var program = ins.getProgram();
+    if (is(ins, "AND") && threadOffset(ins, 1) == offset && barrierCheck(ins) != null) {
+      return "write_barrier_mask";
+    }
+    if (is(ins, "CMP") && threadOffset(ins, 1) == offset
+        && program.getRegister("RSP").equals(ins.getRegister(0))) {
+      var branch = ins.getNext();
+      if (is(branch, "JBE") && branch.getAddress().equals(ins.getFallThrough())
+          && branch.getFlows().length == 1 && branch.getFallThrough() != null) {
+        var slow = program.getListing().getInstructionAt(branch.getFlows()[0]);
+        if (is(slow, "CALL") && slow.getFlowType().isComputed() && threadOffset(slow, 0) >= 0) {
+          var back = slow.getNext();
+          if (is(back, "JMP") && back.getAddress().equals(slow.getFallThrough())
+              && branch.getFallThrough().equals(back.getAddress(0))) {
+            return "stack_limit";
+          }
+        }
+      }
+      return null;
+    }
+    if (is(ins, "ADD") && threadOffset(ins, 1) == offset) {
+      var dst = ins.getRegister(0);
+      var prev = ins.getPrevious();
+      if (dst != null && dst.getMinimumByteSize() == 8 && is(prev, "MOV")
+          && ins.getAddress().equals(prev.getFallThrough())) {
+        var low = prev.getRegister(0);
+        if (low != null && low.getMinimumByteSize() == 4
+            && dst.equals(low.getBaseRegister())
+            && prev.getRegister(1) == null && prev.getScalar(1) == null) {
+          return "heap_base";
+        }
+      }
+      return null;
+    }
+    if (is(ins, "MOV") && threadOffset(ins, 1) == offset) {
+      var dst = ins.getRegister(0);
+      var next = ins.getNext();
+      if (dst != null && next != null && next.getAddress().equals(ins.getFallThrough())) {
+        if (is(next, "CALL") && next.getFlowType().isComputed()) {
+          var ops = next.getOpObjects(0);
+          if ((ops.length == 3 || ops.length == 4) && dst.equals(ops[0])
+              && ops[1] instanceof Register && ops[2] instanceof Scalar s && s.getValue() == 8) {
+            return "dispatch_table";
+          }
+        }
+        var rax = program.getRegister("RAX");
+        var rbp = program.getRegister("RBP");
+        var rsp = program.getRegister("RSP");
+        var prev = ins.getPrevious();
+        if (rax.equals(dst) && is(prev, "SUB") && ins.getAddress().equals(prev.getFallThrough())
+            && rsp.equals(prev.getRegister(0)) && prev.getScalar(1) != null
+            && is(next, "MOV") && rax.equals(next.getRegister(1))
+            && Long.valueOf(-8L).equals(baseDisp(next, 0, rbp))) {
+          return "null_object";
+        }
+      }
+    }
+    return null;
+  }
+
   private static boolean is(Instruction ins, String mnemonic) {
     return ins != null && mnemonic.equals(ins.getMnemonicString());
   }

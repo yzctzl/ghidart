@@ -67,6 +67,56 @@ final class DartSnapshotTypes {
     int created = 0;
     int existing = 0;
     int skipped = 0;
+    var manager = program.getDataTypeManager();
+
+    // Closed-world implementation check (Class::ImplementedBit + Class.interfaces)
+    // for sound 64-bit shifted-pointer struct fields on uncompressed targets.
+    var implementedCids = new java.util.HashSet<Integer>();
+    if (word == 8) {
+      var byRef = new HashMap<Integer, DartClusterParser.ObjectData>();
+      for (var scope = objects; scope != null; scope = objects.header.isLoadingUnit ? scope.vm : null) {
+        scope.objects.forEach(byRef::putIfAbsent);
+      }
+      for (var cls : classes) {
+        if ((cls.stateBits & 2) != 0) implementedCids.add(cls.classId);
+        if (cls.interfacesRefId > 0) {
+          var arr = byRef.get(cls.interfacesRefId);
+          if (arr != null && arr.references() != null) {
+            for (int typeRef : arr.references()) {
+              var t = types.get(typeRef);
+              Integer cid = t == null ? null : objects.typeClassId(t);
+              var seen = new java.util.HashSet<Integer>();
+              while (cid != null && seen.add(cid)) {
+                implementedCids.add(cid);
+                var c = classesByCid.get(cid);
+                var st = c == null ? null : types.get(c.superTypeRefId);
+                cid = st == null ? null : objects.typeClassId(st);
+              }
+            }
+          }
+        }
+      }
+      for (var cls : classes) {
+        long size = (long) cls.instanceSizeInWords * word;
+        var seen = new java.util.HashSet<Integer>();
+        var st = types.get(cls.superTypeRefId);
+        Integer cid = st == null ? null : objects.typeClassId(st);
+        while (cid != null && seen.add(cid)) {
+          var parent = classesByCid.get(cid);
+          if (parent == null) break;
+          if (size < (long) parent.instanceSizeInWords * word) implementedCids.add(cid);
+          var pst = types.get(parent.superTypeRefId);
+          cid = pst == null ? null : objects.typeClassId(pst);
+        }
+      }
+    }
+
+    // Pass 1: publish class layout metadata and pre-create empty structs so
+    // forward/cyclic uncompressed 64-bit Tagged_<Class> field pointers resolve.
+    record PendingClass(DartClusterParser.ClassInfo cls, String name, long size, long end,
+        ghidra.program.model.address.Address identity, ghidra.program.model.data.Structure struct) {}
+    var pending = new java.util.ArrayList<PendingClass>();
+    var structByCid = new HashMap<Integer, DataType>();
     monitor.initialize(classes.size(), "Publishing Dart class layouts");
     for (var cls : classes) {
       monitor.checkCancelled();
@@ -102,10 +152,39 @@ final class DartSnapshotTypes {
           "word", word, "size", size, "parentRef", parentClass == null ? -1 : parentClass.refId,
           "typePath", path.getPath() + "/" + name)));
       facts.add(identity, json.toString());
-      var type = new StructureDataType(path, name, (int) size);
-      type.setDescription("Dart L2 " + snapshot.scope() + " Class ref #" + cls.refId
-          + "; untagged target layout, word=" + word
-          + ". Tagged values are not native pointers. Allocation padding is not a field.");
+      var old = manager.getDataType(path, name);
+      if (old != null) {
+        // Existing types may have user edits or attached references. Never
+        // replace them or create a stream of .conflict variants on rerun.
+        existing++;
+        if (old instanceof ghidra.program.model.data.Structure && size > 8) {
+          structByCid.put(cls.classId, old);
+        }
+        ghidart.importer.B4aFacts.annotateClass(program, identity, cls.classId);
+      } else {
+        var type = new StructureDataType(path, name, (int) size);
+        type.setDescription("Dart L2 " + snapshot.scope() + " Class ref #" + cls.refId
+            + "; untagged target layout, word=" + word
+            + ". Tagged values are not native pointers. Allocation padding is not a field.");
+        DataType resolved = manager.addDataType(type, null);
+        if (resolved instanceof ghidra.program.model.data.Structure resolvedStruct) {
+          pending.add(new PendingClass(cls, name, size, end, identity, resolvedStruct));
+          if (size > 8) structByCid.put(cls.classId, resolvedStruct);
+          created++;
+        } else {
+          existing++;
+          ghidart.importer.B4aFacts.annotateClass(program, identity, cls.classId);
+        }
+      }
+    }
+
+    // Pass 2: populate struct fields now that all target structs exist.
+    var pointerCache = new HashMap<Integer, DataType>();
+    for (var item : pending) {
+      monitor.checkCancelled();
+      var cls = item.cls();
+      var type = item.struct();
+      long end = item.end();
       type.replaceAtOffset(0, QWordDataType.dataType, 8, "tags", "Runtime object header; absent from serialized instance fields");
       // Instance layouts include inherited storage. Recover names through the
       // retained superclass Type, not by guessing owners from matching offsets.
@@ -133,24 +212,30 @@ final class DartSnapshotTypes {
             fieldName = clean + "_" + Integer.toHexString(offset);
           }
           description += "; Field ref #" + field.refId;
+          if (!unboxed && word == 8 && field.typeRefId > 0) {
+            var fieldType = types.get(field.typeRefId);
+            Integer targetCid = fieldType == null ? null : objects.typeClassId(fieldType);
+            if (targetCid != null && !implementedCids.contains(targetCid)
+                && structByCid.containsKey(targetCid)) {
+              DataType ptr = pointerCache.computeIfAbsent(targetCid, cid -> {
+                var targetStruct = structByCid.get(cid);
+                var candidate = new ghidra.program.model.data.PointerTypedef(
+                    "Tagged_" + targetStruct.getName(), targetStruct, 8, manager, 1L);
+                var prev = manager.getDataType(candidate.getCategoryPath(), candidate.getName());
+                if (prev != null) return prev.isEquivalent(candidate) ? prev : null;
+                return manager.addDataType(candidate, null);
+              });
+              if (ptr != null) storage = ptr;
+            }
+          }
         } else if (cls.typeArgsOffInWords == index) {
           fieldName = "type_arguments";
         }
         type.replaceAtOffset(offset, storage, word, fieldName, description);
       }
-      var manager = program.getDataTypeManager();
-      var old = manager.getDataType(path, name);
-      if (old != null) {
-        // Existing types may have user edits or attached references. Never
-        // replace them or create a stream of .conflict variants on rerun.
-        existing++;
-      } else {
-        manager.addDataType(type, null);
-        created++;
-      }
       // L3 can be imported before or after L2. Enrich this same Structure,
       // rather than making native tagged pointers use a parallel class model.
-      ghidart.importer.B4aFacts.annotateClass(program, identity, cls.classId);
+      ghidart.importer.B4aFacts.annotateClass(program, item.identity(), cls.classId);
     }
     log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + created
         + " target class layouts, " + existing + " existing layouts preserved, " + skipped

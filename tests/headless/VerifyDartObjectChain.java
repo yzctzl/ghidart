@@ -136,6 +136,7 @@ public class VerifyDartObjectChain extends GhidraScript {
       verifyRefreshScope(root, forward);
       verifyLateError(record.add(192));
       verifyTypeTest(record.add(216));
+      verifyRuntimeFieldTypes(record);
       println("DART_COMPRESSED_FIELD_PASS low32 store/read preserves compression; requires actual "
               + "HBS restoration");
       println("DART_OBJECT_CHAIN_PASS " + compiler + " allocation -> framed return summary -> field; store/read "
@@ -226,6 +227,41 @@ public class VerifyDartObjectChain extends GhidraScript {
     var code = decompile(caller);
     req(caller.getParameterCount() == 1 && !code.contains("extraout_")
         && code.contains("check_map(" + caller.getParameter(0).getName() + ")"), code);
+  }
+
+  // Closed-world !ImplementedBit propagates runtime field layout across hops,
+  // while ImplementedBit=1 (`implements`) must block layout propagation.
+  void verifyRuntimeFieldTypes(Address record) throws Exception {
+    var facts = p.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    var childLayout = new ghidra.program.model.data.StructureDataType("Child", 16);
+    childLayout.replaceAtOffset(8, ghidra.program.model.data.QWordDataType.dataType, 8, "val", null);
+    p.getDataTypeManager().addDataType(childLayout, null);
+    // refId 129 = Child class, 130 = Child.val field, 131 = Type(Child), 132 = Owner.typedChild field
+    facts.add(record.add(232),
+        "{\"kind\":\"Class\",\"name\":\"Child\",\"object\":{\"refId\":129,\"classId\":129,"
+        + "\"stateBits\":0,\"unboxedFields\":0},\"layout\":{\"word\":8,\"size\":16,\"parentRef\":0,\"typePath\":\"/Child\"}}");
+    facts.add(record.add(240),
+        "{\"kind\":\"Field\",\"name\":\"val\",\"object\":{\"refId\":130,\"ownerRefId\":129},"
+        + "\"storage\":{\"isStatic\":false,\"offsetOrId\":8}}");
+    facts.add(record.add(248),
+        "{\"type\":{\"refId\":131},\"typeClassRef\":129}");
+    facts.add(record.add(256),
+        "{\"kind\":\"Field\",\"name\":\"typedChild\",\"object\":{\"refId\":132,\"ownerRefId\":100,\"typeRefId\":131},"
+        + "\"storage\":{\"isStatic\":false,\"offsetOrId\":16}}");
+    var chain = fn(0x3800, "read_child_val", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "bl 0x1000", "ldur x0,[x0,#15]", "ldur x0,[x0,#7]", "ldp x29,x30,[x15],#16", "ret");
+    analyze(chain);
+    req(DartValueAnalyzer.objectUses(p, chain).stream().anyMatch(
+            x -> x.kind().equals("field-read") && x.site().equals("00003810")),
+        "unimplemented closed-world runtime field layout not propagated");
+    // Flip Child's ImplementedBit (bit 1 = 2): `implements` must block propagation.
+    facts.add(record.add(232),
+        "{\"kind\":\"Class\",\"name\":\"Child\",\"object\":{\"refId\":129,\"classId\":129,"
+        + "\"stateBits\":2,\"unboxedFields\":0},\"layout\":{\"word\":8,\"size\":16,\"parentRef\":0,\"typePath\":\"/Child\"}}");
+    analyze(chain);
+    req(DartValueAnalyzer.objectUses(p, chain).stream().noneMatch(
+            x -> x.kind().equals("field-read") && x.site().equals("00003810")),
+        "implemented class falsely propagated runtime field layout");
   }
 
   void verifyLateError(Address record) throws Exception {

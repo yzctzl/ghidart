@@ -536,6 +536,11 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
   public static String proveThreadRole(Instruction ins, long offset) {
     if (ins == null || offset < 0) return null;
     var program = ins.getProgram();
+    if (is(ins, "CALL") && ins.getFlowType().isComputed() && threadOffset(ins, 0) == offset) {
+      if (isStackOverflowCall(ins)) return "stack_overflow_stub";
+      if (isWriteBarrierWrapperCall(ins)) return "write_barrier_entry";
+      return null;
+    }
     if (is(ins, "AND") && threadOffset(ins, 1) == offset && barrierCheck(ins) != null) {
       return "write_barrier_mask";
     }
@@ -556,6 +561,7 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
         }
         return null;
       }
+      if (isBumpEndCompare(ins, offset)) return "end";
       return isSentinelCompare(ins) ? "sentinel" : null;
     }
     if (is(ins, "ADD") && threadOffset(ins, 1) == offset) {
@@ -576,6 +582,7 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
       var dst = ins.getRegister(0);
       var next = ins.getNext();
       if (dst != null && next != null && next.getAddress().equals(ins.getFallThrough())) {
+        if (isBumpTopLoad(ins, offset)) return "top";
         if (is(next, "CALL") && next.getFlowType().isComputed()) {
           var ops = next.getOpObjects(0);
           if ((ops.length == 3 || ops.length == 4) && dst.equals(ops[0])
@@ -618,6 +625,89 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
             && Long.valueOf(-8L).equals(baseDisp(next, 0, rbp))) {
           return "null_object";
         }
+      }
+    }
+    return null;
+  }
+
+  private static boolean isStackOverflowCall(Instruction call) {
+    var program = call.getProgram();
+    var resume = call.getNext();
+    if (!is(resume, "JMP") || !resume.getAddress().equals(call.getFallThrough())
+        || resume.getFlows().length != 1) return false;
+    var refs = program.getReferenceManager().getReferencesTo(call.getAddress());
+    if (!refs.hasNext() || call.getFallFrom() != null) return false;
+    var listing = program.getListing();
+    var branch = listing.getInstructionAt(refs.next().getFromAddress());
+    if (refs.hasNext() || !is(branch, "JBE")
+        || !resume.getFlows()[0].equals(branch.getFallThrough())) return false;
+    var cmp = branch.getPrevious();
+    return is(cmp, "CMP") && branch.getAddress().equals(cmp.getFallThrough())
+        && program.getRegister("RSP").equals(cmp.getRegister(0))
+        && threadOffset(cmp, 1) >= 0;
+  }
+
+  private static boolean isWriteBarrierWrapperCall(Instruction call) {
+    var mov = call.getPrevious();
+    var push = mov == null ? null : mov.getPrevious();
+    var pop = call.getNext();
+    var ret = pop == null ? null : pop.getNext();
+    if (push == null || pop == null || ret == null) return false;
+    if (!call.getAddress().equals(mov.getFallThrough())
+        || !mov.getAddress().equals(push.getFallThrough())
+        || !pop.getAddress().equals(call.getFallThrough())
+        || !ret.getAddress().equals(pop.getFallThrough())) return false;
+    Register obj = is(push, "PUSH") ? push.getRegister(0) : null;
+    return obj != null && obj.getMinimumByteSize() == 8
+        && is(mov, "MOV") && obj.equals(mov.getRegister(0))
+        && mov.getRegister(1) != null && mov.getRegister(1).getMinimumByteSize() == 8
+        && is(pop, "POP") && obj.equals(pop.getRegister(0))
+        && is(ret, "RET");
+  }
+
+  /** TryAllocate bump-pointer fast path:
+   * MOV base, [THR+top]; ADD/LEA next, base; CMP next, [THR+end]; JNC/JAE slow; MOV [THR+top], next.
+   */
+  private static boolean isBumpTopLoad(Instruction mov, long topOffset) {
+    Register base = mov.getRegister(0);
+    if (base == null || base.getMinimumByteSize() != 8) return false;
+    var adv = mov.getNext();
+    if (adv == null || !adv.getAddress().equals(mov.getFallThrough())) return false;
+    Register nextReg = bumpAdvance(adv, base);
+    if (nextReg == null) return false;
+    var cmp = adv.getNext();
+    if (!is(cmp, "CMP") || !cmp.getAddress().equals(adv.getFallThrough())
+        || !nextReg.equals(cmp.getRegister(0)) || threadOffset(cmp, 1) < 0
+        || threadOffset(cmp, 1) == topOffset) return false;
+    var jcc = cmp.getNext();
+    if (jcc == null || !jcc.getAddress().equals(cmp.getFallThrough())
+        || (!is(jcc, "JNC") && !is(jcc, "JAE")) || jcc.getFallThrough() == null) return false;
+    var store = jcc.getNext();
+    return is(store, "MOV") && store.getAddress().equals(jcc.getFallThrough())
+        && threadOffset(store, 0) == topOffset && nextReg.equals(store.getRegister(1));
+  }
+
+  private static boolean isBumpEndCompare(Instruction cmp, long endOffset) {
+    Register nextReg = cmp.getRegister(0);
+    if (nextReg == null || nextReg.getMinimumByteSize() != 8) return false;
+    var adv = cmp.getPrevious();
+    var load = adv == null ? null : adv.getPrevious();
+    if (load == null || !cmp.getAddress().equals(adv.getFallThrough())
+        || !adv.getAddress().equals(load.getFallThrough())) return false;
+    long topOffset = is(load, "MOV") ? threadOffset(load, 1) : -1;
+    if (topOffset < 0 || topOffset == endOffset) return false;
+    return isBumpTopLoad(load, topOffset);
+  }
+
+  private static Register bumpAdvance(Instruction ins, Register base) {
+    Register dst = ins.getRegister(0);
+    if (dst == null || dst.getMinimumByteSize() != 8) return null;
+    if (is(ins, "ADD")) {
+      if (base.equals(dst) && (ins.getScalar(1) != null || ins.getRegister(1) != null)) return dst;
+      if (base.equals(ins.getRegister(1))) return dst;
+    } else if (is(ins, "LEA")) {
+      for (var obj : ins.getOpObjects(1)) {
+        if (base.equals(obj)) return dst;
       }
     }
     return null;

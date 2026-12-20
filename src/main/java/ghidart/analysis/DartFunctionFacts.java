@@ -334,4 +334,32 @@ final class DartFunctionFacts implements AutoCloseable {
     }
   }
 
+  /** Type an ambient pinned Dart register (such as THR or GDT) locally when
+   * referenced as an input in {@code high}, without touching user definitions.
+   */
+  boolean typeAmbientRegister(ghidra.program.model.pcode.HighFunction high,
+      ghidra.program.model.lang.Register register, ghidra.program.model.data.DataType type) {
+    if (high == null || register == null || type == null || type.getLength() != register.getMinimumByteSize()) {
+      return false;
+    }
+    boolean referenced = false;
+    for (var it = high.getPcodeOps(); it.hasNext() && !referenced;) {
+      var op = it.next();
+      for (var input : op.getInputs()) {
+        if (input.isInput() && input.getSize() == register.getMinimumByteSize()
+            && input.getAddress().equals(register.getAddress())) {
+          referenced = true;
+          break;
+        }
+      }
+    }
+    if (!referenced) return false;
+    var local = ghidart.listing.DartSlotViews.attachAmbientRegister(program, function, register, type);
+    if (local == null) return false;
+    names.add(new Named(local.getSymbol().getID(), local.getName(),
+        program.getDataTypeManager().getID(local.getDataType()), 0, 0,
+        local.getVariableStorage().getSerializationString()));
+    return true;
+  }
+
 }

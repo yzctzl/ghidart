@@ -80,6 +80,23 @@ public class VerifyDartX64 extends GhidraScript {
         "duplicate THR references on reanalysis");
     require(ghidart.listing.DartSlotViews.provedThreadOffset(p, "stack_limit") == 0x38,
         "structural THR stack_limit role not proved");
+    require(ghidart.listing.DartSlotViews.provedThreadOffset(p, "stack_overflow_stub") == 0x240,
+        "structural THR stack_overflow_stub role not proved");
+    require(ghidart.listing.DartSlotViews.threadPointerType(p) != null,
+        "/Dart/DartThread structure must be published from proved roles");
+    // Auto-analysis publishThreadAccesses alone must already type THR as DartThread*.
+    var autoGuardC = decompile(p.getFunctionManager().getFunctionAt(toAddr(0x1101)));
+    require(autoGuardC.contains("THR->stack_limit") && autoGuardC.contains("THR->stack_overflow_stub")
+        && !autoGuardC.contains("extraout_") && !autoGuardC.contains("unaff_"),
+        "Auto-analysis DartThread typing did not render proved THR fields: " + autoGuardC);
+    // Running DartValueAnalyzer afterwards must stay idempotent and preserve DartThread*.
+    var thrLog = new MessageLog();
+    require(new DartValueAnalyzer().added(p, new AddressSet(toAddr(0x1101)), monitor, thrLog),
+        thrLog.toString());
+    var guardC = decompile(p.getFunctionManager().getFunctionAt(toAddr(0x1101)));
+    require(guardC.contains("THR->stack_limit") && guardC.contains("THR->stack_overflow_stub")
+        && !guardC.contains("extraout_") && !guardC.contains("unaff_"),
+        "DartValueAnalyzer did not preserve DartThread typing: " + guardC);
     helperRoles();
     println("X64_PASS managed ABI, bounded CFG, PP literals, stack checks and SDK helper roles");
   }

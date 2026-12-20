@@ -877,11 +877,21 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
 
   /** Structurally prove ARM64 THR slot roles from machine code alone. */
   public static String proveThreadRole(Instruction ins, long offset) {
-    if (ins == null || offset < 0 || !mnemonic(ins, "ldr")) return null;
+    if (ins == null || offset < 0) return null;
     var program = ins.getProgram();
+    if (mnemonic(ins, "ldp")) {
+      return proveArm64BumpPair(program, ins, offset);
+    }
+    if (!mnemonic(ins, "ldr")) return null;
     var dst = ins.getRegister(0);
     if (dst == null) return null;
     var next = ins.getNext();
+    if (program.getRegister("LR").equals(dst) && mnemonic(next, "blr")
+        && next.getAddress().equals(ins.getFallThrough())
+        && program.getRegister("LR").equals(next.getRegister(0))) {
+      if (isArm64StackOverflowLoad(program, ins, next)) return "stack_overflow_stub";
+      if (isArm64WriteBarrierWrapperLoad(program, ins, next)) return "write_barrier_entry";
+    }
     if (dst.getMinimumByteSize() == 8 && mnemonic(next, "cmp")
         && next.getAddress().equals(ins.getFallThrough())
         && registerOperand(next, 0, program, "x15") && dst.equals(next.getRegister(1))) {
@@ -920,6 +930,86 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
       }
     }
     return null;
+  }
+
+  private static boolean isArm64StackOverflowLoad(Program program, Instruction ldr, Instruction blr) {
+    var cont = blr.getNext();
+    if (!mnemonic(cont, "b") || !cont.getAddress().equals(blr.getFallThrough())
+        || cont.getFlows().length != 1) return false;
+    Address resume = cont.getFlows()[0];
+    var refs = program.getReferenceManager().getReferencesTo(ldr.getAddress());
+    if (!refs.hasNext() || ldr.getFallFrom() != null) return false;
+    var listing = program.getListing();
+    var branch = listing.getInstructionAt(refs.next().getFromAddress());
+    if (refs.hasNext() || !mnemonic(branch, "b.ls")
+        || !resume.equals(branch.getFallThrough())) return false;
+    var cmp = branch.getPrevious();
+    var limLoad = cmp == null ? null : cmp.getPrevious();
+    if (!contiguous(limLoad, cmp, branch) || !mnemonic(cmp, "cmp")
+        || !registerOperand(cmp, 0, program, "x15")) return false;
+    var lim = cmp.getRegister(1);
+    return lim != null && lim.equals(limLoad.getRegister(0))
+        && DartRuntimeCalls.threadLoad(program, List.of(limLoad), lim.getName()) != null;
+  }
+
+  private static boolean isArm64WriteBarrierWrapperLoad(Program program, Instruction ldr, Instruction blr) {
+    var lr = program.getRegister("LR");
+    var mov = ldr.getPrevious();
+    if (!contiguous(mov, ldr, blr) || !mnemonic(mov, "mov")) return false;
+    Register obj = mov.getRegister(0);
+    Register src = mov.getRegister(1);
+    if (obj == null || src == null || obj.getMinimumByteSize() != 8 || src.getMinimumByteSize() != 8) {
+      return false;
+    }
+    var save1 = mov.getPrevious();
+    if (save1 == null || !contiguous(save1, mov)) return false;
+    boolean paired;
+    if (stackSave(program, save1, List.of(obj), true)) {
+      var save0 = save1.getPrevious();
+      if (!contiguous(save0, save1) || !stackSave(program, save0, List.of(lr), true)) return false;
+      paired = false;
+    } else if (stackSave(program, save1, List.of(obj, lr), true)) {
+      paired = true;
+    } else {
+      return false;
+    }
+    var rest0 = blr.getNext();
+    if (paired) {
+      var ret = rest0 == null ? null : rest0.getNext();
+      return contiguous(blr, rest0, ret)
+          && stackSave(program, rest0, List.of(obj, lr), false) && returnsToLr(program, ret);
+    }
+    var rest1 = rest0 == null ? null : rest0.getNext();
+    var ret = rest1 == null ? null : rest1.getNext();
+    return contiguous(blr, rest0, rest1, ret)
+        && stackSave(program, rest0, List.of(obj), false)
+        && stackSave(program, rest1, List.of(lr), false)
+        && returnsToLr(program, ret);
+  }
+
+  private static String proveArm64BumpPair(Program program, Instruction ldp, long offset) {
+    if (!program.getRegister("THR").equals(memoryBase(ldp, 2))) return null;
+    Long baseOff = displacement(ldp, 2);
+    if (baseOff == null || baseOff < 0 || (offset != baseOff && offset != baseOff + 8)) return null;
+    Register top = ldp.getRegister(0);
+    Register limit = ldp.getRegister(1);
+    if (top == null || limit == null || top.getMinimumByteSize() != 8 || limit.getMinimumByteSize() != 8) {
+      return null;
+    }
+    var adv = ldp.getNext();
+    var cmp = adv == null ? null : adv.getNext();
+    var br = cmp == null ? null : cmp.getNext();
+    var store = br == null ? null : br.getNext();
+    if (!contiguous(ldp, adv, cmp, br, store)) return null;
+    if (!mnemonic(adv, "add") || adv.getRegister(0) == null || !top.equals(adv.getRegister(1))) return null;
+    Register next = adv.getRegister(0);
+    if (!mnemonic(cmp, "cmp") || !limit.equals(cmp.getRegister(0)) || !next.equals(cmp.getRegister(1))) {
+      return null;
+    }
+    if (!mnemonic(br, "b.ls") || !mnemonic(store, "str") || !next.equals(store.getRegister(0))
+        || !program.getRegister("THR").equals(memoryBase(store, 1))
+        || !baseOff.equals(displacement(store, 1))) return null;
+    return offset == baseOff ? "top" : "end";
   }
 
   private static boolean isSentinelLoad(Program program, Instruction ldr) {

@@ -340,6 +340,8 @@ public final class DartValueAnalyzer {
         .getDependencyGraph(monitor);
     monitor.initialize(total);
     monitor.setIndeterminate(false);
+    var thrReg = program.getRegister("THR");
+    var thrType = ghidart.listing.DartSlotViews.threadPointerType(program);
     long visited = 0;
     while (!selected.isEmpty()) {
       monitor.checkCancelled();
@@ -409,6 +411,9 @@ public final class DartValueAnalyzer {
         try (var writer = new DartFunctionFacts(program, function)) {
           links += writer.link(semanticLinks);
           semantics.publishNames(writer, high);
+          if (thrType != null) {
+            writer.typeAmbientRegister(high, thrReg, thrType);
+          }
           nativeTypes += DartTypeContracts.apply(function, high, semantics.types());
           objectUses += semantics.uses().size();
           if (nameHeapBases) nameHeapBases(program, function, high, writer, monitor);

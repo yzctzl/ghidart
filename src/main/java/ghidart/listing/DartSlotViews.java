@@ -353,6 +353,8 @@ public final class DartSlotViews {
     Address start = model(program, "THR", length, monitor);
     try {
       Namespace owner = exportedOwner(program, "DartThread");
+      var fm = program.getFunctionManager();
+      var touchedFunctions = new java.util.LinkedHashSet<ghidra.program.model.listing.Function>();
       int references = 0;
       for (var entry : accesses.entrySet()) {
         monitor.checkCancelled();
@@ -369,12 +371,124 @@ public final class DartSlotViews {
           if (linkSlotReference(program, access.site(), slotTarget, access.type(), "THR")) {
             references++;
           }
+          var function = fm.getFunctionContaining(access.site());
+          if (function != null) touchedFunctions.add(function);
+        }
+      }
+      publishThreadStruct(program);
+      var thrType = threadPointerType(program);
+      if (thrType != null) {
+        for (var function : touchedFunctions) {
+          monitor.checkCancelled();
+          attachAmbientRegister(program, function, thr, thrType);
         }
       }
       return references;
     } catch (Exception e) {
       if (e instanceof CancelledException cancelled) throw cancelled;
       throw new IOException("Cannot publish observed THR offsets", e);
+    }
+  }
+
+  private static final List<String> PROVED_THREAD_ROLES = List.of(
+      "stack_limit", "write_barrier_mask", "heap_base", "dispatch_table",
+      "field_table_values", "shared_field_table_values", "null_object", "sentinel",
+      "top", "end", "stack_overflow_stub", "write_barrier_entry");
+
+  /** Publish a sparse /Dart/DartThread structure containing ONLY uniquely proved
+   * THR roles from DartSlots_THR. Unproved offsets remain undefined padding.
+   */
+  public static void publishThreadStruct(Program program) {
+    var proved = new LinkedHashMap<String, Long>();
+    for (String role : PROVED_THREAD_ROLES) {
+      long offset = provedThreadOffset(program, role);
+      if (offset >= 0 && offset <= 0x40000) proved.put(role, offset);
+    }
+    if (proved.isEmpty()) return;
+    var dtm = program.getDataTypeManager();
+    var category = new ghidra.program.model.data.CategoryPath("/Dart");
+    var tagged = dtm.getDataType(category, "DartTagged64");
+    if (tagged == null || tagged.getLength() != 8) {
+      tagged = ghidra.program.model.data.UnsignedLongLongDataType.dataType;
+    }
+    var voidFn = new ghidra.program.model.data.FunctionDefinitionDataType(category, "dart_void_fn", dtm);
+    voidFn.setReturnType(ghidra.program.model.data.VoidDataType.dataType);
+    var resolvedVoidFn = dtm.addDataType(voidFn, ghidra.program.model.data.DataTypeConflictHandler.REPLACE_HANDLER);
+    var dispatchPtr = dispatchTablePointerType(program);
+
+    int size = 0;
+    for (var entry : proved.entrySet()) {
+      int width = "write_barrier_mask".equals(entry.getKey()) ? 4 : 8;
+      size = Math.max(size, (int) entry.getValue().longValue() + width);
+    }
+    size = (size + 7) & ~7;
+    var struct = new ghidra.program.model.data.StructureDataType(category, "DartThread", size, dtm);
+    struct.setDescription("Structurally proved Dart Thread fields only; unproved offsets stay undefined.");
+    for (var entry : proved.entrySet()) {
+      String role = entry.getKey();
+      int off = entry.getValue().intValue();
+      ghidra.program.model.data.DataType fieldType = switch (role) {
+        case "stack_limit", "top", "end" -> ghidra.program.model.data.PointerDataType.dataType;
+        case "write_barrier_mask" -> ghidra.program.model.data.UnsignedIntegerDataType.dataType;
+        case "heap_base" -> ghidra.program.model.data.UnsignedLongLongDataType.dataType;
+        case "dispatch_table" -> dispatchPtr;
+        case "field_table_values", "shared_field_table_values" ->
+            new ghidra.program.model.data.PointerDataType(tagged, dtm);
+        case "null_object", "sentinel" -> tagged;
+        case "stack_overflow_stub", "write_barrier_entry" ->
+            new ghidra.program.model.data.PointerDataType(resolvedVoidFn, dtm);
+        default -> ghidra.program.model.data.UnsignedLongLongDataType.dataType;
+      };
+      struct.replaceAtOffset(off, fieldType, fieldType.getLength(), role, "Structurally proved THR role");
+    }
+    dtm.addDataType(struct, ghidra.program.model.data.DataTypeConflictHandler.REPLACE_HANDLER);
+  }
+
+  /** Return DartThread* when /Dart/DartThread has at least one proved field. */
+  public static ghidra.program.model.data.DataType threadPointerType(Program program) {
+    var dtm = program.getDataTypeManager();
+    var type = dtm.getDataType(new ghidra.program.model.data.CategoryPath("/Dart"), "DartThread");
+    if (!(type instanceof ghidra.program.model.data.Structure struct) || struct.getNumDefinedComponents() == 0) {
+      return null;
+    }
+    return new ghidra.program.model.data.PointerDataType(struct, dtm);
+  }
+
+  /** Return dart_dispatch_fn** for typing ARM64 GDT and x64 THR->dispatch_table. */
+  public static ghidra.program.model.data.DataType dispatchTablePointerType(Program program) {
+    var dtm = program.getDataTypeManager();
+    var category = new ghidra.program.model.data.CategoryPath("/Dart");
+    var resolved = dtm.getDataType(category, "dart_dispatch_fn");
+    if (resolved == null) {
+      var fn = new ghidra.program.model.data.FunctionDefinitionDataType(category, "dart_dispatch_fn", dtm);
+      fn.setReturnType(ghidra.program.model.data.UnsignedLongLongDataType.dataType);
+      resolved = dtm.addDataType(fn, ghidra.program.model.data.DataTypeConflictHandler.REPLACE_HANDLER);
+    }
+    var fnPtr = new ghidra.program.model.data.PointerDataType(resolved, dtm);
+    return new ghidra.program.model.data.PointerDataType(fnPtr, dtm);
+  }
+
+  /** Attach an analysis-owned local type for an ambient pinned Dart register
+   * (such as THR or GDT) without colliding with existing or user-defined variables.
+   */
+  public static ghidra.program.model.listing.Variable attachAmbientRegister(Program program,
+      ghidra.program.model.listing.Function function, ghidra.program.model.lang.Register register,
+      ghidra.program.model.data.DataType type) {
+    if (program == null || function == null || register == null || type == null
+        || type.getLength() != register.getMinimumByteSize()) {
+      return null;
+    }
+    try {
+      var storage = new ghidra.program.model.listing.VariableStorage(program, register);
+      for (var existing : function.getAllVariables()) {
+        if (existing.getVariableStorage().equals(storage)
+            || existing.getName().equals(register.getName())) return null;
+      }
+      return function.addLocalVariable(
+          new ghidra.program.model.listing.LocalVariableImpl(register.getName(), 0, type, storage, program),
+          SourceType.ANALYSIS);
+    } catch (ghidra.util.exception.InvalidInputException | ghidra.util.exception.DuplicateNameException e) {
+      return null;
     }
   }
 

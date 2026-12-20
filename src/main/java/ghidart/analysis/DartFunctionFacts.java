@@ -41,6 +41,7 @@ final class DartFunctionFacts implements AutoCloseable {
   private final Function function;
   private final List<Link> owned = new ArrayList<>();
   private final List<Named> names = new ArrayList<>();
+  private boolean callOverrideInstalled;
   private boolean published;
 
   DartFunctionFacts(Program program, Function function) {
@@ -200,6 +201,7 @@ final class DartFunctionFacts implements AutoCloseable {
   private static RefType referenceType(Link link) {
     return switch (link.kind()) {
       case "call" -> RefType.COMPUTED_CALL;
+      case "call-override" -> RefType.CALL_OVERRIDE_UNCONDITIONAL;
       case "read" -> RefType.READ;
       case "write" -> RefType.WRITE;
       case "declaration" -> RefType.DATA;
@@ -212,11 +214,12 @@ final class DartFunctionFacts implements AutoCloseable {
     for (var link : links) {
       Address from = program.getAddressFactory().getAddress(link.from());
       Address to = program.getAddressFactory().getAddress(link.to());
+      var type = referenceType(link);
       if (ghidart.snapshot.DartObjectGraph.isIdentity(program, to)) {
         boolean exists = ghidart.snapshot.DartObjectGraph.from(program, from).stream()
-            .anyMatch(edge -> edge.getToAddress().equals(to) && edge.getReferenceType() == referenceType(link));
+            .anyMatch(edge -> edge.getToAddress().equals(to) && edge.getReferenceType() == type);
         if (!exists) {
-          ghidart.snapshot.DartObjectGraph.link(program, from, to, referenceType(link));
+          ghidart.snapshot.DartObjectGraph.link(program, from, to, type);
           owned.add(link);
         }
         continue;
@@ -224,12 +227,23 @@ final class DartFunctionFacts implements AutoCloseable {
       boolean existing = false;
       for (var reference : references.getReferencesFrom(from)) {
         existing |= reference.getToAddress().equals(to);
+        if (type == RefType.CALL_OVERRIDE_UNCONDITIONAL
+            && (reference.getReferenceType() == RefType.CALL_OVERRIDE_UNCONDITIONAL
+                || (reference.getSource() == SourceType.USER_DEFINED
+                    && reference.getReferenceType().isCall()))) {
+          existing = true;
+        }
       }
       if (existing) continue;
-      references.addMemoryReference(from, to, referenceType(link), SourceType.ANALYSIS, -1);
+      references.addMemoryReference(from, to, type, SourceType.ANALYSIS, -1);
+      if (type == RefType.CALL_OVERRIDE_UNCONDITIONAL) callOverrideInstalled = true;
       owned.add(link);
     }
     return owned.size();
+  }
+
+  boolean hasCallOverride() {
+    return callOverrideInstalled;
   }
 
   // A register local with firstUse at its defining op splits a merged

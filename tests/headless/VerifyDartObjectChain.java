@@ -192,10 +192,21 @@ public class VerifyDartObjectChain extends GhidraScript {
         "ubfx x0,x0,#12,#20", "ldr x30,[x21,x0,LSL #3]", "blr x30",
         "ldur x0,[x0,#7]", "ldp x29,x30,[x15],#16", "ret");
     analyze(chain);
-    req(targets(chain) == 3 && decompile(chain).contains("->child"), "lost second dispatch");
+    var chainC = decompile(chain);
+    req(targets(chain) == 3 && chainC.contains("->child") && chainC.contains("first("),
+        "lost second dispatch or devirtualization: " + chainC);
+    req(java.util.Arrays.stream(p.getReferenceManager().getReferencesFrom(a(0x331c)))
+        .noneMatch(r -> r.getReferenceType() == RefType.CALL_OVERRIDE_UNCONDITIONAL),
+        "polymorphic first dispatch must not receive CALL_OVERRIDE_UNCONDITIONAL");
+    req(java.util.Arrays.stream(p.getReferenceManager().getReferencesFrom(a(0x3330)))
+        .anyMatch(r -> r.getReferenceType() == RefType.CALL_OVERRIDE_UNCONDITIONAL
+            && r.getToAddress().equals(a(0x2100))),
+        "unique second dispatch must receive CALL_OVERRIDE_UNCONDITIONAL");
     DartObjectGraph.unlink(p, a(0x2200), record.add(64), RefType.READ);
     analyze(chain);
     req(targets(chain) == 2 && !decompile(chain).contains("->child"), "stale second dispatch");
+    req(java.util.Arrays.stream(p.getReferenceManager().getReferencesFrom(a(0x3330)))
+        .noneMatch(r -> r.getReferenceType().isCall()), "stale devirtualized call survived");
     DartObjectGraph.link(p, a(0x2200), record.add(64), RefType.READ);
     verifyNestedDispatch(record);
     verifyDispatchInputs(record);

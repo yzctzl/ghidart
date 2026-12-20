@@ -280,10 +280,13 @@ public final class DartSlotViews {
       TaskMonitor monitor) throws IOException, CancelledException {
     var thr = program.getRegister("THR");
     if (thr == null) return 0;
+    var gdt = program.getRegister("GDT");
     var target = ghidart.target.DartTarget.of(program);
     var root = new Varnode(thr.getAddress(), thr.getMinimumByteSize());
     var accesses = new LinkedHashMap<Long, List<ThreadAccess>>();
     var roleCandidates = new LinkedHashMap<String, java.util.Set<Long>>();
+    var gdtFunctions = new java.util.LinkedHashSet<ghidra.program.model.listing.Function>();
+    var fm = program.getFunctionManager();
     long length = 0;
     var instructions = program.getListing().getInstructions(region, true);
     monitor.initialize(region.getNumAddresses(), "Linking observed THR offsets");
@@ -291,6 +294,10 @@ public final class DartSlotViews {
       monitor.checkCancelled();
       var instruction = instructions.next();
       monitor.increment(instruction.getLength());
+      if (gdt != null && readsRegister(instruction, gdt)) {
+        var function = fm.getFunctionContaining(instruction.getAddress());
+        if (function != null) gdtFunctions.add(function);
+      }
       var offsets = new HashMap<Varnode, Long>();
       offsets.put(root, 0L);
       for (var op : instruction.getPcode()) {
@@ -337,6 +344,13 @@ public final class DartSlotViews {
       }
     }
     monitor.setProgress(region.getNumAddresses());
+    if (gdt != null && !gdtFunctions.isEmpty()) {
+      var gdtType = dispatchTablePointerType(program);
+      for (var function : gdtFunctions) {
+        monitor.checkCancelled();
+        attachAmbientRegister(program, function, gdt, gdtType);
+      }
+    }
     if (accesses.isEmpty()) return 0;
     var provedRoles = new HashMap<Long, String>();
     var conflictedOffsets = new java.util.HashSet<Long>();
@@ -353,7 +367,6 @@ public final class DartSlotViews {
     Address start = model(program, "THR", length, monitor);
     try {
       Namespace owner = exportedOwner(program, "DartThread");
-      var fm = program.getFunctionManager();
       var touchedFunctions = new java.util.LinkedHashSet<ghidra.program.model.listing.Function>();
       int references = 0;
       for (var entry : accesses.entrySet()) {
@@ -466,6 +479,14 @@ public final class DartSlotViews {
     }
     var fnPtr = new ghidra.program.model.data.PointerDataType(resolved, dtm);
     return new ghidra.program.model.data.PointerDataType(fnPtr, dtm);
+  }
+
+  private static boolean readsRegister(ghidra.program.model.listing.Instruction instruction,
+      ghidra.program.model.lang.Register register) {
+    for (Object input : instruction.getInputObjects()) {
+      if (register.equals(input)) return true;
+    }
+    return false;
   }
 
   /** Attach an analysis-owned local type for an ambient pinned Dart register

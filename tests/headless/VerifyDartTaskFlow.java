@@ -135,11 +135,30 @@ public class VerifyDartTaskFlow extends GhidraScript {
                acrossUnknown, dispatchAfterTest})
         selected.add(f.getEntryPoint());
       runValues(selected);
-      require(hasRef(0x1014, a(0x1800), RefType.COMPUTED_CALL), "GDT target not linked");
-      require(hasRef(0x1e1c, a(0x1800), RefType.COMPUTED_CALL),
+      require(hasRef(0x1014, a(0x1800), RefType.CALL_OVERRIDE_UNCONDITIONAL),
+          "unique GDT target not devirtualized");
+      require(hasRef(0x1e1c, a(0x1800), RefType.CALL_OVERRIDE_UNCONDITIONAL),
           "type-test call lost preserved GDT across branch");
-      require(!hasRef(0x1404, a(0x1800), RefType.COMPUTED_CALL), "invented variable-index target");
-      require(!hasRef(0x1508, a(0x1800), RefType.COMPUTED_CALL), "ignored overwritten GDT");
+      require(!hasRef(0x1404, a(0x1800), RefType.COMPUTED_CALL)
+          && !hasRef(0x1404, a(0x1800), RefType.CALL_OVERRIDE_UNCONDITIONAL),
+          "invented variable-index target");
+      require(!hasRef(0x1508, a(0x1800), RefType.COMPUTED_CALL)
+          && !hasRef(0x1508, a(0x1800), RefType.CALL_OVERRIDE_UNCONDITIONAL),
+          "ignored overwritten GDT");
+      var decompiler = new ghidra.app.decompiler.DecompInterface();
+      try {
+        require(decompiler.openProgram(p), decompiler.getLastMessage());
+        var direct = decompiler.decompileFunction(caller, 20, monitor);
+        require(direct.decompileCompleted() && direct.getDecompiledFunction().getC().contains("real_target("),
+            "devirtualized GDT call did not render direct call: "
+                + (direct.decompileCompleted() ? direct.getDecompiledFunction().getC() : direct.getErrorMessage()));
+        var dyn = decompiler.decompileFunction(dynamic, 20, monitor);
+        require(dyn.decompileCompleted() && dyn.getDecompiledFunction().getC().contains("GDT["),
+            "ARM64 GDT register was not typed as dispatch table: "
+                + (dyn.decompileCompleted() ? dyn.getDecompiledFunction().getC() : dyn.getErrorMessage()));
+      } finally {
+        decompiler.dispose();
+      }
       var table = p.getMemory().getBlock("DartSlots_THR_78");
       require(table != null, "no indirect THR model");
       Address slot = table.getStart().add(0x2018);
@@ -202,7 +221,8 @@ public class VerifyDartTaskFlow extends GhidraScript {
       facts.remove(root.add(8));
       facts.remove(root);
       runValues(new AddressSet(caller.getEntryPoint()));
-      require(!hasRef(0x1014, a(0x1800), RefType.COMPUTED_CALL),
+      require(!hasRef(0x1014, a(0x1800), RefType.COMPUTED_CALL)
+          && !hasRef(0x1014, a(0x1800), RefType.CALL_OVERRIDE_UNCONDITIONAL),
           "stale GDT reference survived evidence removal");
       require(target.getReturn().getVariableStorage().equals(
                   new ghidra.program.model.listing.VariableStorage(p, p.getRegister("x0"))),

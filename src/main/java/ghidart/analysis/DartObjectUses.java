@@ -636,6 +636,15 @@ final class DartObjectUses {
               if (node.getSize() != 8) break;
               if (DartRuntimeCalls.hasOverride(program, high.getFunction(), op.getSeqnum().getTarget())) break;
               Address target = op.getInput(0).getAddress();
+              var ins = program.getListing().getInstructionAt(op.getSeqnum().getTarget());
+              if (ins != null && ins.getFlowType().isComputed()
+                  && wordResult.getFirstVarnode().getAddress().equals(node.getAddress())) {
+                var dispatched = cache.dispatchResults.get(target);
+                if (dispatched != null) {
+                  result = dispatched;
+                  break;
+                }
+              }
               Address type = index.allocation(target);
               var callee = program.getFunctionManager().getFunctionAt(target);
               // A word-sized floating result or half a joined result cannot

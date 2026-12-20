@@ -45,7 +45,12 @@ final class DartSsaValues {
   private final Dispatch tables;
 
   boolean dispatchLoad(Varnode target) throws CancelledException {
-    var load = target.getDef();
+    while (target != null && target.getDef() != null
+        && (target.getDef().getOpcode() == PcodeOp.COPY
+            || target.getDef().getOpcode() == PcodeOp.CAST)) {
+      target = target.getDef().getInput(0);
+    }
+    var load = target == null ? null : target.getDef();
     if (load == null || load.getOpcode() != PcodeOp.LOAD) return false;
     var addresses = read(load.getInput(1));
     return !addresses.isEmpty() && addresses.stream().allMatch(t -> dispatchBase(load, t));

@@ -342,6 +342,8 @@ public final class DartValueAnalyzer {
     monitor.setIndeterminate(false);
     var thrReg = program.getRegister("THR");
     var thrType = ghidart.listing.DartSlotViews.threadPointerType(program);
+    var gdtReg = program.getRegister("GDT");
+    var gdtType = gdtReg == null ? null : ghidart.listing.DartSlotViews.dispatchTablePointerType(program);
     long visited = 0;
     while (!selected.isEmpty()) {
       monitor.checkCancelled();
@@ -410,9 +412,24 @@ public final class DartValueAnalyzer {
         }
         try (var writer = new DartFunctionFacts(program, function)) {
           links += writer.link(semanticLinks);
+          if (writer.hasCallOverride()) {
+            decompiler.flushCache();
+            var refreshed = decompiler.decompileFunction(function, timeoutSeconds, monitor);
+            monitor.checkCancelled();
+            if (refreshed.decompileCompleted() && refreshed.getHighFunction() != null) {
+              high = refreshed.getHighFunction();
+              var postSsa = new DartSsaValues(program, function, monitor, tables::dispatchTarget);
+              var postCache = objects.analyze(high, postSsa, dispatch, tables.classIdBits(), monitor);
+              postCache.dispatchResults.putAll(pass.objects().dispatchResults);
+              semantics = objects.collect(function, high, postCache, monitor);
+            }
+          }
           semantics.publishNames(writer, high);
           if (thrType != null) {
             writer.typeAmbientRegister(high, thrReg, thrType);
+          }
+          if (gdtType != null) {
+            writer.typeAmbientRegister(high, gdtReg, gdtType);
           }
           nativeTypes += DartTypeContracts.apply(function, high, semantics.types());
           objectUses += semantics.uses().size();
@@ -505,8 +522,12 @@ public final class DartValueAnalyzer {
               uses.add(new Use(site.toString(), op.getSeqnum().getTime(),
                   "call-target", 0, target.getSize(), term.origin(), term.value()));
             }
-            for (var to : values.knownFunctions(targets)) {
-              links.add(new Link(site.toString(), to.toString(), "call"));
+            var known = values.knownFunctions(targets);
+            boolean devirtualize = known.size() == 1 && targets.size() == 1
+                && values.dispatchLoad(target);
+            for (var to : known) {
+              links.add(new Link(site.toString(), to.toString(),
+                  devirtualize ? "call-override" : "call"));
               resolved.computeIfAbsent(site, key -> new LinkedHashSet<>()).add(to);
             }
           }

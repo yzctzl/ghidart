@@ -1103,7 +1103,7 @@ public final class DartSnapshotAnalyzer {
       ghidart.listing.DartSlotViews.publishPools(program, snapshot, anchor, monitor);
     }, monitor, log);
     String threadOption = OWNER + "." + snapshot.scope() + ".threadReferences";
-    complete &= enhance(program, threadOption, 3, "THR references", () -> {
+    complete &= enhance(program, threadOption, 4, "THR references", () -> {
       var ranges = new AddressSet();
       for (var payload : snapshot.table().uniqueRanges) {
         Address start = snapshot.instructions().add(payload.pcOffset);

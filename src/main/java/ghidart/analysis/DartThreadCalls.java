@@ -250,11 +250,7 @@ final class DartThreadCalls {
     if (overrides != 1) return false;
     var signature = DartRuntimeCalls.callSignature(program, caller, site);
     if (signature == null || signature.hasNoReturn() || !saved.equals(fingerprint(signature))) return false;
-    String name = signature.getCallingConventionName();
-    return name != null && (name.equals("__dart_stack_check")
-        || name.equals("__dart_array_barrier") || name.startsWith("__dart_barrier_x")
-        || name.equals("__dart_mint") || name.equals("__dart_mint_fpu")
-        || name.equals("__dart_guard") || name.equals("__dart_guard_fpu"));
+    return DartStubContracts.preservesSpill(signature.getCallingConventionName());
   }
 
   /**

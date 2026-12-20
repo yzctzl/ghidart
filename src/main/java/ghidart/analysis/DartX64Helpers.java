@@ -1,17 +1,13 @@
 package ghidart.analysis;
 
+import ghidart.target.DartTarget;
 import ghidra.program.model.address.Address;
-import ghidra.program.model.data.DataType;
-import ghidra.program.model.data.Undefined8DataType;
-import ghidra.program.model.data.VoidDataType;
 import ghidra.program.model.lang.Register;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Instruction;
-import ghidra.program.model.listing.Program;
 import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.pcode.Varnode;
 import ghidra.program.model.scalar.Scalar;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -23,32 +19,8 @@ final class DartX64Helpers implements DartThreadCalls.Helpers {
     this.roles = roles;
   }
 
-  // Physical storage and clobbers live in the installed compiler spec.
-  private record Helper(String name, List<String> parameters, DataType returnType,
-      boolean noReturn) implements DartThreadCalls.Contract {
-    public String prototype(Program program) { return null; }
-  }
-
-  private static final Helper STACK_CHECK =
-      new Helper("__dart_stack_check", List.of(), VoidDataType.dataType, false);
-
-  private static Helper direct(DartStubContracts.Role role) {
-    if (role == null) return null;
-    return switch (role) {
-      case GUARD_FPU -> STACK_CHECK;
-      case LATE_INITIALIZATION_ERROR -> new Helper("__dart_late_error",
-          List.of("field"), VoidDataType.dataType, true);
-      case GUARD, NULL_ERROR -> new Helper("__dart_guard", List.of(), VoidDataType.dataType,
-          role == DartStubContracts.Role.NULL_ERROR);
-      case MINT, MINT_FPU -> new Helper(role == DartStubContracts.Role.MINT
-          ? "__dart_mint" : "__dart_mint_fpu", List.of(), Undefined8DataType.dataType, false);
-      case ARRAY_BARRIER -> new Helper("__dart_array_barrier",
-          List.of("value", "object", "slot"), VoidDataType.dataType, false);
-      case RANGE_ERROR, RANGE_ERROR_FPU -> new Helper("__dart_range_error",
-          List.of("length", "index"), VoidDataType.dataType, true);
-      case TYPE_TEST, STATIC_INIT -> null;
-    };
-  }
+  private static final DartThreadCalls.Contract STACK_CHECK =
+      DartStubContracts.fixed(DartTarget.X64, DartStubContracts.Role.GUARD_FPU);
 
   public boolean isSharedTail(Function tail) {
     return false;
@@ -59,7 +31,9 @@ final class DartX64Helpers implements DartThreadCalls.Helpers {
   public DartThreadCalls.Contract recognize(Function caller, Instruction call) {
     if (!is(call, "CALL")) return null;
     if (!call.getFlowType().isComputed() && call.getFlows().length == 1) {
-      return direct(roles.get(call.getFlows()[0]));
+      var role = roles.get(call.getFlows()[0]);
+      if (role == null || role == DartStubContracts.Role.TYPE_TEST) return null;
+      return DartStubContracts.fixed(DartTarget.X64, role);
     }
     if (threadOffset(call, 0) < 0) return null;
     var resume = call.getNext();

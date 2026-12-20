@@ -13,9 +13,11 @@
  */
 package ghidart.analysis;
 
+import ghidart.analysis.DartStubContracts.Role;
+import ghidart.analysis.DartThreadCalls.Contract;
+import ghidart.target.DartTarget;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.data.DataType;
-import ghidra.program.model.data.Undefined8DataType;
 import ghidra.program.model.data.UnsignedLongLongDataType;
 import ghidra.program.model.data.VoidDataType;
 import ghidra.program.model.lang.Register;
@@ -43,34 +45,16 @@ final class DartArm64Helpers implements DartThreadCalls.Helpers {
     for (var entry : roles.entrySet()) {
       Address target = entry.getKey();
       Contract contract = switch (entry.getValue()) {
-        case TYPE_TEST -> new Contract("__dart_type_test", Model.TYPE_TEST,
-            List.of("x0", "x1", "x2", "x3", "x8"), 0, false);
         case STATIC_INIT -> staticInitializer(program, target);
-        case NULL_ERROR -> shared(Model.GUARD, false, true);
-        case LATE_INITIALIZATION_ERROR -> new Contract("__dart_late_error",
-            Model.GUARD, List.of("x9"), 0, true);
-        case GUARD -> shared(Model.GUARD, false, false);
-        case GUARD_FPU -> shared(Model.GUARD, true, false);
-        case ARRAY_BARRIER -> null; // barrierAt also checks the store and slot register.
-        case MINT -> shared(Model.MINT, false, false);
-        case MINT_FPU -> shared(Model.MINT, true, false);
-        case RANGE_ERROR -> rangeError(false);
-        case RANGE_ERROR_FPU -> rangeError(true);
+        case ARRAY_BARRIER -> null; // Require the store and slot register at the call site.
+        default -> fixed(entry.getValue());
       };
       if (contract != null) targets.put(target, contract);
     }
   }
 
-  private static Contract shared(Model model, boolean fpu, boolean noReturn) {
-    String name = model == Model.MINT ? "__dart_mint" : "__dart_guard";
-    return new Contract(name + (fpu ? "_fpu" : ""), model, List.of(),
-        fpu ? 32 : 0, noReturn);
-  }
-
-  // RangeErrorABI boxes length and index. The save set is not an argument list.
-  private static Contract rangeError(boolean fpu) {
-    return new Contract(fpu ? "__dart_range_error_fpu" : "__dart_range_error",
-        Model.GUARD, List.of("x0", "x1"), fpu ? 32 : 0, true);
+  private static DartStubContracts.Fixed fixed(Role role) {
+    return DartStubContracts.fixed(DartTarget.ARM64, role);
   }
 
   @Override
@@ -134,38 +118,14 @@ final class DartArm64Helpers implements DartThreadCalls.Helpers {
     }
     if (incoming.size() != 1) return null;
     String input = incoming.iterator().next();
-    return managed("__dart_call_static_init_" + input, List.of(input));
+    return new Managed("__dart_call_static_init_" + input, List.of(input));
   }
 
-  // A convention name is a database key. Its spelling must not decide
-  // whether the call produces a value or which registers survive it.
-  private enum Model { TYPE_TEST, MANAGED, GUARD, MINT, ARRAY_BARRIER }
+  private record Managed(String name, List<String> inputs) implements Contract {
+    public String prototype(Program program) { return managedPrototype(program, name, inputs); }
+    public boolean noReturn() { return false; }
+    public DataType returnType() { return UnsignedLongLongDataType.dataType; }
 
-  private static Contract managed(String name, List<String> inputs) {
-    return new Contract(name, Model.MANAGED, inputs, 0, false);
-  }
-
-  record Contract(String name, Model model, List<String> inputs, int savedFpu, boolean noReturn)
-      implements DartThreadCalls.Contract {
-    @Override
-    public String prototype(Program program) {
-      return switch (model) {
-        case TYPE_TEST -> null; // The compiler spec already defines this model.
-        case MANAGED -> managedPrototype(program, name, inputs);
-        default -> leafPrototype(name, inputs, model, savedFpu);
-      };
-    }
-
-    @Override
-    public DataType returnType() {
-      return switch (model) {
-        case MANAGED -> UnsignedLongLongDataType.dataType;
-        case MINT -> Undefined8DataType.dataType;
-        default -> VoidDataType.dataType;
-      };
-    }
-
-    @Override
     public List<String> parameters() {
       return switch (name) {
         case "__dart_call_suspend_return" -> List.of("suspend_state", "completion_value");
@@ -181,52 +141,31 @@ final class DartArm64Helpers implements DartThreadCalls.Helpers {
   private static final int[] AVAILABLE = {
       0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 19, 20, 23, 24, 25};
 
-  /**
-   * Small generated compiler models, not a separate microcode lifter. The
-   * shared variant saves every FPU register; barrier LeafRuntimeScope saves
-   * allocatable FPUs and leaves FpuTMP (q31) volatile. Array barrier also uses
-   * its slot register x25; Mint's fast path clobbers its x1 temporary.
-   */
-  private static String leafPrototype(
-      String name, List<String> inputs, Model model, int savedFpu) {
-    boolean mint = model == Model.MINT;
-    boolean array = model == Model.ARRAY_BARRIER;
-    var xml = new StringBuilder("<prototype name=\"")
-                  .append(name)
-                  .append("\" extrapop=\"0\" stackshift=\"0\"><input>");
-    for (String register : inputs) {
-      xml.append("<pentry minsize=\"1\" maxsize=\"8\"><register name=\"")
-          .append(register)
-          .append("\"/></pentry>");
-    }
-    // A storage fallback keeps the native model usable for explicit later types.
-    xml.append("<pentry minsize=\"1\" maxsize=\"500\" align=\"8\">")
-        .append("<addr offset=\"0\" space=\"stack\"/></pentry></input><output>");
-    if (mint) {
-      xml.append("<pentry minsize=\"1\" maxsize=\"8\"><register name=\"x0\"/></pentry>");
-    }
-    xml.append("</output><unaffected>");
-    for (int register = 0; register < 31; register ++) {
-      if (register != 16 && register != 17 && !(mint && register < 2)
-          && !(array && register == 25)) {
-        xml.append("<register name=\"x").append(register).append("\"/>");
+  // The object register varies by call site. LeafRuntimeScope saves all
+  // allocatable FPU registers except FpuTMP. See WriteBarrierWrappers.
+  private record Barrier(int object) implements Contract {
+    public String name() { return "__dart_barrier_x" + object; }
+    public List<String> parameters() { return List.of("value", "object"); }
+    public boolean noReturn() { return false; }
+    public DataType returnType() { return VoidDataType.dataType; }
+
+    public String prototype(Program program) {
+      var xml = new StringBuilder("<prototype name=\"").append(name())
+          .append("\" extrapop=\"0\" stackshift=\"0\"><input>");
+      for (int register : new int[] {0, object}) {
+        xml.append("<pentry minsize=\"1\" maxsize=\"8\"><register name=\"x")
+            .append(register).append("\"/></pentry>");
       }
+      xml.append("<pentry minsize=\"1\" maxsize=\"500\" align=\"8\">")
+          .append("<addr offset=\"0\" space=\"stack\"/></pentry></input><output></output><unaffected>");
+      for (int i = 0; i < 31; i++) {
+        if (i != 16 && i != 17) xml.append("<register name=\"x").append(i).append("\"/>");
+      }
+      xml.append("<register name=\"sp\"/>");
+      for (int i = 0; i < 31; i++) xml.append("<register name=\"q").append(i).append("\"/>");
+      return xml.append("</unaffected><killedbycall><register name=\"x16\"/><register name=\"x17\"/>")
+          .append("<register name=\"q31\"/></killedbycall></prototype>").toString();
     }
-    xml.append("<register name=\"sp\"/>");
-    for (int register = 0; register < savedFpu; register ++) {
-      xml.append("<register name=\"q").append(register).append("\"/>");
-    }
-    xml.append("</unaffected><killedbycall><register name=\"x16\"/><register name=\"x17\"/>");
-    if (mint) {
-      xml.append("<register name=\"x0\"/><register name=\"x1\"/>");
-    }
-    if (array) {
-      xml.append("<register name=\"x25\"/>");
-    }
-    for (int register = savedFpu; register < 32; register ++) {
-      xml.append("<register name=\"q").append(register).append("\"/>");
-    }
-    return xml.append("</killedbycall></prototype>").toString();
   }
 
   /** Explicit dispatcher/core-library inputs still use the ordinary Dart save
@@ -255,8 +194,8 @@ final class DartArm64Helpers implements DartThreadCalls.Helpers {
     // Compiler models are global to the program. Both Await stubs may be
     // present, and older databases can bind either shape to __dart_call_suspend.
     Contract contract() {
-      if (typed) return managed("__dart_call_suspend_typed", List.of("x0", "x1"));
-      return managed(init ? "__dart_call_init" : "__dart_call_suspend_value", List.of("x0"));
+      if (typed) return new Managed("__dart_call_suspend_typed", List.of("x0", "x1"));
+      return new Managed(init ? "__dart_call_init" : "__dart_call_suspend_value", List.of("x0"));
     }
   }
 
@@ -346,7 +285,7 @@ final class DartArm64Helpers implements DartThreadCalls.Helpers {
     if (DartRuntimeCalls.threadLoad(program, body.subList(6, 8), "pc") == null) return null;
     if (!DartRuntimeCalls.copy(program, body.get(8), "x15", "x29")
         || !stackSave(program, body.get(9), frame, false) || !returnsToLr(program, body.get(10))) return null;
-    return managed("__dart_call_suspend_return", List.of("8", "0"));
+    return new Managed("__dart_call_suspend_return", List.of("8", "0"));
   }
 
   /** UnlinkedCall's [] selector proves two stack arguments (receiver, index).
@@ -386,7 +325,7 @@ final class DartArm64Helpers implements DartThreadCalls.Helpers {
         var info = com.google.gson.JsonParser.parseString(raw).getAsJsonObject().getAsJsonObject("callSite");
         if (!"UnlinkedCall".equals(info.get("kind").getAsString())) continue;
         if (java.util.Set.of("[]", "dyn:[]").contains(info.get("selector").getAsString())) {
-          return managed("__dart_call_index", List.of("8", "0"));
+          return new Managed("__dart_call_index", List.of("8", "0"));
         }
       }
     }
@@ -516,15 +455,7 @@ final class DartArm64Helpers implements DartThreadCalls.Helpers {
     if (index <= 0 || object.equals(ghidart.target.DartTarget.heapBase(program))) {
       return null;
     }
-    var inputs = new ArrayList<String>();
-    inputs.add("x0");
-    inputs.add("x" + index);
-    if (array) {
-      inputs.add("x25");
-    }
-    return new Contract(
-        array ? "__dart_array_barrier" : "__dart_barrier_x" + index,
-        array ? Model.ARRAY_BARRIER : Model.GUARD, inputs, 31, false);
+    return array ? fixed(Role.ARRAY_BARRIER) : new Barrier(index);
   }
 
   /**
@@ -574,7 +505,7 @@ final class DartArm64Helpers implements DartThreadCalls.Helpers {
       }
       found = true;
     }
-    return found ? new Contract("__dart_stack_check", Model.GUARD, List.of(), 32, false) : null;
+    return found ? fixed(Role.GUARD_FPU) : null;
   }
 
   /**
@@ -592,8 +523,9 @@ final class DartArm64Helpers implements DartThreadCalls.Helpers {
         if (slow == null) {
           return null;
         }
-        Contract contract = sharedBody(program, slow, monitor);
-        return contract != null && contract.model() == Model.MINT ? contract : null;
+        var contract = sharedBody(program, slow, monitor);
+        return contract != null && (contract.role() == Role.MINT || contract.role() == Role.MINT_FPU)
+            ? contract : null;
       }
       return sharedBody(program, entry, monitor);
     } catch (ghidra.program.model.lang.InsufficientBytesException
@@ -748,7 +680,7 @@ final class DartArm64Helpers implements DartThreadCalls.Helpers {
         : null;
   }
 
-  private static Contract sharedBody(Program program, Address entry, TaskMonitor monitor)
+  private static DartStubContracts.Fixed sharedBody(Program program, Address entry, TaskMonitor monitor)
       throws CancelledException {
     var block = program.getMemory().getBlock(entry);
     if (block == null || !block.isExecute() || !block.isInitialized()) {
@@ -871,7 +803,7 @@ final class DartArm64Helpers implements DartThreadCalls.Helpers {
     // same full save/frame/zero-argc/runtime-call proof as returning guards.
     // No-return control flow itself is established independently by the CFG.
     if (!result && index + 1 == body.size() && mnemonic(body.get(index), "brk")) {
-      return shared(Model.GUARD, fpu, true);
+      return fixed(Role.NULL_ERROR);
     }
     // Returning helpers must still have the result transfer (when present),
     // frame teardown, inverse register restores, LR pop and RET.
@@ -912,7 +844,8 @@ final class DartArm64Helpers implements DartThreadCalls.Helpers {
     if (index + 2 != body.size() || !stackChange(program, body.get(index++), 8)) {
       return null;
     }
-    return shared(result ? Model.MINT : Model.GUARD, fpu, false);
+    if (result) return fixed(fpu ? Role.MINT_FPU : Role.MINT);
+    return fixed(fpu ? Role.GUARD_FPU : Role.GUARD);
   }
 
   private static boolean writesRegister(Instruction instruction, Register register) {

@@ -222,9 +222,19 @@ public class VerifyDartObjectChain extends GhidraScript {
     facts.add(record.add(8), "{\"kind\":\"RootReference\",\"name\":\"stub.LateInitializationErrorSharedWithFPURegs\"}");
     DartObjectGraph.link(p, record.add(8), record, RefType.DATA);
     DartObjectGraph.link(p, record, error.getEntryPoint(), RefType.DATA);
-    analyze(caller);
-    String code = decompile(caller);
-    req(code.contains("late_failure(0x4321)") && !code.contains("choose("), code);
+    // Match a user who opened the decompiler before running Analyze Functions.
+    var dc = new ghidra.app.decompiler.DecompInterface();
+    try {
+      req(dc.openProgram(p), dc.getLastMessage());
+      analyze(caller);
+      dc.flushCache();
+      var result = dc.decompileFunction(caller, 20, monitor);
+      req(result.decompileCompleted(), result.getErrorMessage());
+      String code = result.getDecompiledFunction().getC();
+      req(code.contains("late_failure(0x4321)") && !code.contains("choose("), code);
+    } finally {
+      dc.dispose();
+    }
     facts.remove(record.add(8));
     analyze(caller);
     req(decompile(caller).contains("choose("), "late field error still masks the next call");

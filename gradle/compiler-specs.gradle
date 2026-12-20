@@ -1,0 +1,70 @@
+// Ghidra loads prototypes when a decompiler opens. Keep the fixed SDK save sets
+// here, leaving only call-site dependent conventions to SpecExtension.
+def languages = file('data/languages')
+def prepare = tasks.register('prepareDartCompilerSpecs') {
+    inputs.files('gradle/compiler-specs.gradle', 'data/languages/AARCH64dart.cspec',
+        'data/languages/x64dart.cspec')
+    outputs.files(['AARCH64dart-managed', 'AARCH64dart-r23', 'x64dart-managed'].collect {
+        new File(languages, it + '.cspec')
+    })
+    doLast {
+        def read = { name -> new groovy.xml.XmlParser(false, false).parse(new File(languages, name + '.cspec')) }
+        def write = { name, spec ->
+            new File(languages, name + '.cspec').setText(groovy.xml.XmlUtil.serialize(spec), 'UTF-8')
+        }
+        def arm = read('AARCH64dart')
+        def x64 = read('x64dart')
+        // R11 and x16/x17 are scratch. The Mint fast path uses one more
+        // temporary. Card marking consumes the slot register and FpuTMP.
+        def helpers = { abi ->
+            def (spec, prefix, offset) = [abi.spec, abi.prefix, abi.stack]
+            def fp = abi.fp
+            def reg = { node, name -> node.appendNode('register', [name: name]) }
+            def entry = { node, name -> reg(node.appendNode('pentry', [minsize: 1, maxsize: 8]), name) }
+            def add = { name, inputs, output, volatileRegs ->
+                def model = spec.appendNode('prototype', [name: prefix + name,
+                    extrapop: offset, stackshift: offset])
+                def input = model.appendNode('input')
+                inputs.each { entry(input, it) }
+                input.appendNode('pentry', [minsize: 1, maxsize: 500, align: 8])
+                    .appendNode('addr', [offset: offset, space: 'stack'])
+                def out = model.appendNode('output')
+                if (output) entry(out, output)
+                def saved = model.appendNode('unaffected')
+                def killed = model.appendNode('killedbycall')
+                (abi.cpu + fp).each { nameOfReg ->
+                    reg(nameOfReg in abi.scratch || nameOfReg in volatileRegs ? killed : saved, nameOfReg)
+                }
+            }
+            add('stack_check', [], null, [])
+            add('guard', [], null, fp)
+            add('late_error', [abi.field], null, fp)
+            add('mint', [], abi.mint[0], abi.mint + fp)
+            add('mint_fpu', [], abi.mint[0], abi.mint)
+            add('array_barrier', abi.barrier, null, [abi.barrier.last(), fp.last()])
+            add('range_error', abi.range, null, fp)
+        }
+        helpers(spec: x64, prefix: '__dart_', stack: 8,
+            cpu: ['RAX', 'RBX', 'RCX', 'RDX', 'RSI', 'RDI', 'RBP', 'RSP', 'R8', 'R9', 'R10',
+                  'R11', 'R12', 'R13', 'THR', 'PP'], fp: (0..15).collect { 'XMM' + it },
+            scratch: ['R11'], field: 'RSI', mint: ['RAX', 'RBX'], range: ['RAX', 'RBX'],
+            barrier: ['RAX', 'RDX', 'R13'])
+        write('x64dart-managed', x64)
+
+        // Older ARM64 databases may already have __dart_* dynamic prototypes.
+        // Leave those names available so existing overrides can still load.
+        helpers(spec: arm, prefix: '__dart_arm64_', stack: 0,
+            cpu: (0..30).collect { 'x' + it } + ['sp'], fp: (0..31).collect { 'q' + it },
+            scratch: ['x16', 'x17'], field: 'x9', mint: ['x0', 'x1'], range: ['x0', 'x1'],
+            barrier: ['x0', 'x1', 'x25'])
+        write('AARCH64dart-managed', arm)
+        arm.global[0].appendNode('register', [name: 'x23'])
+        def managed = arm.default_proto.prototype[0]
+        def clobber = managed.killedbycall.register.find { it.@name == 'x23' }
+        if (clobber == null) throw new GradleException('Missing managed x23 clobber')
+        managed.killedbycall[0].remove(clobber)
+        managed.unaffected[0].appendNode('register', [name: 'x23'])
+        write('AARCH64dart-r23', arm)
+    }
+}
+tasks.named('buildExtension') { dependsOn prepare }

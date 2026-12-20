@@ -3,7 +3,11 @@ package ghidart.analysis;
 import com.google.gson.JsonParser;
 import ghidart.importer.B4aFacts;
 import ghidart.snapshot.DartObjectGraph;
+import ghidart.target.DartTarget;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.Undefined8DataType;
+import ghidra.program.model.data.VoidDataType;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.symbol.SourceType;
@@ -24,6 +28,50 @@ final class DartStubContracts {
   enum Role {
     TYPE_TEST, STATIC_INIT, GUARD, GUARD_FPU, RANGE_ERROR, RANGE_ERROR_FPU, MINT, MINT_FPU,
     ARRAY_BARRIER, NULL_ERROR, LATE_INITIALIZATION_ERROR
+  }
+
+  // Keep the signature and control-flow effects independent of physical storage.
+  // The built-in compiler models describe which registers survive each call.
+  record Fixed(Role role, String name, List<String> parameters, DataType returnType, boolean noReturn)
+      implements DartThreadCalls.Contract {
+    public String prototype(Program program) { return null; }
+  }
+
+  static Fixed fixed(DartTarget target, Role role) {
+    String prefix = target == DartTarget.ARM64 ? "__dart_arm64_" : "__dart_";
+    var nothing = VoidDataType.dataType;
+    return switch (role) {
+      case GUARD_FPU -> new Fixed(role, prefix + "stack_check", List.of(), nothing, false);
+      case GUARD, NULL_ERROR -> new Fixed(role, prefix + "guard", List.of(), nothing, role == Role.NULL_ERROR);
+      case LATE_INITIALIZATION_ERROR -> new Fixed(role, prefix + "late_error", List.of("field"), nothing, true);
+      case MINT, MINT_FPU -> new Fixed(role, prefix + (role == Role.MINT ? "mint" : "mint_fpu"),
+          List.of(), Undefined8DataType.dataType, false);
+      case ARRAY_BARRIER -> new Fixed(role, prefix + "array_barrier",
+          List.of("value", "object", "slot"), nothing, false);
+      case RANGE_ERROR, RANGE_ERROR_FPU -> new Fixed(role, prefix + "range_error",
+          List.of("length", "index"), nothing, true);
+      case TYPE_TEST -> new Fixed(role, "__dart_type_test",
+          List.of("instance", "function_args", "instantiator_args", "cache", "destination"), nothing, false);
+      case STATIC_INIT -> null; // Older SDKs use different field registers.
+    };
+  }
+
+  private static final Set<String> SPILL_SAFE = spillSafeModels();
+
+  private static Set<String> spillSafeModels() {
+    var names = new HashSet<String>();
+    names.add("__dart_guard_fpu"); // Earlier ARM64 databases.
+    for (var target : DartTarget.values()) {
+      for (var role : List.of(Role.GUARD, Role.GUARD_FPU, Role.MINT, Role.MINT_FPU, Role.ARRAY_BARRIER)) {
+        names.add(fixed(target, role).name());
+      }
+    }
+    return Set.copyOf(names);
+  }
+
+  static boolean preservesSpill(String convention) {
+    return convention != null && (convention.startsWith("__dart_barrier_x")
+        || SPILL_SAFE.contains(convention));
   }
 
   /** L2 root identities and retained Type owners supplement helper ABI when
@@ -148,7 +196,7 @@ final class DartStubContracts {
     var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
     var exported = program.getUsrPropertyManager().getStringPropertyMap(B4aFacts.CODE_FACTS);
     if (facts == null && exported == null) return 0;
-    var storage = ghidart.target.DartTarget.wordResult(program);
+    var storage = DartTarget.wordResult(program);
     int changed = 0;
     for (var function : functions) {
       monitor.checkCancelled();

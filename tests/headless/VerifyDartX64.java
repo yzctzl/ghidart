@@ -270,6 +270,38 @@ public class VerifyDartX64 extends GhidraScript {
     require("__dart_call_suspend_value".equals(overrideName(0x168d)), "SuspendStub override");
     var asyncC = decompile(asyncCaller);
     require(asyncC.contains("1337"), "post-await body truncated: " + asyncC);
+
+    // Stable non-patchable PP Code indirect call: MOV R11,[PP+0x17]; CALL [R11+7].
+    // Positive: slot 0x18 maps to a stable Code target -> CALL_OVERRIDE_UNCONDITIONAL
+    // resolves directly to pool_code_callee. Negative: patchable slot 0x20 stays indirect.
+    var codeCallee = discover(0x1700, "554889e54889f85dc3");
+    codeCallee.setName("pool_code_callee", SourceType.ANALYSIS);
+    var stableCaller = discover(0x1720, "554889e54d8b5f1741ff53075dc3");
+    var patchableCaller = discover(0x1740, "554889e54d8b5f1f41ff53075dc3");
+    DartPoolReferences.scan(p,
+        List.of(
+            new DartPoolReferences.Range(stableCaller.getEntryPoint(), stableCaller.getBody().getMaxAddress()),
+            new DartPoolReferences.Range(patchableCaller.getEntryPoint(), patchableCaller.getBody().getMaxAddress())),
+        (site, offset, type) -> true,
+        java.util.Map.of(24L, codeCallee.getEntryPoint()),
+        monitor);
+    var stableRefs = p.getReferenceManager().getReferencesFrom(toAddr(0x1728));
+    boolean hasOverride = false;
+    for (var r : stableRefs) {
+      hasOverride |= r.getReferenceType() == RefType.CALL_OVERRIDE_UNCONDITIONAL
+          && r.getToAddress().equals(codeCallee.getEntryPoint());
+    }
+    require(hasOverride, "Missing CALL_OVERRIDE_UNCONDITIONAL for stable PP Code call");
+    for (var r : p.getReferenceManager().getReferencesFrom(toAddr(0x1748))) {
+      require(r.getReferenceType() != RefType.CALL_OVERRIDE_UNCONDITIONAL,
+          "Patchable PP Code slot must not receive CALL_OVERRIDE_UNCONDITIONAL");
+    }
+    var stableC = decompile(stableCaller);
+    require(stableC.contains("pool_code_callee(") && !stableC.contains("code **"),
+        "Stable PP Code call did not decompile directly: " + stableC);
+    var patchableC = decompile(patchableCaller);
+    require(patchableC.contains("code **") && !patchableC.contains("pool_code_callee"),
+        "Patchable PP Code call must remain indirect: " + patchableC);
   }
 
   private String overrideName(long site) {

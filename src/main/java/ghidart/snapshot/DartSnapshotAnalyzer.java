@@ -1113,7 +1113,7 @@ public final class DartSnapshotAnalyzer {
       log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + links + " observed THR accesses (no layout required).");
     }, monitor, log);
     String poolOption = OWNER + "." + snapshot.scope() + ".poolReferences";
-    complete &= enhance(program, poolOption, 5, "PP references", () -> {
+    complete &= enhance(program, poolOption, 6, "PP references", () -> {
       int links = DartPoolReferences.publish(program, snapshot, anchor, monitor);
       log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + links + " PP slot references.");
     }, monitor, log);

@@ -89,7 +89,8 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
   @Override
   public DartThreadCalls.Contract recognize(Function caller, Instruction call) {
     if (!is(call, "CALL")) return null;
-    Address directTarget = call.getFlowType().isComputed() ? null : directCallTarget(call);
+    Address directTarget = call.getFlowType().isComputed()
+        ? overrideCallTarget(call) : directCallTarget(call);
     if (directTarget != null) {
       if (!targets.containsKey(directTarget)) {
         var callee = program.getFunctionManager().getFunctionAt(directTarget);
@@ -503,6 +504,17 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
   private static long scalar(Instruction ins, int operand) {
     var s = ins.getScalar(operand);
     return s == null ? Long.MIN_VALUE : s.getSignedValue();
+  }
+
+  /** Unique CALL_OVERRIDE_UNCONDITIONAL target resolved from a stable PP Code slot. */
+  private static Address overrideCallTarget(Instruction call) {
+    Address found = null;
+    for (var ref : call.getReferencesFrom()) {
+      if (ref.getReferenceType() != ghidra.program.model.symbol.RefType.CALL_OVERRIDE_UNCONDITIONAL) continue;
+      if (found != null && !found.equals(ref.getToAddress())) return null;
+      found = ref.getToAddress();
+    }
+    return found;
   }
 
   /** Direct CALL target, ignoring any FALL_THROUGH override added for x64

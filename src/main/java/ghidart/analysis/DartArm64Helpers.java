@@ -53,6 +53,16 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
     }
   }
 
+  private static Address overrideCallTarget(Instruction call) {
+    Address found = null;
+    for (var ref : call.getReferencesFrom()) {
+      if (ref.getReferenceType() != ghidra.program.model.symbol.RefType.CALL_OVERRIDE_UNCONDITIONAL) continue;
+      if (found != null && !found.equals(ref.getToAddress())) return null;
+      found = ref.getToAddress();
+    }
+    return found;
+  }
+
   private static DartStubContracts.Fixed fixed(Role role) {
     return DartStubContracts.fixed(DartTarget.ARM64, role);
   }
@@ -65,8 +75,9 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
   @Override
   public Contract recognize(Function caller, Instruction call) throws CancelledException {
     Contract contract = null;
-    if (!call.getFlowType().isComputed() && call.getFlows().length == 1) {
-      Address target = call.getFlows()[0];
+    Address target = !call.getFlowType().isComputed() && call.getFlows().length == 1
+        ? call.getFlows()[0] : overrideCallTarget(call);
+    if (target != null) {
       if (!targets.containsKey(target)) {
         var callee = program.getFunctionManager().getFunctionAt(target);
         var effect = callee == null ? null : frameEffect(program, callee);

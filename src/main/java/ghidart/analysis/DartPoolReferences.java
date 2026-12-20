@@ -43,8 +43,14 @@ public final class DartPoolReferences {
     boolean link(Address site, long offset, RefType type);
   }
 
+  private enum ValueKind { CONSTANT, PP, CODE_OBJECT, CODE_ENTRY }
   private record Key(Address address, int size) {}
-  private record Value(boolean pp, long offset) {}
+  private record Value(ValueKind kind, long offset, Address target) {
+    static Value constant(long value) { return new Value(ValueKind.CONSTANT, value, null); }
+    static Value pp(long offset) { return new Value(ValueKind.PP, offset, null); }
+    static Value codeObject(Address target, long offset) { return new Value(ValueKind.CODE_OBJECT, offset, target); }
+    static Value codeEntry(Address target) { return new Value(ValueKind.CODE_ENTRY, 0, target); }
+  }
 
   public static int publish(Program program, Source snapshot, Address anchor,
       TaskMonitor monitor) throws CancelledException, IOException {
@@ -52,14 +58,28 @@ public final class DartPoolReferences {
     Integer pool = objects.roots.references().get("object_store.global_object_pool");
     if (pool == null || objects.globalPool().isEmpty()) return 0;
     var destinations = snapshot.fileTargets(program);
+    var codeRefs = new java.util.HashSet<Integer>();
+    for (var code : objects.codes) codeRefs.add(code.refId);
+    var facts = program.getUsrPropertyManager().getStringPropertyMap(ghidart.snapshot.DartObjectGraph.FACTS);
     var slots = new HashMap<Long, Address>();
     var entries = new HashMap<Long, DartClusterParser.PoolEntry>();
+    var stableCodeTargets = new HashMap<Long, Address>();
     long position = objects.header.numObjects + 1L;
     for (var entry : objects.imagePoolEntries()) {
+      Address slotAddr = anchor.add(position * 8);
       if (entry.poolRef == pool) {
         long offset = entry.byteOffsetFromUntaggedPool();
-        slots.put(offset, anchor.add(position * 8));
+        slots.put(offset, slotAddr);
         entries.put(offset, entry);
+        if (entry.kind == DartClusterParser.PoolEntryKind.TAGGED
+            && entry.bits == entry.stableTaggedBits(objects.profile)) {
+          Address target = codeRefs.contains(entry.refId)
+              ? destinations.get(entry.refId)
+              : resolveStableCodeTarget(program, facts, slotAddr);
+          if (target != null && program.getFunctionManager().getFunctionAt(target) != null) {
+            stableCodeTargets.put(offset, target);
+          }
+        }
       }
       position++;
     }
@@ -78,13 +98,41 @@ public final class DartPoolReferences {
         }
       }
       return true;
-    }, monitor);
+    }, stableCodeTargets, monitor);
+  }
+
+  /** Resolve a non-patchable PP slot pointing to a VM- or isolate-scope Code
+   * object with a single executable Function entry in this image.
+   */
+  private static Address resolveStableCodeTarget(Program program,
+      ghidra.program.model.util.StringPropertyMap facts, Address slotAddr) {
+    if (facts == null) return null;
+    Address resolved = null;
+    for (var edge : ghidart.snapshot.DartObjectGraph.from(program, slotAddr)) {
+      if (edge.getReferenceType() != RefType.DATA) continue;
+      Address obj = edge.getToAddress();
+      String raw = facts.getString(obj);
+      if (raw == null || !raw.contains("\"kind\":\"Code\"")) continue;
+      for (var codeEdge : ghidart.snapshot.DartObjectGraph.from(program, obj)) {
+        Address entry = codeEdge.getToAddress();
+        if (program.getFunctionManager().getFunctionAt(entry) == null) continue;
+        if (resolved != null && !resolved.equals(entry)) return null;
+        resolved = entry;
+      }
+    }
+    return resolved;
   }
 
   /** Scan bounded payloads known to use the global PP, regardless of the metadata source. */
   public static int scan(Program program, List<Range> ranges, Access access, TaskMonitor monitor)
       throws CancelledException {
-    var base = new Value(true, ghidart.target.DartTarget.of(program).poolTag());
+    return scan(program, ranges, access, Map.of(), monitor);
+  }
+
+  /** Scan PP accesses and resolve non-patchable Code.entry_point_ (+7) indirect calls. */
+  public static int scan(Program program, List<Range> ranges, Access access,
+      Map<Long, Address> stableCodeTargets, TaskMonitor monitor) throws CancelledException {
+    var base = Value.pp(ghidart.target.DartTarget.of(program).poolTag());
     var pp = program.getRegister("PP");
     var ppKey = new Key(pp.getAddress(), pp.getMinimumByteSize());
     AddressSet incomingFlow = incomingFlow(program, ranges, monitor);
@@ -117,21 +165,40 @@ public final class DartPoolReferences {
         values.keySet().removeIf(k -> k.address().isUniqueAddress());
         values.put(ppKey, base);
         for (var op : instruction.getPcode()) {
+          if (DartPcodeInjectLibrary.isPoolIdentity(program, op)) continue;
           int opcode = op.getOpcode();
+          Value result = null;
           if (opcode == PcodeOp.LOAD || opcode == PcodeOp.STORE) {
             var address = read(values, op.getInput(1));
             int width = opcode == PcodeOp.LOAD ? op.getOutput().getSize() : op.getInput(2).getSize();
             RefType type = opcode == PcodeOp.LOAD ? RefType.READ : RefType.WRITE;
-            if (address != null && address.pp() && width == 8
-                && access.link(instruction.getAddress(), address.offset(), type)) references++;
+            if (address != null && address.kind() == ValueKind.PP && width == 8) {
+              if (access.link(instruction.getAddress(), address.offset(), type)) references++;
+              if (opcode == PcodeOp.LOAD) {
+                Address codeTarget = stableCodeTargets.get(address.offset());
+                if (codeTarget != null) result = Value.codeObject(codeTarget, 0);
+              }
+            } else if (opcode == PcodeOp.LOAD && width == 8 && address != null
+                && address.kind() == ValueKind.CODE_OBJECT && address.offset() == 7) {
+              // UntaggedCode::entry_point_ is at untagged +8 (+7 from tagged Code pointer).
+              result = Value.codeEntry(address.target());
+            }
+          } else if (opcode == PcodeOp.CALLIND
+              && instruction.getFlowType().isCall() && instruction.getFlowType().isComputed()) {
+            var callee = read(values, op.getInput(0));
+            if (callee != null && callee.kind() == ValueKind.CODE_ENTRY && callee.target() != null
+                && installCodeCallOverride(program, instruction.getAddress(), callee.target())) {
+              references++;
+            }
+          } else {
+            result = evaluate(values, op);
           }
-          Value result = evaluate(values, op);
           var output = op.getOutput();
           if (output != null) {
             Key key = key(output);
             values.keySet().removeIf(k -> overlap(k, key));
             if (result != null && output.getSize() < 8) {
-              result = result.pp() ? null : new Value(false,
+              result = result.kind() != ValueKind.CONSTANT ? null : Value.constant(
                   result.offset() & ((1L << (output.getSize() * 8)) - 1));
             }
             if (result != null) values.put(key, result);
@@ -144,6 +211,24 @@ public final class DartPoolReferences {
       }
     }
     return references;
+  }
+
+  private static boolean installCodeCallOverride(Program program, Address site, Address target) {
+    if (program.getFunctionManager().getFunctionAt(target) == null) return false;
+    var refs = program.getReferenceManager();
+    for (var existing : refs.getReferencesFrom(site)) {
+      if (existing.getSource() == SourceType.USER_DEFINED && existing.getReferenceType().isCall()) {
+        return false;
+      }
+      if (existing.getReferenceType() == RefType.CALL_OVERRIDE_UNCONDITIONAL) {
+        if (existing.getToAddress().equals(target)) return false;
+        if (existing.getSource() != SourceType.ANALYSIS) return false;
+        refs.delete(existing);
+      }
+    }
+    refs.addMemoryReference(site, target, RefType.CALL_OVERRIDE_UNCONDITIONAL,
+        SourceType.ANALYSIS, -1);
+    return true;
   }
 
   /** Bring validated pool identity into selected-function decompiler locals.
@@ -258,18 +343,42 @@ public final class DartPoolReferences {
     int opcode = op.getOpcode();
     if (a == null) return null;
     if (opcode == PcodeOp.COPY || opcode == PcodeOp.INT_ZEXT || opcode == PcodeOp.CAST) {
-      return !a.pp() || op.getOutput().getSize() == 8 ? a : null;
+      return a.kind() == ValueKind.CONSTANT || op.getOutput().getSize() == 8 ? a : null;
     }
     if (op.getNumInputs() != 2) return null;
     Value b = read(values, op.getInput(1));
     if (b == null) return null;
-    if (opcode == PcodeOp.INT_ADD && !(a.pp() && b.pp())) return new Value(a.pp() || b.pp(), a.offset() + b.offset());
-    if (opcode == PcodeOp.INT_SUB && !b.pp()) return new Value(a.pp(), a.offset() - b.offset());
-    if (a.pp() || b.pp()) return null;
+    if (opcode == PcodeOp.INT_ADD) {
+      if (a.kind() == ValueKind.CONSTANT && b.kind() == ValueKind.CONSTANT) {
+        return Value.constant(a.offset() + b.offset());
+      }
+      if (a.kind() == ValueKind.PP && b.kind() == ValueKind.CONSTANT) {
+        return Value.pp(a.offset() + b.offset());
+      }
+      if (b.kind() == ValueKind.PP && a.kind() == ValueKind.CONSTANT) {
+        return Value.pp(a.offset() + b.offset());
+      }
+      if (a.kind() == ValueKind.CODE_OBJECT && b.kind() == ValueKind.CONSTANT) {
+        return Value.codeObject(a.target(), a.offset() + b.offset());
+      }
+      if (b.kind() == ValueKind.CODE_OBJECT && a.kind() == ValueKind.CONSTANT) {
+        return Value.codeObject(b.target(), a.offset() + b.offset());
+      }
+      return null;
+    }
+    if (opcode == PcodeOp.INT_SUB && b.kind() == ValueKind.CONSTANT) {
+      return switch (a.kind()) {
+        case CONSTANT -> Value.constant(a.offset() - b.offset());
+        case PP -> Value.pp(a.offset() - b.offset());
+        case CODE_OBJECT -> Value.codeObject(a.target(), a.offset() - b.offset());
+        default -> null;
+      };
+    }
+    if (a.kind() != ValueKind.CONSTANT || b.kind() != ValueKind.CONSTANT) return null;
     return switch (opcode) {
-      case PcodeOp.INT_LEFT -> b.offset() >= 0 && b.offset() < 64 ? new Value(false, a.offset() << b.offset()) : null;
-      case PcodeOp.INT_OR -> new Value(false, a.offset() | b.offset());
-      case PcodeOp.INT_AND -> new Value(false, a.offset() & b.offset());
+      case PcodeOp.INT_LEFT -> b.offset() >= 0 && b.offset() < 64 ? Value.constant(a.offset() << b.offset()) : null;
+      case PcodeOp.INT_OR -> Value.constant(a.offset() | b.offset());
+      case PcodeOp.INT_AND -> Value.constant(a.offset() & b.offset());
       default -> null;
     };
   }
@@ -277,7 +386,7 @@ public final class DartPoolReferences {
   private static Key key(Varnode node) { return new Key(node.getAddress(), node.getSize()); }
 
   private static Value read(Map<Key, Value> values, Varnode node) {
-    return node.isConstant() ? new Value(false, node.getOffset()) : values.get(key(node));
+    return node.isConstant() ? Value.constant(node.getOffset()) : values.get(key(node));
   }
 
   private static boolean overlap(Key a, Key b) {

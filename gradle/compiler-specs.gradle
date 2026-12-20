@@ -49,13 +49,48 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
                   'R11', 'R12', 'R13', 'THR', 'PP'], fp: (0..15).collect { 'XMM' + it },
             scratch: ['R11'], field: 'RSI', mint: ['RAX', 'RBX'], range: ['RAX', 'RBX'],
             barrier: ['RAX', 'RDX', 'R13'])
-        // InitStaticField calls into Dart or the runtime. Retain the ordinary
-        // managed clobbers and result, with Field as its only input.
-        def init = x64.default_proto.prototype[0].clone()
-        init.@name = '__dart_static_init'
-        def input = init.input[0]
-        input.pentry.findAll { it.register && it.register[0].@name != 'RDX' }.each { input.remove(it) }
-        x64.append(init)
+        // GenerateWriteBarrierWrappersStub preserves every GPR (including RDX)
+        // and XMM0..14; only TMP (R11) and FpuTMP (XMM15) are scratch.
+        ['RBX', 'RCX', 'RDX', 'RSI', 'RDI', 'R8', 'R9', 'R10', 'R12', 'R13'].each { obj ->
+            def model = x64.prototype.find { it.@name == '__dart_stack_check' }.clone()
+            model.@name = '__dart_barrier_' + obj
+            def stack = model.input[0].pentry[0]
+            model.input[0].remove(stack)
+            ['RAX', obj].each { r ->
+                model.input[0].appendNode('pentry', [minsize: 1, maxsize: 8]).appendNode('register', [name: r])
+            }
+            model.input[0].append(stack)
+            def xmm15 = model.unaffected.register.find { it.@name == 'XMM15' }
+            if (xmm15 != null) {
+                model.unaffected[0].remove(xmm15)
+                model.killedbycall[0].append(xmm15)
+            }
+            x64.append(model)
+        }
+        // Helpers that transition into Dart/runtime retain ordinary managed
+        // clobbers and return in RAX, with fixed SDK input registers.
+        def managedCall = { name, regs, stackOffsets = [] ->
+            def model = x64.default_proto.prototype[0].clone()
+            model.@name = name
+            def inp = model.input[0]
+            inp.pentry.findAll { it.register }.each { inp.remove(it) }
+            def stack = inp.pentry[0]
+            inp.remove(stack)
+            regs.each { r ->
+                inp.appendNode('pentry', [minsize: 1, maxsize: 8]).appendNode('register', [name: r])
+            }
+            stackOffsets.each { off ->
+                inp.appendNode('pentry', [minsize: 8, maxsize: 8])
+                    .appendNode('addr', [space: 'stack', offset: off])
+            }
+            if (stackOffsets.isEmpty()) inp.append(stack)
+            x64.append(model)
+        }
+        managedCall('__dart_static_init', ['RDX'])
+        managedCall('__dart_call_init', ['RAX'])
+        managedCall('__dart_call_suspend_value', ['RAX'])
+        managedCall('__dart_call_suspend_typed', ['RAX', 'RDX'])
+        managedCall('__dart_call_suspend_return', [], [16, 8])
         write('x64dart-managed', x64)
 
         // Older ARM64 databases may already have __dart_* dynamic prototypes.

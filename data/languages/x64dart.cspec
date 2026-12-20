@@ -96,4 +96,13 @@
       <output name="value" size="8" />
     </pcode>
   </callotherfixup>
+  <callotherfixup targetop="dart_barrier_mask">
+    <pcode dynamic="true">
+      <input name="loaded" size="4" />
+      <output name="value" size="4" />
+    </pcode>
+  </callotherfixup>
+  <callfixup name="dart_caller_frame_effect">
+    <pcode dynamic="true" />
+  </callfixup>
 </compiler_spec>

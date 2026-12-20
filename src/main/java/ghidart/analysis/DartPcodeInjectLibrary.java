@@ -44,6 +44,9 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
     if (type == InjectPayload.CALLOTHERFIXUP_TYPE && "dart_pool_value".equals(name)) {
       return new PoolValue(source);
     }
+    if (type == InjectPayload.CALLOTHERFIXUP_TYPE && "dart_barrier_mask".equals(name)) {
+      return new BarrierMask(source);
+    }
     if (type == InjectPayload.CALLFIXUP_TYPE && FRAME_EFFECT.equals(name)) {
       long base = uniqueBase;
       uniqueBase += 32;
@@ -57,11 +60,14 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
     return new RuntimeStub(source, base);
   }
 
-  /** The decoder marker is an identity for all machine-only consumers. */
+  /** The decoder markers are identities for all machine-only consumers. */
   static boolean isPoolIdentity(Program program, PcodeOp op) {
-    return op.getOpcode() == PcodeOp.CALLOTHER && op.getNumInputs() == 2
-        && op.getOutput() != null && op.getOutput().equals(op.getInput(1))
-        && "dart_pool_value".equals(program.getLanguage().getUserDefinedOpName((int) op.getInput(0).getOffset()));
+    if (op.getOpcode() != PcodeOp.CALLOTHER || op.getNumInputs() != 2 || op.getOutput() == null) {
+      return false;
+    }
+    String name = program.getLanguage().getUserDefinedOpName((int) op.getInput(0).getOffset());
+    return ("dart_pool_value".equals(name) && op.getOutput().equals(op.getInput(1)))
+        || "dart_barrier_mask".equals(name);
   }
 
   @Override
@@ -85,10 +91,31 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
     }
   }
 
+  /** Expose the Dart VM invariant that write_barrier_mask only tests low tag bits
+   * (<= 0x3f) at proved x64 StoreBarrier sites. This lets Ghidra's dead-bit
+   * analysis discard stale upper bytes of R11 after MOV R11B; SHR R11D, 2.
+   */
+  private static final class BarrierMask extends ghidra.program.model.lang.InjectPayloadCallother {
+    BarrierMask(String source) { super(source); }
+
+    @Override
+    public PcodeOp[] getPcode(Program program, InjectContext context) {
+      var input = context.inputlist.getFirst();
+      var output = context.output.getFirst();
+      if (!DartX64Helpers.isBarrierMask(program, context.baseAddr)) {
+        return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.COPY,
+            new Varnode[] {input}, output)};
+      }
+      var constants = program.getAddressFactory().getConstantSpace();
+      return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.INT_AND,
+          new Varnode[] {input, new Varnode(constants.getAddress(0x3f), 4)}, output)};
+    }
+  }
+
   /** A normal call prototype cannot describe a write below the caller's FP.
    * Keep the original CALL (the official recursion guard prevents reinjection),
-   * then invalidate just the machine-proved slot. The userop observes its
-   * post-call value; it does not allocate an object or compute a fake value.
+   * then invalidate just the machine-proved slot. On x64, SuspendStubs resume
+   * past their 5-byte suspend epilogue (kResumePcDistance = 5).
    */
   private static final class CallerFrame extends InjectPayloadCallfixup {
     private final long temporaryBase;
@@ -116,9 +143,11 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
         if ("dart_frame_slot_after_call".equals(program.getLanguage().getUserDefinedOpName(i))) userop = i;
       }
       if (userop < 0) throw new IllegalStateException("Missing caller-frame observation operation");
+      var fp = program.getRegister("FP");
+      if (fp == null) fp = program.getRegister("RBP");
       return new PcodeOp[] {call,
           new PcodeOp(context.baseAddr, 1, PcodeOp.INT_ADD, new Varnode[] {
-              new Varnode(program.getRegister("FP").getAddress(), 8),
+              new Varnode(fp.getAddress(), 8),
               new Varnode(constants.getAddress(slot), 8)}, address),
           new PcodeOp(context.baseAddr, 2, PcodeOp.CALLOTHER, new Varnode[] {
               new Varnode(constants.getAddress(userop), 4), address}, value),

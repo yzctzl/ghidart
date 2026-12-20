@@ -42,7 +42,7 @@ public class VerifyDartX64 extends GhidraScript {
           "ABI storage " + i + ": " + slots[i]);
     }
     require(slots[9].isStackStorage() && slots[9].getStackOffset() == 8, "stack return address");
-    var block = p.getMemory().createInitializedBlock("managed", toAddr(0x1000), 0x500, (byte) 0, monitor, false);
+    var block = p.getMemory().createInitializedBlock("managed", toAddr(0x1000), 0x800, (byte) 0, monitor, false);
     block.setExecute(true);
 
     // Unaligned frame; load [PP+0x17] then return. The slot is at 0x18.
@@ -161,6 +161,12 @@ public class VerifyDartX64 extends GhidraScript {
     var late = decompile(caller);
     require("__dart_late_error".equals(overrideName(0x1307))
         && !late.contains(barrier.getName() + "(") && !late.contains("extraout_"), late);
+    facts.add(record.add(16),
+        "{\"kind\":\"RootReference\",\"name\":\"object_store.range_error_stub_without_fpu_regs_stub\"}");
+    require(analyzer.added(p, selection, monitor, log), log.toString());
+    var ranged = decompile(caller);
+    require("__dart_range_error".equals(overrideName(0x1307))
+        && !ranged.contains(barrier.getName() + "("), "range error alias " + ranged);
     facts.remove(record.add(16));
     require(analyzer.added(p, selection, monitor, log), log.toString());
     require(overrideName(0x1307) == null && "__dart_array_barrier".equals(overrideName(0x1310)),
@@ -211,6 +217,54 @@ public class VerifyDartX64 extends GhidraScript {
     var uses = DartValueAnalyzer.savedValues(p, indexed).uses();
     require(uses.stream().noneMatch(u -> u.kind().equals("call-target") && u.origin() == null)
         && !indexed.getCalledFunctions(monitor).contains(mint), "false dispatch: " + uses);
+
+    // x64 StoreBarrier: MOV R11B,[RBX-1]; SHR R11D,2; AND R11D,[THR+0x38];
+    // TEST [RAX-1],R11B; JZ done; CALL wrapper. Stale upper bytes of R11 must
+    // not survive as extraout_R11 or CONCAT71, and RDX must survive wrapper.
+    discover(0x1580, "554889e55dc3");
+    var storeBarrier = discover(0x1500,
+        "554889e548894317448a5bff41c1eb0245235e38448458ff7405e8610000004889d05dc3");
+    var badBarrier = discover(0x1540,
+        "554889e5448a5bff41c1eb0345235e38448458ff7405e8250000004889d05dc3");
+    var barrierSet = new AddressSet(storeBarrier.getBody());
+    barrierSet.add(badBarrier.getBody());
+    require(analyzer.added(p, barrierSet, monitor, log), log.toString());
+    require("__dart_barrier_RBX".equals(overrideName(0x151a)), "StoreBarrier wrapper override");
+    require(overrideName(0x1556) == null, "wrong shift count accepted as StoreBarrier");
+    var barrierC = decompile(storeBarrier);
+    require(!barrierC.contains("extraout_R11") && !barrierC.contains("CONCAT")
+        && !barrierC.contains("extraout_RDX"), "dirty StoreBarrier C: " + barrierC);
+
+    // x64 InitSuspendableFunctionStub + SuspendStub (kResumePcDistance == 5).
+    discover(0x1600, "554889e54d8b57175041ff96400200004889ec5d488945f0c3");
+    var suspendBytes = HexFormat.of().parseHex("488b5df0488d4df04829e1554889e5488b550048895af090904889ec5dc3");
+    p.getMemory().setBytes(toAddr(0x1640), suspendBytes);
+    var suspendRange = new AddressSet(toAddr(0x1640), toAddr(0x1640 + suspendBytes.length - 1));
+    var disStub = new ghidra.app.cmd.disassemble.DisassembleCommand(toAddr(0x1640), suspendRange, true);
+    disStub.enableCodeAnalysis(false);
+    disStub.applyTo(p, monitor);
+    p.getFunctionManager().createFunction("Stub_Await", toAddr(0x1640), suspendRange, SourceType.ANALYSIS);
+    var asyncBytes = HexFormat.of().parseHex(
+        "554889e54883ec18e873ffffffe8aeffffff4889ec5dc348c7c0371300004889ec5dc3");
+    p.getMemory().setBytes(toAddr(0x1680), asyncBytes);
+    var asyncRange = new AddressSet(toAddr(0x1680), toAddr(0x1680 + asyncBytes.length - 1));
+    var dis = new ghidra.app.cmd.disassemble.DisassembleCommand(toAddr(0x1680), asyncRange, true);
+    dis.enableCodeAnalysis(false);
+    dis.applyTo(p, monitor);
+    Address resumeSeed = ghidart.analysis.DartX64Helpers.suspendResumeSeed(p, toAddr(0x168d), asyncRange);
+    require(toAddr(0x1697).equals(resumeSeed), "x64 resume PC seed: " + resumeSeed);
+    var disResume = new ghidra.app.cmd.disassemble.DisassembleCommand(resumeSeed, asyncRange, true);
+    disResume.enableCodeAnalysis(false);
+    disResume.applyTo(p, monitor);
+    // Simulate DartAotAnalyzer setting the resume fallthrough before ABI runs.
+    p.getListing().getInstructionAt(toAddr(0x168d)).setFallThrough(resumeSeed);
+    var asyncCaller = p.getFunctionManager().createFunction("async_caller", toAddr(0x1680), asyncRange, SourceType.ANALYSIS);
+    require(asyncCaller != null && asyncCaller.getBody().contains(toAddr(0x1697)), "async body missing resume");
+    require(analyzer.added(p, new AddressSet(asyncCaller.getEntryPoint()), monitor, log), log.toString());
+    require("__dart_call_init".equals(overrideName(0x1688)), "InitAsync override");
+    require("__dart_call_suspend_value".equals(overrideName(0x168d)), "SuspendStub override");
+    var asyncC = decompile(asyncCaller);
+    require(asyncC.contains("1337"), "post-await body truncated: " + asyncC);
   }
 
   private String overrideName(long site) {

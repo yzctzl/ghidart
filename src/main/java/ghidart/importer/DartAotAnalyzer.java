@@ -209,6 +209,9 @@ public final class DartAotAnalyzer {
             DartAotAnalyzer.class.getSimpleName(),
             "Restricted disassembly was incomplete: " + command.getStatusMsg());
       }
+      if (DartTarget.of(program) == DartTarget.X64) {
+        disassembleX64SuspendResumes(program, base, units, ranges, monitor);
+      }
     }
 
     DiscoveryStats stats = new DiscoveryStats();
@@ -292,6 +295,65 @@ public final class DartAotAnalyzer {
           + " existing bodies differing from decoded payloads; no forced replacement was made.");
     }
     return stats;
+  }
+
+  /** x64 SuspendStubs resume 5 bytes past CALL (after MOV RSP,RBP; POP RBP; RET).
+   * Disassemble those resume points within their owning CodeUnit before function
+   * bodies and pool/thread references are published.
+   */
+  private static void disassembleX64SuspendResumes(Program program, Address base,
+      java.util.List<DartCodeIndex.CodeUnit> units, AddressSet ranges, TaskMonitor monitor)
+      throws CancelledException {
+    var rbx = program.getRegister("RBX");
+    var listing = program.getListing();
+    var payloads = new java.util.TreeMap<Address, AddressSet>();
+    var stubs = new java.util.ArrayList<Address>();
+    for (var unit : units) {
+      monitor.checkCancelled();
+      Address start = base.add(unit.start());
+      Address end = base.add(unit.end() - 1);
+      var payload = new AddressSet(start, end);
+      payloads.put(start, payload);
+      if (unit.primaryEntry() == null || unit.end() - unit.start() > 4096) continue;
+      Address entry = base.add(unit.primaryEntry());
+      var first = listing.getInstructionAt(entry);
+      if (first == null || !"MOV".equals(first.getMnemonicString())
+          || !rbx.equals(first.getRegister(0))) continue;
+      var effect = ghidart.analysis.DartX64Helpers.frameEffect(program, entry, payload);
+      if (effect != null && !effect.init()) stubs.add(entry);
+    }
+    if (stubs.isEmpty()) return;
+    var refs = program.getReferenceManager();
+    for (int round = 0; round < 16; round++) {
+      var resumeSeeds = new AddressSet();
+      var resumeCalls = new java.util.ArrayList<java.util.Map.Entry<Address, Address>>();
+      for (Address stub : stubs) {
+        monitor.checkCancelled();
+        for (var ref : refs.getReferencesTo(stub)) {
+          if (!ref.getReferenceType().isCall()) continue;
+          Address site = ref.getFromAddress();
+          var floor = payloads.floorEntry(site);
+          if (floor == null || !floor.getValue().contains(site)) continue;
+          Address resume = ghidart.analysis.DartX64Helpers.suspendResumeSeed(
+              program, site, floor.getValue());
+          if (resume != null) {
+            resumeSeeds.add(resume);
+            resumeCalls.add(java.util.Map.entry(site, resume));
+          }
+        }
+      }
+      if (resumeSeeds.isEmpty()) break;
+      var command = new DisassembleCommand(resumeSeeds, ranges, true);
+      command.enableCodeAnalysis(false);
+      command.applyTo(program, monitor);
+      for (var pair : resumeCalls) {
+        var call = listing.getInstructionAt(pair.getKey());
+        if (call != null && !call.isFallThroughOverridden()
+            && listing.getInstructionAt(pair.getValue()) != null) {
+          call.setFallThrough(pair.getValue());
+        }
+      }
+    }
   }
 
   /** Code ownership and return behavior are independent; F5 needs both. */

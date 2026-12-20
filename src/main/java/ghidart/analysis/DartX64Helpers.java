@@ -2,6 +2,10 @@ package ghidart.analysis;
 
 import ghidart.target.DartTarget;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressSetView;
+import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.UnsignedLongLongDataType;
+import ghidra.program.model.data.VoidDataType;
 import ghidra.program.model.lang.Register;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Instruction;
@@ -9,15 +13,22 @@ import ghidra.program.model.listing.Program;
 import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.pcode.Varnode;
 import ghidra.program.model.scalar.Scalar;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /** x64 SDK call contracts from Code identities or machine-only slow paths. */
-final class DartX64Helpers implements DartThreadCalls.Helpers {
+public final class DartX64Helpers implements DartThreadCalls.Helpers {
+  private static final Set<String> BARRIER_REGS = Set.of(
+      "RBX", "RCX", "RDX", "RSI", "RDI", "R8", "R9", "R10", "R12", "R13");
+
+  private final Program program;
   private final Map<Address, DartThreadCalls.Contract> targets = new HashMap<>();
 
   DartX64Helpers(Program program, Map<Address, DartStubContracts.Role> roles) {
+    this.program = program;
     for (var entry : roles.entrySet()) {
       var target = entry.getKey();
       var role = entry.getValue();
@@ -27,21 +38,72 @@ final class DartX64Helpers implements DartThreadCalls.Helpers {
     }
   }
 
+  private record Helper(String name, List<String> parameters, DataType returnType,
+      boolean noReturn) implements DartThreadCalls.Contract {
+    public String prototype(Program program) { return null; }
+  }
+
   private static final DartThreadCalls.Contract STACK_CHECK =
       DartStubContracts.fixed(DartTarget.X64, DartStubContracts.Role.GUARD_FPU);
 
+  public record FrameEffect(long slot, boolean init, boolean typed) {
+    DartThreadCalls.Contract contract() {
+      if (typed) {
+        return new Helper("__dart_call_suspend_typed",
+            List.of("argument", "type_args"), UnsignedLongLongDataType.dataType, false);
+      }
+      return new Helper(init ? "__dart_call_init" : "__dart_call_suspend_value",
+          List.of(init ? "type_args" : "argument"), UnsignedLongLongDataType.dataType, false);
+    }
+  }
+
+  @Override
   public boolean isSharedTail(Function tail) {
-    return false;
+    return suspendReturn(program, tail) != null;
+  }
+
+  @Override
+  public DartThreadCalls.Contract recognize(Function caller, Instruction call) {
+    if (!is(call, "CALL")) return null;
+    Address directTarget = call.getFlowType().isComputed() ? null : directCallTarget(call);
+    if (directTarget != null) {
+      if (!targets.containsKey(directTarget)) {
+        var callee = program.getFunctionManager().getFunctionAt(directTarget);
+        var effect = callee == null ? null : frameEffect(program, callee);
+        DartThreadCalls.updateFrameFixup(program, callee, effect == null ? null : effect.slot());
+        var contract = effect != null ? effect.contract()
+            : (callee != null && suspendReturn(program, callee) != null
+                ? new Helper("__dart_call_suspend_value",
+                    List.of("completion_value"), UnsignedLongLongDataType.dataType, false)
+                : null);
+        targets.put(directTarget, contract);
+      }
+      var direct = targets.get(directTarget);
+      if (direct != null) {
+        if ("__dart_call_suspend_value".equals(direct.name())
+            || "__dart_call_suspend_typed".equals(direct.name())) {
+          Address resume = suspendResumeTarget(program, call.getAddress());
+          if (resume != null && !call.isFallThroughOverridden()) {
+            call.setFallThrough(resume);
+          }
+        }
+        return direct;
+      }
+    }
+    var barrier = barrierAt(caller, call);
+    if (barrier != null) return barrier;
+    if (call.getFlowType().isComputed() && threadOffset(call, 0) >= 0) {
+      var owner = program.getFunctionManager().getFunctionContaining(call.getAddress());
+      var tail = owner == null ? null : suspendReturn(program, owner);
+      if (tail != null) return tail;
+      return stackCheckAt(caller, call);
+    }
+    return null;
   }
 
   // CheckStackOverflowInstr branches to a slow path that preserves live
   // inputs and rejoins the exact fallthrough of the original guard.
-  public DartThreadCalls.Contract recognize(Function caller, Instruction call) {
-    if (!is(call, "CALL")) return null;
-    if (!call.getFlowType().isComputed() && call.getFlows().length == 1) {
-      return targets.get(call.getFlows()[0]);
-    }
-    if (threadOffset(call, 0) < 0) return null;
+  private static DartThreadCalls.Contract stackCheckAt(Function caller, Instruction call) {
     var resume = call.getNext();
     if (!is(resume, "JMP") || !resume.getAddress().equals(call.getFallThrough())
         || !caller.getBody().contains(resume.getAddress())) return null;
@@ -56,6 +118,259 @@ final class DartX64Helpers implements DartThreadCalls.Helpers {
         || !caller.getBody().contains(cmp.getAddress()) || threadOffset(cmp, 1) < 0
         || !caller.getProgram().getRegister("RSP").equals(cmp.getRegister(0))) return null;
     return STACK_CHECK;
+  }
+
+  /** Recognize Assembler::StoreBarrier / ArrayStoreBarrier's overlap mask:
+   * MOV R11B,[obj-1]; SHR R11D,2; AND R11D,[THR+mask]; TEST [val-1],R11B; JZ done.
+   * Dart's write_barrier_mask only tests bits 0..1 (<= 0x3f), so stale upper
+   * bytes of R11 never participate in the test.
+   */
+  public static boolean isBarrierMask(Program program, Address address) {
+    var ins = program.getListing().getInstructionAt(address);
+    return barrierCheck(ins) != null;
+  }
+
+  private record BarrierCheck(Register object, Register value, Instruction mov, Instruction jz) {}
+
+  private static BarrierCheck barrierCheck(Instruction and) {
+    if (!is(and, "AND") || threadOffset(and, 1) < 0) return null;
+    var program = and.getProgram();
+    var r11d = program.getRegister("R11D");
+    var r11b = program.getRegister("R11B");
+    if (!r11d.equals(and.getRegister(0))) return null;
+    var shr = and.getPrevious();
+    if (!is(shr, "SHR") || !and.getAddress().equals(shr.getFallThrough())
+        || !r11d.equals(shr.getRegister(0)) || scalar(shr, 1) != 2) return null;
+    var mov = shr.getPrevious();
+    if (!is(mov, "MOV") || !shr.getAddress().equals(mov.getFallThrough())
+        || !r11b.equals(mov.getRegister(0))) return null;
+    var object = tagBase(mov, 1);
+    if (object == null) return null;
+    var test = and.getNext();
+    if (!is(test, "TEST") || !test.getAddress().equals(and.getFallThrough())
+        || !r11b.equals(test.getRegister(1))) return null;
+    var value = tagBase(test, 0);
+    if (value == null) return null;
+    var jz = test.getNext();
+    if (!is(jz, "JZ") || !jz.getAddress().equals(test.getFallThrough())
+        || jz.getFlows().length != 1) return null;
+    return new BarrierCheck(object, value, mov, jz);
+  }
+
+  /** StoreBarrier and ArrayStoreBarrier in assembler_x64.cc.
+   * Matches both PC-relative WriteBarrierWrappers calls and indirect THR calls.
+   */
+  private static DartThreadCalls.Contract barrierAt(Function caller, Instruction call) {
+    var program = caller.getProgram();
+    if (!caller.getBody().contains(call.getAddress())) return null;
+    if (call.getFlowType().isComputed() && threadOffset(call, 0) < 0) return null;
+    var rax = program.getRegister("RAX");
+    int pushes = 0;
+    Register movedObject = null;
+    var cursor = call.getPrevious();
+    for (int i = 0; i < 4 && cursor != null && caller.getBody().contains(cursor.getAddress()); i++) {
+      if (is(cursor, "JZ")) break;
+      var next = cursor.getFallThrough();
+      if (next == null || !(i == 0 ? call.getAddress().equals(next) : true)) return null;
+      if (is(cursor, "PUSH") && cursor.getRegister(0) != null) {
+        pushes++;
+      } else if (is(cursor, "MOV") && cursor.getRegister(0) != null && cursor.getRegister(1) != null) {
+        if (rax.equals(cursor.getRegister(1)) && !rax.equals(cursor.getRegister(0))) {
+          movedObject = cursor.getRegister(0);
+        } else if (!rax.equals(cursor.getRegister(0))) {
+          return null;
+        }
+      } else {
+        return null;
+      }
+      var prev = cursor.getPrevious();
+      if (prev == null || !cursor.getAddress().equals(prev.getFallThrough())) return null;
+      cursor = prev;
+    }
+    if (!is(cursor, "JZ") || cursor.getFlows().length != 1) return null;
+    var test = cursor.getPrevious();
+    if (test == null || !cursor.getAddress().equals(test.getFallThrough())) return null;
+    var and = test.getPrevious();
+    var check = and == null ? null : barrierCheck(and);
+    if (check == null || !check.jz().getAddress().equals(cursor.getAddress())) return null;
+    // Verify the JZ skips exactly over the call and any matching POPs.
+    Address after = call.getFallThrough();
+    for (int i = 0; i < pushes; i++) {
+      if (after == null) return null;
+      var pop = program.getListing().getInstructionAt(after);
+      if (!is(pop, "POP")) return null;
+      after = pop.getFallThrough();
+    }
+    if (after == null || !after.equals(cursor.getFlows()[0])) return null;
+    Register object = rax.equals(check.object()) && movedObject != null ? movedObject : check.object();
+    if (!BARRIER_REGS.contains(object.getName())) return null;
+    if (program.getRegister("RDX").equals(object) && isArrayStoreBefore(caller, check.mov(), after)) {
+      return DartStubContracts.fixed(DartTarget.X64, DartStubContracts.Role.ARRAY_BARRIER);
+    }
+    return new Helper("__dart_barrier_" + object.getName(),
+        List.of("value", "object"), VoidDataType.dataType, false);
+  }
+
+  private static boolean isArrayStoreBefore(Function caller, Instruction mov, Address done) {
+    var program = caller.getProgram();
+    var r13 = program.getRegister("R13");
+    var cursor = mov.getPrevious();
+    // Skip optional Smi check: TEST AL,1; JZ done
+    if (is(cursor, "JZ") && cursor.getFlows().length == 1 && done.equals(cursor.getFlows()[0])) {
+      var smiTest = cursor.getPrevious();
+      if (is(smiTest, "TEST") && cursor.getAddress().equals(smiTest.getFallThrough())) {
+        cursor = smiTest.getPrevious();
+      }
+    }
+    if (!is(cursor, "MOV") || !caller.getBody().contains(cursor.getAddress())) return false;
+    var op0 = cursor.getOpObjects(0);
+    return op0.length == 1 && r13.equals(op0[0]);
+  }
+
+  static FrameEffect frameEffect(Program program, Function function) {
+    return function == null ? null : frameEffect(program, function.getEntryPoint(), function.getBody());
+  }
+
+  /** Identify x64 InitSuspendableFunctionStub and SuspendStub structurally,
+   * independently of THR offsets, object layouts, or symbol names.
+   */
+  public static FrameEffect frameEffect(Program program, Address entry, AddressSetView body) {
+    if (entry == null || body == null || body.getNumAddresses() > 4096) return null;
+    var listing = program.getListing();
+    var first = listing.getInstructionAt(entry);
+    if (first == null) return null;
+    var rbp = program.getRegister("RBP");
+    var rsp = program.getRegister("RSP");
+    var rax = program.getRegister("RAX");
+    var rbx = program.getRegister("RBX");
+    var rcx = program.getRegister("RCX");
+    var rdx = program.getRegister("RDX");
+    var r10 = program.getRegister("R10");
+
+    // InitSuspendableFunctionStub: 9-instruction straight-line helper.
+    if (is(first, "PUSH") && rbp.equals(first.getRegister(0))) {
+      var code = new ArrayList<Instruction>(10);
+      for (var ins : listing.getInstructions(body, true)) {
+        code.add(ins);
+        if (code.size() > 10) break;
+      }
+      if (code.size() == 9
+          && isMoveReg(code.get(1), rbp, rsp)
+          && is(code.get(2), "MOV") && r10.equals(code.get(2).getRegister(0))
+          && poolOffset(code.get(2), 1) >= 0
+          && is(code.get(3), "PUSH") && rax.equals(code.get(3).getRegister(0))
+          && is(code.get(4), "CALL") && threadOffset(code.get(4), 0) >= 0
+          && isMoveReg(code.get(5), rsp, rbp)
+          && is(code.get(6), "POP") && rbp.equals(code.get(6).getRegister(0))
+          && is(code.get(7), "MOV") && rax.equals(code.get(7).getRegister(1))
+          && is(code.get(8), "RET")) {
+        Long slot = baseDisp(code.get(7), 0, rbp);
+        if (slot != null && slot < 0 && slot % 8 == 0) {
+          return new FrameEffect(slot, true, false);
+        }
+      }
+      return null;
+    }
+
+    // SuspendStub: reads caller suspend state [RBP+slot] into RBX, computes
+    // frame size into RCX, enters stub frame, updates parent [RDX+slot], returns.
+    Long slot = is(first, "MOV") && rbx.equals(first.getRegister(0)) ? baseDisp(first, 1, rbp) : null;
+    if (slot == null || slot >= 0 || slot % 8 != 0) return null;
+    var code = new ArrayList<Instruction>();
+    for (var ins : listing.getInstructions(body, true)) code.add(ins);
+    if (code.size() < 12) return null;
+    if (!is(code.get(1), "LEA") || !rcx.equals(code.get(1).getRegister(0))
+        || baseDisp(code.get(1), 1, rbp) == null
+        || !is(code.get(2), "SUB") || !rcx.equals(code.get(2).getRegister(0))
+        || !rsp.equals(code.get(2).getRegister(1))
+        || !is(code.get(3), "PUSH") || !rbp.equals(code.get(3).getRegister(0))
+        || !isMoveReg(code.get(4), rbp, rsp)) return null;
+    boolean typed = is(code.get(5), "PUSH") && rdx.equals(code.get(5).getRegister(0));
+    boolean parentWrite = false;
+    boolean leave = false;
+    for (int i = 5; i + 1 < code.size(); i++) {
+      var a = code.get(i);
+      var b = code.get(i + 1);
+      if (is(a, "MOV") && rdx.equals(a.getRegister(0)) && isIndirectReg(a, 1, rbp)
+          && is(b, "MOV") && rbx.equals(b.getRegister(1))
+          && slot.equals(baseDisp(b, 0, rdx)) && b.getAddress().equals(a.getFallThrough())) {
+        parentWrite = true;
+      }
+      if (i + 2 < code.size() && isMoveReg(a, rsp, rbp)
+          && is(b, "POP") && rbp.equals(b.getRegister(0))
+          && is(code.get(i + 2), "RET")) {
+        leave = true;
+      }
+    }
+    return parentWrite && leave ? new FrameEffect(slot, false, typed) : null;
+  }
+
+  /** x64 SuspendStubABI::kResumePcDistance == 5 (MOV RSP,RBP; POP RBP; RET).
+   * Return the decoded resume instruction inside the caller when present.
+   */
+  public static Address suspendResumeTarget(Program program, Address callSite) {
+    var caller = program.getFunctionManager().getFunctionContaining(callSite);
+    if (caller == null) return null;
+    Address resume = suspendResumeAddress(program, callSite);
+    return resume != null && caller.getBody().contains(resume)
+        && program.getListing().getInstructionAt(resume) != null ? resume : null;
+  }
+
+  /** Return an undecoded x64 resume address within the given CodeUnit payload. */
+  public static Address suspendResumeSeed(Program program, Address callSite, AddressSetView payload) {
+    Address resume = suspendResumeAddress(program, callSite);
+    return resume != null && payload.contains(resume)
+        && program.getListing().getInstructionAt(resume) == null ? resume : null;
+  }
+
+  private static Address suspendResumeAddress(Program program, Address callSite) {
+    var listing = program.getListing();
+    var call = listing.getInstructionAt(callSite);
+    if (!is(call, "CALL")) return null;
+    Address fall = call.getDefaultFallThrough();
+    if (fall == null) return null;
+    var rbp = program.getRegister("RBP");
+    var rsp = program.getRegister("RSP");
+    var mov = listing.getInstructionAt(fall);
+    if (!isMoveReg(mov, rsp, rbp) || mov.getFallThrough() == null) return null;
+    var pop = listing.getInstructionAt(mov.getFallThrough());
+    if (!is(pop, "POP") || !rbp.equals(pop.getRegister(0)) || pop.getFallThrough() == null) return null;
+    var ret = listing.getInstructionAt(pop.getFallThrough());
+    if (!is(ret, "RET")) return null;
+    Address resume = ret.getAddress().add(1);
+    return resume.equals(fall.add(5)) ? resume : null;
+  }
+
+  /** GenerateReturnStub on x64: read caller suspend state into RBX, leave caller
+   * frame, enter stub frame, push [RBX, RAX] and call [THR+off].
+   */
+  private static DartThreadCalls.Contract suspendReturn(Program program, Function function) {
+    if (function == null || function.getBody().getNumAddresses() > 64) return null;
+    var body = new ArrayList<Instruction>(12);
+    for (var ins : program.getListing().getInstructions(function.getBody(), true)) {
+      body.add(ins);
+      if (body.size() > 12) return null;
+    }
+    if (body.size() != 11) return null;
+    var rbp = program.getRegister("RBP");
+    var rsp = program.getRegister("RSP");
+    var rax = program.getRegister("RAX");
+    var rbx = program.getRegister("RBX");
+    Long slot = is(body.get(0), "MOV") && rbx.equals(body.get(0).getRegister(0))
+        ? baseDisp(body.get(0), 1, rbp) : null;
+    if (slot == null || slot >= 0 || slot % 8 != 0) return null;
+    if (!isMoveReg(body.get(1), rsp, rbp)
+        || !is(body.get(2), "POP") || !rbp.equals(body.get(2).getRegister(0))
+        || !is(body.get(3), "PUSH") || !rbp.equals(body.get(3).getRegister(0))
+        || !isMoveReg(body.get(4), rbp, rsp)
+        || !is(body.get(5), "PUSH") || !rbx.equals(body.get(5).getRegister(0))
+        || !is(body.get(6), "PUSH") || !rax.equals(body.get(6).getRegister(0))
+        || !is(body.get(7), "CALL") || threadOffset(body.get(7), 0) < 0
+        || !isMoveReg(body.get(8), rsp, rbp)
+        || !is(body.get(9), "POP") || !rbp.equals(body.get(9).getRegister(0))
+        || !is(body.get(10), "RET")) return null;
+    return new Helper("__dart_call_suspend_return",
+        List.of("suspend_state", "completion_value"), UnsignedLongLongDataType.dataType, false);
   }
 
   // GenerateInit[Late]StaticFieldStub pushes the incoming Field. The
@@ -121,6 +436,59 @@ final class DartX64Helpers implements DartThreadCalls.Helpers {
         || !(parts[1] instanceof Scalar offset)) return -1;
     long bytes = offset.getSignedValue();
     return bytes > 0 && bytes % 8 == 0 ? bytes : -1;
+  }
+
+  private static long poolOffset(Instruction ins, int operand) {
+    var parts = ins.getOpObjects(operand);
+    if (parts.length != 2 || !ins.getProgram().getRegister("PP").equals(parts[0])
+        || !(parts[1] instanceof Scalar offset)) return -1;
+    return offset.getSignedValue();
+  }
+
+  private static Register tagBase(Instruction ins, int operand) {
+    var parts = ins.getOpObjects(operand);
+    if (parts.length == 2 && parts[0] instanceof Register reg && reg.getMinimumByteSize() == 8
+        && parts[1] instanceof Scalar offset && offset.getSignedValue() == -1) {
+      return reg;
+    }
+    return null;
+  }
+
+  private static Long baseDisp(Instruction ins, int operand, Register base) {
+    var parts = ins.getOpObjects(operand);
+    if (parts.length == 2 && base.equals(parts[0]) && parts[1] instanceof Scalar offset) {
+      return offset.getSignedValue();
+    }
+    return null;
+  }
+
+  private static boolean isIndirectReg(Instruction ins, int operand, Register base) {
+    var parts = ins.getOpObjects(operand);
+    if (parts.length == 1 && base.equals(parts[0])) return true;
+    return parts.length == 2 && base.equals(parts[0])
+        && parts[1] instanceof Scalar offset && offset.getSignedValue() == 0;
+  }
+
+  private static boolean isMoveReg(Instruction ins, Register dst, Register src) {
+    return is(ins, "MOV") && dst.equals(ins.getRegister(0)) && src.equals(ins.getRegister(1));
+  }
+
+  private static long scalar(Instruction ins, int operand) {
+    var s = ins.getScalar(operand);
+    return s == null ? Long.MIN_VALUE : s.getSignedValue();
+  }
+
+  /** Direct CALL target, ignoring any FALL_THROUGH override added for x64
+   * SuspendStub resume PCs (which also appear in Instruction.getFlows()).
+   */
+  private static Address directCallTarget(Instruction call) {
+    Address found = null;
+    for (var ref : call.getReferencesFrom()) {
+      if (!ref.getReferenceType().isCall()) continue;
+      if (found != null && !found.equals(ref.getToAddress())) return null;
+      found = ref.getToAddress();
+    }
+    return found;
   }
 
   private static boolean is(Instruction ins, String mnemonic) {

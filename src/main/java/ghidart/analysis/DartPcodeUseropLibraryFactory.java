@@ -21,5 +21,10 @@ public final class DartPcodeUseropLibraryFactory implements PcodeUseropLibraryFa
     public SleighPcodeUseropDefinition dart_pool_value(SleighPcodeUseropDefinition.BuilderStage1 builder) {
       return builder.params("loaded").body(args -> "__op_output = loaded;").build();
     }
+
+    @PcodeUserop
+    public SleighPcodeUseropDefinition dart_barrier_mask(SleighPcodeUseropDefinition.BuilderStage1 builder) {
+      return builder.params("loaded").body(args -> "__op_output = loaded;").build();
+    }
   }
 }

@@ -10,3 +10,20 @@ define pcodeop dart_pool_value;
  Reg64 = rm64;
  Reg64 = dart_pool_value(Reg64);
 }
+
+# Dart x64 StoreBarrier loads [object - 1] into R11B, shifts R11D >> 2, and
+# masks against [THR + write_barrier_mask] (bits 0..1 only, <= 0x3f).
+# Outside a proved barrier sequence, dart_barrier_mask is an identity.
+define pcodeop dart_barrier_mask;
+:AND Reg32,rm32 is longMode=1 & lockprefx=0 & vexMode=0 & opsize=1 & addrsize=2
+ & rexRprefix=1 & rexBprefix=1 & byte=0x23; rm32 & Reg32 ... & mod!=3 ... & reg_opcode=3 ... & r_m=6 ... & check_Reg32_dest ...
+{
+ logicalflags();
+ local mask:4 = dart_barrier_mask(rm32);
+ Reg32 = Reg32 & mask;
+ build check_Reg32_dest;
+ resultflags(Reg32);
+}
+
+# A decompiler-only observation of a caller slot written by a proved VM helper.
+define pcodeop dart_frame_slot_after_call;

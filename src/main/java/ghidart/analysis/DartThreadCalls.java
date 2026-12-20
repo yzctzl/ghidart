@@ -37,7 +37,10 @@ final class DartThreadCalls {
 
   static Long frameSlot(Program program, Function function) {
     return switch (DartTarget.of(program)) {
-      case X64 -> null;
+      case X64 -> {
+        var effect = DartX64Helpers.frameEffect(program, function);
+        yield effect == null ? null : effect.slot();
+      }
       case ARM64 -> {
         var effect = DartArm64Helpers.frameEffect(program, function);
         yield effect == null ? null : effect.slot();

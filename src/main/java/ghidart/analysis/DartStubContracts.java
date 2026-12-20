@@ -48,13 +48,19 @@ final class DartStubContracts {
           List.of(), Undefined8DataType.dataType, false);
       case ARRAY_BARRIER -> new Fixed(role, prefix + "array_barrier",
           List.of("value", "object", "slot"), nothing, false);
+      // RangeError never returns, so FPU-saving and non-FPU variants share one model.
       case RANGE_ERROR, RANGE_ERROR_FPU -> new Fixed(role, prefix + "range_error",
           List.of("length", "index"), nothing, true);
       // GenerateTTSCall uses a direct target for an instantiated type.
       // The instance survives success. Cache and type registers are VM state.
       case TYPE_TEST -> new Fixed(role, "__dart_type_test", List.of("instance"), nothing, false);
-      case STATIC_INIT -> new Fixed(role, "__dart_static_init", List.of("field"),
-          Undefined8DataType.dataType, false);
+      case STATIC_INIT -> {
+        if (target == DartTarget.ARM64) {
+          throw new IllegalArgumentException("ARM64 static initializer selects x0 or x2 dynamically");
+        }
+        yield new Fixed(role, "__dart_static_init", List.of("field"),
+            Undefined8DataType.dataType, false);
+      }
     };
   }
 
@@ -73,7 +79,7 @@ final class DartStubContracts {
   }
 
   static boolean preservesSpill(String convention) {
-    return convention != null && (convention.startsWith("__dart_barrier_x")
+    return convention != null && (convention.startsWith("__dart_barrier_")
         || SPILL_SAFE.contains(convention));
   }
 
@@ -127,10 +133,12 @@ final class DartStubContracts {
           var identity = switch (role) {
             case "stub.InitStaticField", "stub.InitLateStaticField",
                 "stub.InitLateFinalStaticField", "stub.InitSharedLateStaticField",
+                "stub.InitSharedLateFinalStaticField",
                 "object_store.init_static_field_stub",
                 "object_store.init_late_static_field_stub",
                 "object_store.init_late_final_static_field_stub",
-                "object_store.init_shared_late_static_field_stub" ->
+                "object_store.init_shared_late_static_field_stub",
+                "object_store.init_shared_late_final_static_field_stub" ->
                     Role.STATIC_INIT;
             case "stub.StackOverflowSharedWithFPURegs",
                 "object_store.stack_overflow_stub_with_fpu_regs_stub" ->
@@ -143,12 +151,18 @@ final class DartStubContracts {
             case "stub.NullErrorSharedWithFPURegs", "stub.NullErrorSharedWithoutFPURegs",
                 "stub.NullArgErrorSharedWithFPURegs", "stub.NullArgErrorSharedWithoutFPURegs",
                 "stub.NullCastErrorSharedWithFPURegs", "stub.NullCastErrorSharedWithoutFPURegs",
+                "stub.WriteErrorSharedWithFPURegs", "stub.WriteErrorSharedWithoutFPURegs",
+                "stub.FieldAccessErrorSharedWithFPURegs", "stub.FieldAccessErrorSharedWithoutFPURegs",
                 "object_store.null_error_stub_with_fpu_regs_stub",
                 "object_store.null_error_stub_without_fpu_regs_stub",
                 "object_store.null_arg_error_stub_with_fpu_regs_stub",
                 "object_store.null_arg_error_stub_without_fpu_regs_stub",
                 "object_store.null_cast_error_stub_with_fpu_regs_stub",
-                "object_store.null_cast_error_stub_without_fpu_regs_stub" -> Role.NULL_ERROR;
+                "object_store.null_cast_error_stub_without_fpu_regs_stub",
+                "object_store.write_error_stub_with_fpu_regs_stub",
+                "object_store.write_error_stub_without_fpu_regs_stub",
+                "object_store.field_access_error_stub_with_fpu_regs_stub",
+                "object_store.field_access_error_stub_without_fpu_regs_stub" -> Role.NULL_ERROR;
             // GenerateLateInitializationError passes the Field to the runtime
             // and never returns, regardless of the FPU save set.
             case "stub.LateInitializationErrorSharedWithFPURegs",
@@ -157,10 +171,12 @@ final class DartStubContracts {
                 "object_store.late_initialization_error_stub_without_fpu_regs_stub" ->
                     Role.LATE_INITIALIZATION_ERROR;
             case "stub.RangeErrorSharedWithFPURegs",
-                "object_store.range_error_shared_with_fpu_regs_stub" ->
+                "object_store.range_error_shared_with_fpu_regs_stub",
+                "object_store.range_error_stub_with_fpu_regs_stub" ->
                     Role.RANGE_ERROR_FPU;
             case "stub.RangeErrorSharedWithoutFPURegs",
-                "object_store.range_error_shared_without_fpu_regs_stub" ->
+                "object_store.range_error_shared_without_fpu_regs_stub",
+                "object_store.range_error_stub_without_fpu_regs_stub" ->
                     Role.RANGE_ERROR;
             case "stub.ArrayWriteBarrier", "object_store.array_write_barrier_stub" ->
                     Role.ARRAY_BARRIER;
@@ -170,6 +186,15 @@ final class DartStubContracts {
             case "stub.AllocateMintSharedWithoutFPURegs",
                 "object_store.allocate_mint_without_fpu_regs_stub" ->
                     Role.MINT;
+            case "stub.DefaultTypeTest", "stub.DefaultNullableTypeTest",
+                "stub.TopTypeTypeTest", "stub.TypeParameterTypeTest",
+                "stub.NullableTypeParameterTypeTest", "stub.SlowTypeTest",
+                "stub.UnreachableTypeTest",
+                "object_store.default_tts_stub", "object_store.default_nullable_tts_stub",
+                "object_store.top_type_tts_stub", "object_store.type_parameter_tts_stub",
+                "object_store.nullable_type_parameter_tts_stub",
+                "object_store.slow_tts_stub", "object_store.unreachable_tts_stub" ->
+                    Role.TYPE_TEST;
             default -> null;
           };
           if (identity == null) continue;
@@ -183,11 +208,31 @@ final class DartStubContracts {
   }
 
   // ObjectStore and StubCode can both own these entry points. The SDK
-  // associates the two spellings in object_store.h. Both allocation paths
-  // return through AllocateObjectABI::kResultReg, including the slow path.
-  private static final Set<String> ARRAY_ALLOCATORS = Set.of(
+  // associates the two spellings in object_store.h. All allocation paths
+  // return through AllocateObjectABI::kResultReg, including slow paths.
+  private static final Set<String> ALLOCATORS = Set.of(
       "object_store.allocate_array_stub", "stub.AllocateArray",
-      "object_store.allocate_growable_array_stub", "stub.AllocateGrowableArray");
+      "object_store.allocate_growable_array_stub", "stub.AllocateGrowableArray",
+      "object_store.allocate_context_stub", "stub.AllocateContext",
+      "object_store.clone_context_stub", "stub.CloneContext",
+      "object_store.allocate_closure_stub", "object_store.allocate_closure_generic_stub",
+      "object_store.allocate_closure_ta_stub", "object_store.allocate_closure_ta_generic_stub",
+      "stub.AllocateClosure1", "stub.AllocateClosure2", "stub.AllocateClosure3", "stub.AllocateClosure4",
+      "object_store.allocate_double_stub", "stub.AllocateDouble",
+      "object_store.allocate_record_stub", "object_store.allocate_record2_stub",
+      "object_store.allocate_record2_named_stub", "object_store.allocate_record3_stub",
+      "object_store.allocate_record3_named_stub",
+      "object_store.allocate_int8_array_stub", "stub.AllocateInt8Array",
+      "object_store.allocate_uint8_array_stub", "stub.AllocateUint8Array",
+      "object_store.allocate_uint8_clamped_array_stub", "stub.AllocateUint8ClampedArray",
+      "object_store.allocate_int16_array_stub", "stub.AllocateInt16Array",
+      "object_store.allocate_uint16_array_stub", "stub.AllocateUint16Array",
+      "object_store.allocate_int32_array_stub", "stub.AllocateInt32Array",
+      "object_store.allocate_uint32_array_stub", "stub.AllocateUint32Array",
+      "object_store.allocate_int64_array_stub", "stub.AllocateInt64Array",
+      "object_store.allocate_uint64_array_stub", "stub.AllocateUint64Array",
+      "object_store.allocate_float32_array_stub", "stub.AllocateFloat32Array",
+      "object_store.allocate_float64_array_stub", "stub.AllocateFloat64Array");
 
   /** Restore only the SDK allocation result, not a logical Dart signature.
    * Native recovery can otherwise combine stale x0/x1 into a 16-byte return.
@@ -225,7 +270,7 @@ final class DartStubContracts {
           String raw = facts.getString(root.getFromAddress());
           if (raw == null || !raw.contains("\"kind\":\"RootReference\"")) continue;
           String role = JsonParser.parseString(raw).getAsJsonObject().get("name").getAsString();
-          allocation |= ARRAY_ALLOCATORS.contains(role);
+          allocation |= ALLOCATORS.contains(role);
         }
       }
       if (!allocation) continue;

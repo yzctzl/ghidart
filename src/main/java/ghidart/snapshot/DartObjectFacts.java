@@ -21,6 +21,8 @@ import java.util.Map;
  * consumers never inspect raw property names or display-name prefixes directly.
  */
 public final class DartObjectFacts {
+  public int classIdBits() { return DartSnapshotAnalyzer.classIdBits(program); }
+
   private final Program program;
   private final StringPropertyMap facts;
   private final StringPropertyMap names;

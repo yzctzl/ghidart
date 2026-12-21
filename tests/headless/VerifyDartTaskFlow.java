@@ -239,24 +239,31 @@ public class VerifyDartTaskFlow extends GhidraScript {
   }
 
   private void verifyStackDispatch() throws Exception {
-    for (int i = 0; i < 2; i++) {
+    // Separate stores straddle CID extraction. Overwriting the receiver
+    // between the header read and the spill must invalidate this inference.
+    for (int i = 0; i < 4; i++) {
       long entry = 0x3600 + 0x80 * i;
-      var caller = fn(entry, "pair_" + i, "ldur x3,[x2,#-1]", "ubfx x3,x3,#12,#20",
+      var caller = i >= 2 ? fn(entry, "split_" + i, "str x5,[x15]", "ldur x3,[x2,#-1]",
+          i == 2 ? "mov x8,x9" : "mov x2,x9", "ubfx x3,x3,#16,#16", "str x2,[x15,#8]",
+          "add x7,x3,#15", "ldr x7,[x21,x7,LSL #3]", "blr x7",
+          "tbz w0,#4,0x" + Long.toHexString(entry + 40), "nop", "ret")
+          : fn(entry, "pair_" + i, "ldur x3,[x2,#-1]", "ubfx x3,x3,#12,#20",
           i == 0 ? "stp x5,x2,[x15]" : "stp x5,x6,[x15]", "add x7,x3,#15",
           "ldr x7,[x21,x7,LSL #3]", "blr x7", "tbz w0,#4,0x" + Long.toHexString(entry + 32),
           "nop", "ret");
+      p.getOptions("ghidart.L2").setInt("isolate.cidBits", i >= 2 ? 16 : 20);
       var log = new MessageLog();
       require(new ghidart.analysis.DartAbiAnalyzer().added(p,
           new AddressSet(caller.getEntryPoint()), monitor, log), log.toString());
       int found = 0;
-      for (var symbol : p.getSymbolTable().getSymbols(a(entry + 20))) {
+      for (var symbol : p.getSymbolTable().getSymbols(a(entry + (i >= 2 ? 28 : 20)))) {
         var override = ghidra.program.model.pcode.HighFunctionDBUtil.readOverride(symbol);
         if (override == null) continue;
         var sig = (ghidra.program.model.listing.FunctionSignature) override.getDataType();
         require("__dart_stack_args".equals(sig.getCallingConventionName()), "unexpected convention");
         found++;
       }
-      require(found == 1 - i, "dispatch receiver must match the class ID source");
+      require(found == 1 - i % 2, "dispatch receiver must match the class ID source");
     }
   }
 
@@ -275,13 +282,22 @@ public class VerifyDartTaskFlow extends GhidraScript {
     facts.add(root.add(56), "{\"integer\":1}");
     var key = root.add(64);
     DartObjectGraph.link(p, slot, list, RefType.DATA);
-    fn(0x3500, "descriptor_target", "ret");
+    fn(0x3500, "descriptor_target", "mov x9,x1", "ret");
     var caller = fn(0x3580, "named_call", "str x2,[x15]", "mov x1,x3", "ldr x4,[x27,#16]",
         "bl 0x3500", "ret");
     DartObjectGraph.link(p, a(0x3588), slot, RefType.READ);
     var abi = new ghidart.analysis.DartAbiAnalyzer();
     var log = new MessageLog();
     var selection = new AddressSet(caller.getEntryPoint());
+    // x1 is written at the call site but the callee consumes only d0.
+    fn(0x3800, "floating_target", "fmov d1,d0", "ret");
+    var floating = fn(0x3880, "floating", "str x2,[x15]", "mov x1,x3", "ldr x4,[x27,#16]",
+        "bl 0x3800", "ret");
+    var pass = fn(0x3900, "pass_through", "str x2,[x15]", "ldr x4,[x27,#16]", "bl 0x3500", "ret");
+    DartObjectGraph.link(p, a(0x3888), slot, RefType.READ);
+    DartObjectGraph.link(p, a(0x3904), slot, RefType.READ);
+    selection.add(floating.getEntryPoint());
+    selection.add(pass.getEntryPoint());
     for (var name : java.util.List.of("first", "second", "second", "")) {
       facts.add(key, "{\"inheritedString\":{\"value\":\"" + name + "\"}}");
       require(abi.added(p, selection, monitor, log), log.toString());
@@ -294,10 +310,18 @@ public class VerifyDartTaskFlow extends GhidraScript {
         require(args.length == 3 && args[2].getName().equals(name), "stale named input " + signature);
         found++;
       }
+      require(!hasSignature(0x388c), "scratch x1 confused with floating input");
+      require(hasSignature(0x3908) == !name.isEmpty(), "lost pass-through x1");
       require(!caller.getReturn().getVariableStorage().equals(ghidart.target.DartTarget.wordResult(p)),
           "an input descriptor cannot prove a forwarded return value");
       require(found == (name.isEmpty() ? 0 : 1), "wrong descriptor override count " + found + log);
     }
+  }
+
+  private boolean hasSignature(long site) {
+    for (var symbol : p.getSymbolTable().getSymbols(a(site)))
+      if (ghidra.program.model.pcode.HighFunctionDBUtil.readOverride(symbol) != null) return true;
+    return false;
   }
 
   private void verifyThrowExit() throws Exception {

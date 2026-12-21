@@ -16,6 +16,8 @@ import java.util.List;
 /** Match a descriptor to the physical outgoing arguments before Parameter ID
  * discards stores into the caller's argument area as dead locals. */
 final class DartArgumentCalls {
+  // Bound the cost of local data flow, never the distance between two opcodes.
+  private static final int BLOCK_LIMIT = 32;
   private final Program program;
   private final DartObjectFacts facts;
   private final Register args;
@@ -66,92 +68,114 @@ final class DartArgumentCalls {
     }
     names.add("descriptor");
     names.addAll(desc.stack());
-    if (!written(caller, load, desc.stack().size(), missing)) return null;
+    if (!readsInputs(target, missing) || !stores(caller, load, desc.stack().size(), null, null)) return null;
     return new Layout(name, names);
   }
 
-  // A dispatch can have unknown targets but a known argument area. Require
-  // the receiver used for CID extraction in the higher slot, a second word
-  // at the top, and a test of the returned boolean. Never add a target XREF.
+  // Count minus stack size includes floating-point arguments. Require every
+  // proposed CPU input to be live at entry. Caller writes alone may be scratch
+  // values, and unchanged inputs may pass straight through the caller.
+  private boolean readsInputs(Function target, HashSet<Register> missing) {
+    if (missing.isEmpty()) return true;
+    var at = program.getListing().getInstructionAt(target.getEntryPoint());
+    for (int i = 0; i < BLOCK_LIMIT && at != null && target.getBody().contains(at.getAddress()); i++) {
+      if (!at.getFlowType().isFallthrough()) break;
+      for (var input : at.getInputObjects()) {
+        if (input instanceof Register reg) missing.remove(reg);
+      }
+      if (missing.isEmpty()) return true;
+      for (var out : at.getResultObjects()) {
+        if (out instanceof Register reg && missing.contains(reg.getBaseRegister())) return false;
+      }
+      at = at.getNext();
+    }
+    return false;
+  }
+
+  // Follow the actual index of a GDT load. The post-call test checks the
+  // boolean bit (pointer_tagging.h: word_size_log2 + 1), not a method name.
   private Layout stackDispatch(Function caller, Instruction call) {
     var test = call.getNext();
     if (test == null || !test.getAddress().equals(call.getFallThrough())) return null;
-    if (program.getCompilerSpec().getCallingConvention("__dart_stack_args") == null) return null;
     var load = previous(caller, call);
     if (load == null) return null;
-    boolean match = switch (DartTarget.of(program)) {
-      case ARM64 -> armPair(caller, call, load, test);
-      case X64 -> x64Pair(caller, call, load, test);
-    };
-    return match ? new Layout("__dart_stack_args", List.of("argument", "receiver")) : null;
-  }
-
-  private boolean armPair(Function caller, Instruction call, Instruction load, Instruction test) {
-    if (!List.of("tbz", "tbnz").contains(test.getMnemonicString())
-        || !program.getRegister("w0").equals(test.getRegister(0)) || !immediate(test, 1, 4)
-        || !"ldr".equals(load.getMnemonicString()) || load.getRegister(0) == null
-        || !load.getRegister(0).equals(call.getRegister(0))) return false;
-    var mem = load.getOpObjects(1);
-    if (mem.length != 3 || !program.getRegister("GDT").equals(mem[0])
-        || !(mem[1] instanceof Register index) || !(mem[2] instanceof Scalar scale)
-        || scale.getValue() != 3) return false;
-    var add = previous(caller, load);
-    if (add == null || !"add".equals(add.getMnemonicString()) || !index.equals(add.getRegister(0))) return false;
-    var store = previous(caller, add);
-    if (store != null && "mov".equals(store.getMnemonicString()) && store.getScalar(1) != null
-        && store.getRegister(0) != null && store.getRegister(0).equals(add.getRegister(2))) {
-      if (store.getRegister(0).equals(add.getRegister(1))) return false;
-      store = previous(caller, store);
+    if (program.getCompilerSpec().getCallingConvention("__dart_stack_args") == null) return null;
+    int bits = facts.classIdBits();
+    if (bits != 16 && bits != 20) return null;
+    Register index;
+    switch (DartTarget.of(program)) {
+      case ARM64 -> {
+        if (!List.of("tbz", "tbnz").contains(test.getMnemonicString())
+            || !program.getRegister("w0").equals(test.getRegister(0)) || !immediate(test, 1, 4)
+            || !"ldr".equals(load.getMnemonicString()) || load.getRegister(0) == null
+            || !load.getRegister(0).equals(call.getRegister(0))) return null;
+        var mem = load.getOpObjects(1);
+        if (mem.length != 3 || !program.getRegister("GDT").equals(mem[0])
+            || !(mem[1] instanceof Register reg) || !(mem[2] instanceof Scalar scale)
+            || scale.getValue() != 3) return null;
+        index = reg;
+      }
+      case X64 -> {
+        if (dispatchOffset < 0 || !"TEST".equals(test.getMnemonicString())
+            || !program.getRegister("AL").equals(test.getRegister(0)) || !immediate(test, 1, 16)
+            || !"dispatch_table".equals(DartX64Helpers.proveThreadRole(load, dispatchOffset))) return null;
+        index = (Register) call.getOpObjects(0)[1];
+        if (index.equals(load.getRegister(0))) return null;
+      }
+      default -> throw new AssertionError();
     }
-    if (store == null || !"stp".equals(store.getMnemonicString()) || !memory(store, 2, sp, 0)
-        || store.getRegister(0) == null || store.getRegister(0).getMinimumByteSize() != 8) return false;
-    var receiver = store.getRegister(1);
-    if (receiver == null || receiver.equals(store.getRegister(0)) || receiver.getMinimumByteSize() != 8) return false;
-    var cid = previous(caller, store);
-    // The argument may have been materialized after the receiver's CID.
-    for (int i = 0; i < 2 && cid != null && store.getRegister(0).equals(cid.getRegister(0))
-        && List.of("ldr", "add").contains(cid.getMnemonicString()); i++) cid = previous(caller, cid);
-    if (cid == null || receiver.equals(cid.getRegister(0)) || store.getRegister(0).equals(cid.getRegister(0))
-        || !"ubfx".equals(cid.getMnemonicString()) || !immediate(cid, 2, 12)
-        || !immediate(cid, 3, 20) || !cid.getRegister(0).equals(add.getRegister(1))) return false;
-    var header = previous(caller, cid);
-    return header != null && "ldur".equals(header.getMnemonicString())
-        && header.getRegister(0).equals(cid.getRegister(1)) && memory(header, 1, receiver, -1);
+    if (!pair(caller, load, index, bits)) return null;
+    return new Layout("__dart_stack_args", List.of("argument", "receiver"));
   }
 
-  private boolean x64Pair(Function caller, Instruction call, Instruction load, Instruction test) {
-    if (dispatchOffset < 0 || !"TEST".equals(test.getMnemonicString())
-        || !program.getRegister("AL").equals(test.getRegister(0)) || !immediate(test, 1, 16)
-        || !"dispatch_table".equals(DartX64Helpers.proveThreadRole(load, dispatchOffset))) return false;
-    var top = previous(caller, load);
-    if (top == null || !"MOV".equals(top.getMnemonicString()) || !memory(top, 0, sp, 0)
-        || top.getRegister(1) == null || top.getRegister(1).getMinimumByteSize() != 8) return false;
-    var store = previous(caller, top);
-    if (store != null && "MOV".equals(store.getMnemonicString())
-        && top.getRegister(1).equals(store.getRegister(0))) store = previous(caller, store);
-    if (store == null || !"MOV".equals(store.getMnemonicString()) || !memory(store, 0, sp, 8)
-        || store.getRegister(1) == null || store.getRegister(1).getMinimumByteSize() != 8) return false;
-    var shift = previous(caller, store);
-    if (shift == null || !"SHR".equals(shift.getMnemonicString()) || !immediate(shift, 1, 12)
-        || shift.getRegister(0) == null || store.getRegister(1).equals(shift.getRegister(0).getBaseRegister())
-        || top.getRegister(1).equals(shift.getRegister(0).getBaseRegister())
-        || shift.getRegister(0).getMinimumByteSize() != 4
-        || !shift.getRegister(0).getBaseRegister().equals(call.getOpObjects(0)[1])) return false;
-    var header = previous(caller, shift);
-    return header != null && "MOV".equals(header.getMnemonicString())
-        && shift.getRegister(0).equals(header.getRegister(0)) && memory(header, 1, store.getRegister(1), -1);
+  // Track reaching definitions, so independent work can move across either
+  // store. Both uses of the receiver must see the same register value.
+  private boolean pair(Function caller, Instruction load, Register index, int bits) {
+    boolean arm = DartTarget.of(program) == DartTarget.ARM64;
+    var at = load;
+    if (arm) {
+      at = definition(caller, at, index);
+      if (at == null || !"add".equals(at.getMnemonicString()) || at.getRegister(1) == null) return false;
+      var offset = at.getRegister(2);
+      if (offset != null) {
+        var constant = definition(caller, at, offset);
+        if (constant == null || !"mov".equals(constant.getMnemonicString())
+            || constant.getScalar(1) == null) return false;
+      }
+      index = at.getRegister(1);
+    }
+    var shift = definition(caller, at, index);
+    if (shift == null || !(arm ? "ubfx" : "SHR").equals(shift.getMnemonicString())
+        || !immediate(shift, arm ? 2 : 1, Integer.SIZE - bits)) return false;
+    if (arm) {
+      if (!immediate(shift, 3, bits)) return false;
+    } else if (shift.getRegister(0) == null
+        || shift.getRegister(0).getMinimumByteSize() != Integer.BYTES) return false;
+    var source = shift.getRegister(arm ? 1 : 0);
+    if (source == null) return false;
+    var header = definition(caller, shift, source);
+    if (header == null || !(arm ? "ldur" : "MOV").equals(header.getMnemonicString())
+        || !source.equals(header.getRegister(0))) return false;
+    var mem = header.getOpObjects(1);
+    if (mem.length != 2 || !(mem[0] instanceof Register receiver)
+        || !(mem[1] instanceof Scalar offset) || offset.getSignedValue() != -1) return false;
+    return stores(caller, load, 2, header, receiver);
+  }
+
+  private Instruction definition(Function caller, Instruction at, Register register) {
+    for (int i = 0; i < BLOCK_LIMIT; i++) {
+      at = previous(caller, at);
+      if (at == null) break;
+      for (var out : at.getResultObjects()) {
+        if (out instanceof Register r && r.getBaseRegister().equals(register.getBaseRegister())) return at;
+      }
+    }
+    return null;
   }
 
   private static boolean immediate(Instruction ins, int operand, int value) {
     var parts = ins.getOpObjects(operand);
     return parts.length == 1 && parts[0] instanceof Scalar scalar && scalar.getUnsignedValue() == value;
-  }
-
-  private static boolean memory(Instruction ins, int operand, Register base, int offset) {
-    var parts = ins.getOpObjects(operand);
-    if (parts.length == 0 || !parts[0].equals(base)) return false;
-    if (parts.length == 1) return offset == 0;
-    return parts.length == 2 && parts[1] instanceof Scalar s && s.getSignedValue() == offset;
   }
 
   private record Layout(String name, List<String> parameters) implements DartThreadCalls.Contract {
@@ -160,25 +184,33 @@ final class DartArgumentCalls {
     public ghidra.program.model.data.DataType returnType() { return Undefined8DataType.dataType; }
   }
 
-  // Do not cross a call, branch target or stack adjustment. A descriptor
-  // alone cannot rule out unboxed values, pass-through registers or spills.
-  private boolean written(Function caller, Instruction at, int words, HashSet<Register> missing) {
+  // Inspect stores before the decompiler deletes unused outgoing slots.
+  private boolean stores(Function caller, Instruction at, int words, Instruction header, Register receiver) {
     var slots = new java.util.BitSet();
-    for (int i = 0; i < 32; i++) {
+    boolean sawHeader = header == null;
+    for (int i = 0; i < BLOCK_LIMIT; i++) {
       at = previous(caller, at);
       if (at == null) return false;
+      boolean readsHeader = header != null && at.getAddress().equals(header.getAddress());
       for (var out : at.getResultObjects()) {
         if (!(out instanceof Register reg)) continue;
         if (reg.getBaseRegister().equals(sp)) return false;
-        if (missing.contains(reg.getBaseRegister()) && !missing.remove(reg)) return false;
+        if (receiver != null && reg.getBaseRegister().equals(receiver)
+            && (sawHeader != slots.get(1) || readsHeader && slots.get(1))) return false;
       }
+      sawHeader |= readsHeader;
       int dest = switch (at.getMnemonicString()) {
         case "stp" -> 2;
         case "str", "stur" -> 1;
         case "MOV" -> 0;
         default -> -1;
       };
-      if (dest >= 0 && at.getRegister(dest) == null) {
+      // Unknown stores (including narrow writes) can invalidate an older
+      // outgoing word. Do not look through them to find a better match.
+      if (dest < 0) {
+        for (var op : at.getPcode())
+          if (op.getOpcode() == ghidra.program.model.pcode.PcodeOp.STORE) return false;
+      } else if (at.getRegister(dest) == null) {
         Register base = null;
         long offset = 0;
         for (var part : at.getOpObjects(dest)) {
@@ -194,11 +226,12 @@ final class DartArgumentCalls {
             var reg = at.getRegister(dest == 0 ? 1 : j);
             int slot = (int) (offset / 8) + j;
             if (reg == null || reg.getMinimumByteSize() != 8 || slot >= words || slots.get(slot)) return false;
+            if (receiver != null && slot == 1 && !receiver.equals(reg)) return false;
             slots.set(slot);
           }
         }
       }
-      if (slots.cardinality() == words && missing.isEmpty()) return true;
+      if (slots.cardinality() == words && sawHeader) return true;
     }
     return false;
   }

@@ -8,6 +8,11 @@ import java.util.List;
 /** dart_entry.h ArgumentsDescriptor. Logical positions exclude the optional
  * type vector. Named entries are sorted by name, not by stack position. */
 public record DartArguments(int registers, List<String> stack) {
+  // Both managed cspecs reserve 500 bytes for outgoing stack parameters.
+  private static final int STACK_WORDS = 500 / Long.BYTES;
+  private static final int HEADER = 4;
+  private static final int MAX_REFS = 1 + HEADER + 2 * STACK_WORDS + 1;
+
   public static DartArguments read(DartObjectFacts facts, Address load) {
     var slot = DartPoolValues.resolve(facts.program(), load);
     if (slot == null || !slot.stable() || slot.kind() != DartPoolValues.Kind.IMMUTABLE_LIST) return null;
@@ -16,7 +21,7 @@ public record DartArguments(int registers, List<String> stack) {
     var refs = DartObjectFacts.serializedRefs(list.json());
     // Array type arguments precede the elements. Bound the descriptor to
     // the stack space representable by our managed compiler model.
-    if (refs == null || refs.size() < 6 || refs.size() > 130) return null;
+    if (refs == null || refs.size() < HEADER + 2 || refs.size() > MAX_REFS) return null;
     var items = new ArrayList<Object>();
     for (int i = 1; i < refs.size(); i++) {
       var item = facts.resolve(facts.refAddress(list.address(), refs.get(i).getAsInt()));
@@ -33,20 +38,21 @@ public record DartArguments(int registers, List<String> stack) {
   // One CPU word per positional register, with all named arguments on
   // the stack. Verify actual locations separately at the call instruction.
   static DartArguments decode(List<?> items) {
-    if (items.size() < 4 || !(items.get(0) instanceof Long types)
+    if (items.size() < HEADER || !(items.get(0) instanceof Long types)
         || !(items.get(1) instanceof Long count) || !(items.get(2) instanceof Long size)
         || !(items.get(3) instanceof Long positional)) return null;
-    if (types < 0 || count < 1 || count > 68 || size < 1 || size > count
-        || positional < 0 || positional > count || items.size() != 4 + 2 * (count - positional)) return null;
+    if (types < 0 || count < 1 || size < 1 || size > STACK_WORDS || size > count
+        || count - size > Integer.MAX_VALUE
+        || positional < 0 || positional > count || items.size() != HEADER + 2 * (count - positional)) return null;
     int registers = (int) (count - size);
-    if (registers > 6 || registers > positional || types > 0 && registers != 0) return null;
+    if (registers > positional || types > 0 && registers != 0) return null;
     var stack = new ArrayList<String>();
     for (int i = 0; i < size; i++) stack.add("arg" + (count - i - 1));
     if (types > 0) stack.add("typeArguments");
-    if (stack.size() > 62) return null;
+    if (stack.size() > STACK_WORDS) return null;
     var seen = new HashSet<Long>();
     var names = new HashSet<String>();
-    for (int i = 4; i < items.size(); i += 2) {
+    for (int i = HEADER; i < items.size(); i += 2) {
       if (!(items.get(i) instanceof String name) || name.isBlank() || !names.add(name)
           || !(items.get(i + 1) instanceof Long pos) || pos < positional || pos >= count
           || !seen.add(pos)) return null;

@@ -94,8 +94,13 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
         managedCall('__dart_call_suspend_return', [], [16, 8])
         // ArgumentsDescriptor counts stack words separately. The normal model
         // would consume every unused CPU register before reaching those words.
-        def callLayouts = { spec, regs, descriptor ->
+        def callLayouts = { spec, firstHidden, descriptor ->
             def managed = spec.default_proto.prototype[0]
+            def cpu = managed.input.pentry.findAll { it.register && it.@storage != 'float' }
+                    .collect { it.register[0].@name }
+            if (!cpu.contains(firstHidden) || !cpu.contains(descriptor))
+                throw new GradleException("Missing Dart hidden inputs: ${cpu}")
+            def regs = cpu.takeWhile { it != firstHidden }
             def layout = { name, inputs ->
                 def model = managed.clone()
                 model.@name = name
@@ -111,7 +116,7 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
             layout('__dart_stack_args', [])
             (0..regs.size()).each { n -> layout('__dart_args_' + n, regs.take(n) + [descriptor]) }
         }
-        callLayouts(x64, ['RDI', 'RSI', 'RDX', 'RBX', 'R8', 'R9'], 'R10')
+        callLayouts(x64, 'R10', 'R10')
         write('x64dart-managed', x64)
 
         // Older ARM64 databases may already have __dart_* dynamic prototypes.
@@ -139,9 +144,8 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
             }
             arm.append(model)
         }
-        def armInputs = ['x1', 'x2', 'x3', 'x5', 'x6', 'x7']
         def current = arm.clone()
-        callLayouts(current, armInputs, 'x4')
+        callLayouts(current, 'x0', 'x4')
         write('AARCH64dart-managed', current)
         arm.global[0].appendNode('register', [name: 'x23'])
         def managed = arm.default_proto.prototype[0]
@@ -149,7 +153,7 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
         if (clobber == null) throw new GradleException('Missing managed x23 clobber')
         managed.killedbycall[0].remove(clobber)
         managed.unaffected[0].appendNode('register', [name: 'x23'])
-        callLayouts(arm, armInputs, 'x4')
+        callLayouts(arm, 'x0', 'x4')
         write('AARCH64dart-r23', arm)
     }
 }

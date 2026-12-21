@@ -15,7 +15,7 @@ import java.util.regex.Pattern;
 public class VerifyDartCorpus extends GhidraScript {
   private static final Pattern EXTRAOUT = Pattern.compile("\\bextraout_[A-Za-z0-9_]+");
   private static final Pattern CONCAT = Pattern.compile("\\bCONCAT\\d+\\(");
-  private static final Pattern FIELD = Pattern.compile("->[A-Za-z0-9_]+");
+  private static final Pattern FIELD = Pattern.compile("(?<!\\bTHR)(?<!field_table_values)->[A-Za-z0-9_]+");
   private static final Pattern RAW_PP = Pattern.compile("\\(PP\\s*\\+");
   private static final Pattern RAW_THR = Pattern.compile("\\(THR\\s*\\+");
   private static final Pattern EMPTY_RET_ASYNC = Pattern.compile("Stub_ReturnAsync[A-Za-z]*\\(\\)");

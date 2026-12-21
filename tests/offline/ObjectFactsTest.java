@@ -2,21 +2,30 @@ package ghidart.snapshot;
 
 import com.google.gson.JsonParser;
 import ghidart.analysis.DartStubContracts;
+import ghidart.analysis.DartThreadAnalyzer;
 import ghidart.target.DartTarget;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
-/** Offline unit tests for DartObjectFacts, DartPoolValues helpers, and DartStubContracts conventions. */
+/** Offline unit tests for DartObjectFacts, DartThreadAnalyzer role resolution, and DartStubContracts. */
 public final class ObjectFactsTest {
   private static void require(boolean ok, String reason) {
     if (!ok) throw new AssertionError(reason);
   }
 
-  public static void main(String[] args) {
+  public static void main(String[] args) throws IOException {
     testPoolSlotPatchability();
+    testStableTaggedSlot();
     testDoubleBitsAndAccessors();
     testStringLiteralSafety();
     testStubCallingConventions();
+    testThreadRoleSourceLifecycle();
+    testLayerBoundaries();
     System.out.println("ObjectFactsTest passed");
   }
 
@@ -45,6 +54,105 @@ public final class ObjectFactsTest {
         "legacy old-format non-patchable bit 0x80");
     require(DartObjectFacts.isPoolSlotPatchable(legacy, "TAGGED", 0x01, 0x81),
         "legacy old-format patchable (bit 0x80 clear)");
+  }
+
+  private static void testStableTaggedSlot() {
+    var patchableOverride = JsonParser.parseString(
+        "{\"poolRef\":1,\"kind\":\"TAGGED\",\"bits\":17,\"stableTaggedBits\":17,\"patchable\":true}")
+        .getAsJsonObject();
+    require(!DartObjectFacts.isStableTaggedSlot(patchableOverride),
+        "Explicit patchable=true must reject stability even when bits == stableTaggedBits");
+
+    var stable = JsonParser.parseString(
+        "{\"poolRef\":1,\"kind\":\"TAGGED\",\"bits\":17,\"stableTaggedBits\":17,\"patchable\":false}")
+        .getAsJsonObject();
+    require(DartObjectFacts.isStableTaggedSlot(stable),
+        "Explicit patchable=false with matching bits must be stable");
+
+    var legacyStable = JsonParser.parseString(
+        "{\"poolRef\":1,\"kind\":\"TAGGED\",\"bits\":17,\"stableTaggedBits\":17}")
+        .getAsJsonObject();
+    require(DartObjectFacts.isStableTaggedSlot(legacyStable),
+        "Legacy pre-v2 slot with bits == stableTaggedBits must be stable");
+
+    var legacyPatchable = JsonParser.parseString(
+        "{\"poolRef\":1,\"kind\":\"TAGGED\",\"bits\":1,\"stableTaggedBits\":17}")
+        .getAsJsonObject();
+    require(!DartObjectFacts.isStableTaggedSlot(legacyPatchable),
+        "Legacy pre-v2 slot with bits != stableTaggedBits must NOT be stable");
+
+    var immediate = JsonParser.parseString(
+        "{\"poolRef\":1,\"kind\":\"IMMEDIATE\",\"bits\":16,\"stableTaggedBits\":17,\"patchable\":false}")
+        .getAsJsonObject();
+    require(!DartObjectFacts.isStableTaggedSlot(immediate),
+        "IMMEDIATE slot is not a stable TAGGED object slot");
+
+    var missingPoolRef = JsonParser.parseString(
+        "{\"kind\":\"TAGGED\",\"bits\":17,\"stableTaggedBits\":17,\"patchable\":false}")
+        .getAsJsonObject();
+    require(!DartObjectFacts.isStableTaggedSlot(missingPoolRef),
+        "Slot without poolRef must NOT be stable");
+  }
+
+  private static void testThreadRoleSourceLifecycle() {
+    var sources = new LinkedHashMap<String, DartThreadAnalyzer.RoleEvidence>();
+    sources.put("snapshot:vm", new DartThreadAnalyzer.RoleEvidence(
+        Map.of("stack_limit", 0x38L, "write_barrier_mask", 0x50L), Set.of()));
+    var r1 = DartThreadAnalyzer.resolveThreadRoles(sources);
+    require(Long.valueOf(0x38L).equals(r1.roles().get("stack_limit"))
+        && Long.valueOf(0x50L).equals(r1.roles().get("write_barrier_mask"))
+        && r1.conflicted().isEmpty(), "Initial single-source resolution");
+
+    // Cross-source conflict on write_barrier_mask revokes it while preserving stack_limit.
+    sources.put("snapshot:isolate", new DartThreadAnalyzer.RoleEvidence(
+        Map.of("write_barrier_mask", 0x58L, "heap_base", 0x68L), Set.of()));
+    var r2 = DartThreadAnalyzer.resolveThreadRoles(sources);
+    require(!r2.roles().containsKey("write_barrier_mask")
+        && r2.conflicted().contains("write_barrier_mask"),
+        "Cross-source disagreement must conflict write_barrier_mask");
+    require(Long.valueOf(0x38L).equals(r2.roles().get("stack_limit"))
+        && Long.valueOf(0x68L).equals(r2.roles().get("heap_base")),
+        "Unrelated roles must stay proved during conflict");
+
+    // Updating the conflicting source clears the conflict and recovers write_barrier_mask.
+    sources.put("snapshot:isolate", new DartThreadAnalyzer.RoleEvidence(
+        Map.of("write_barrier_mask", 0x50L, "heap_base", 0x68L), Set.of()));
+    var r3 = DartThreadAnalyzer.resolveThreadRoles(sources);
+    require(Long.valueOf(0x50L).equals(r3.roles().get("write_barrier_mask"))
+        && !r3.conflicted().contains("write_barrier_mask"),
+        "Resolving conflicting source must automatically recover role");
+
+    // Cross-role offset collision revokes both roles, and removing one source recovers the other.
+    sources.put("extra", new DartThreadAnalyzer.RoleEvidence(
+        Map.of("dispatch_table", 0x68L), Set.of()));
+    var r4 = DartThreadAnalyzer.resolveThreadRoles(sources);
+    require(!r4.roles().containsKey("heap_base") && !r4.roles().containsKey("dispatch_table")
+        && r4.conflicted().contains("heap_base") && r4.conflicted().contains("dispatch_table"),
+        "Two roles claiming same offset must both be conflicted");
+    sources.remove("extra");
+    var r5 = DartThreadAnalyzer.resolveThreadRoles(sources);
+    require(Long.valueOf(0x68L).equals(r5.roles().get("heap_base"))
+        && !r5.conflicted().contains("heap_base"),
+        "Removing colliding source must recover heap_base");
+
+    // Removing all sources clears all roles cleanly.
+    sources.clear();
+    var r6 = DartThreadAnalyzer.resolveThreadRoles(sources);
+    require(r6.roles().isEmpty() && r6.conflicted().isEmpty(),
+        "Clearing all sources must leave zero proved roles");
+  }
+
+  private static void testLayerBoundaries() throws IOException {
+    // Low-level DB publishing helpers in listing/ must never depend back on analysis/.
+    for (String rel : List.of(
+        "src/main/java/ghidart/listing/DartSlotViews.java",
+        "src/main/java/ghidart/listing/DartNamespaces.java")) {
+      Path path = Path.of(rel);
+      if (!Files.exists(path)) continue;
+      String src = Files.readString(path);
+      require(!src.contains("ghidart.analysis."),
+          rel + " must not depend on ghidart.analysis.*");
+    }
   }
 
   private static void testDoubleBitsAndAccessors() {

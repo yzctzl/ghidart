@@ -294,22 +294,35 @@ public class VerifyDartLifecycle extends GhidraScript {
 
   private void testThreadRolesDecoupledFromSymbolsAndRevokedOnConflict(Program p) throws Exception {
     // f1: proves stack_limit at THR+0x38, stack_overflow_stub at THR+0x240, write_barrier_mask at THR+0x50.
-    // 0x1100: push rbp; mov rbp,rsp; cmp rsp,[r14+0x38]; jbe +13;
-    //         mov r11b,[rdi-1]; shr r11d,2; and r11d,[r14+0x50]; pop rbp; ret;
-    //         call [r14+0x240]; jmp -18
+    // fNoThr: clean function with zero THR accesses (for testing conflict clearance and disappearance).
     var fGuard = discover(0x1100, "554889e5493b663876054889f85dc341ff9640020000ebf2");
     var fBarrier1 = discover(0x1140,
         "554889e5448a5fff41c1eb0245235e50448458ff740741ff96a00500004889f85dc3");
+    var fNoThr = discover(0x11c0, "554889e54889f85dc3");
     var region1 = fGuard.getBody().union(fBarrier1.getBody());
-    DartThreadAnalyzer.publishThreadAccesses(p, region1, monitor);
+    DartThreadAnalyzer.publishThreadAccesses(p, "src:r1", region1, monitor);
 
     require(DartThreadAnalyzer.provedThreadOffset(p, "stack_limit") == 0x38,
         "Initial stack_limit offset must be 0x38");
     require(DartThreadAnalyzer.provedThreadOffset(p, "write_barrier_mask") == 0x50,
         "Initial write_barrier_mask offset must be 0x50");
 
-    // 1. User renames THR:0x38 symbol to a custom name.
+    // 0. Arbitrary ANALYSIS symbol in DartSlots_THR must NEVER drive provedThreadOffset;
+    // only IMPORTED (b4a) symbols are allowed as fallback when unproved.
     var thrSpace = p.getAddressFactory().getAddressSpace("THR");
+    var thrOwner = DartSlotViews.exportedOwner(p, "DartThread");
+    var fakeAnalysisSym = p.getSymbolTable().createLabel(
+        thrSpace.getAddress(0x90), "heap_base", thrOwner, SourceType.ANALYSIS);
+    require(DartThreadAnalyzer.provedThreadOffset(p, "heap_base") == -1,
+        "Arbitrary ANALYSIS symbol heap_base must NOT drive provedThreadOffset");
+    fakeAnalysisSym.delete();
+    var importedSym = p.getSymbolTable().createLabel(
+        thrSpace.getAddress(0x98), "heap_base", thrOwner, SourceType.IMPORTED);
+    require(DartThreadAnalyzer.provedThreadOffset(p, "heap_base") == 0x98,
+        "IMPORTED (b4a) THR symbol must be honored as fallback");
+    importedSym.delete();
+
+    // 1. User renames THR:0x38 symbol to a custom name.
     Address limitAddr = thrSpace.getAddress(0x38);
     var limitSym = p.getSymbolTable().getPrimarySymbol(limitAddr);
     require(limitSym != null, "Expected symbol at THR:0x38");
@@ -324,16 +337,15 @@ public class VerifyDartLifecycle extends GhidraScript {
         "DartThread struct must still contain stack_limit after user renames THR symbol");
 
     // Re-running publishThreadAccesses must preserve user's custom symbol name.
-    DartThreadAnalyzer.publishThreadAccesses(p, region1, monitor);
+    DartThreadAnalyzer.publishThreadAccesses(p, "src:r1", region1, monitor);
     var limitSymAfter = p.getSymbolTable().getPrimarySymbol(limitAddr);
     require(limitSymAfter != null && "user_custom_limit".equals(limitSymAfter.getName()),
         "Re-running publishThreadAccesses must preserve USER_DEFINED THR symbol");
 
-    // 2. Conflicting evidence for write_barrier_mask (THR+0x58 vs THR+0x50) must REVOKE stale role!
+    // 2. Conflicting evidence for write_barrier_mask (THR+0x58 vs THR+0x50) must REVOKE stale role.
     var fBarrierConflict = discover(0x1180,
         "554889e5448a5fff41c1eb0245235e58448458ff740741ff96a00500004889f85dc3");
-    var region2 = region1.union(fBarrierConflict.getBody());
-    DartThreadAnalyzer.publishThreadAccesses(p, region2, monitor);
+    DartThreadAnalyzer.publishThreadAccesses(p, "src:r2", fBarrierConflict.getBody(), monitor);
 
     require(DartThreadAnalyzer.provedThreadOffset(p, "write_barrier_mask") == -1,
         "Conflicting write_barrier_mask offsets (0x50 vs 0x58) must revoke the proved role");
@@ -341,6 +353,32 @@ public class VerifyDartLifecycle extends GhidraScript {
     require(oldMaskSym != null && !"write_barrier_mask".equals(oldMaskSym.getName()),
         "Stale ANALYSIS symbol write_barrier_mask at THR:0x50 must be revoked on conflict, got: "
             + (oldMaskSym == null ? "null" : oldMaskSym.getName()));
+    var dtConflict = p.getDataTypeManager().getDataType(new CategoryPath("/Dart"), "DartThread");
+    require(dtConflict instanceof Structure sc
+        && (sc.getComponentAt(0x50) == null || !"write_barrier_mask".equals(sc.getComponentAt(0x50).getFieldName())),
+        "DartThread struct must drop write_barrier_mask while conflicted");
+
+    // 3. Clearing the conflicting source must AUTOMATICALLY recover write_barrier_mask & symbol & struct.
+    DartThreadAnalyzer.publishThreadAccesses(p, "src:r2", fNoThr.getBody(), monitor);
+    require(DartThreadAnalyzer.provedThreadOffset(p, "write_barrier_mask") == 0x50,
+        "Clearing conflicting source must recover write_barrier_mask at 0x50");
+    var recoveredMaskSym = p.getSymbolTable().getPrimarySymbol(thrSpace.getAddress(0x50));
+    require(recoveredMaskSym != null && "write_barrier_mask".equals(recoveredMaskSym.getName()),
+        "Clearing conflict must restore ANALYSIS symbol write_barrier_mask at THR:0x50, got: "
+            + (recoveredMaskSym == null ? "null" : recoveredMaskSym.getName()));
+    var dtRecovered = p.getDataTypeManager().getDataType(new CategoryPath("/Dart"), "DartThread");
+    require(dtRecovered instanceof Structure sr && sr.getComponentAt(0x50) != null
+        && "write_barrier_mask".equals(sr.getComponentAt(0x50).getFieldName()),
+        "DartThread struct must restore write_barrier_mask after conflict resolves");
+
+    // 4. Disappearing ALL remaining evidence must clear /Dart/DartThread to zero defined fields.
+    DartThreadAnalyzer.publishThreadAccesses(p, "src:r1", fNoThr.getBody(), monitor);
+    require(DartThreadAnalyzer.provedThreadOffset(p, "stack_limit") == -1
+        && DartThreadAnalyzer.provedThreadOffset(p, "write_barrier_mask") == -1,
+        "Removing all evidence sources must revoke every proved role");
+    var dtCleared = p.getDataTypeManager().getDataType(new CategoryPath("/Dart"), "DartThread");
+    require(dtCleared instanceof Structure sEmpty && sEmpty.getDefinedComponents().length == 0,
+        "Revoking the last proved THR role must clear stale /Dart/DartThread fields");
   }
 
   private void testValueAnalyzerPass2Consistency(Program p, StringPropertyMap facts, Address anchor)
@@ -382,13 +420,17 @@ public class VerifyDartLifecycle extends GhidraScript {
         log.toString());
 
     boolean hasOverride = false;
+    boolean leakedComputedCall = false;
     for (var ref : p.getReferenceManager().getReferencesFrom(toAddr(0x1435))) {
       if (ref.getReferenceType() == RefType.CALL_OVERRIDE_UNCONDITIONAL
           && ref.getToAddress().equals(callee.getEntryPoint())) {
         hasOverride = true;
+      } else if (ref.getReferenceType() == RefType.COMPUTED_CALL) {
+        leakedComputedCall = true;
       }
     }
     require(hasOverride, "Expected CALL_OVERRIDE_UNCONDITIONAL at 0x1435 -> 0x1400; log=" + log);
+    require(!leakedComputedCall, "Pass-1 COMPUTED_CALL must not leak alongside Pass-2 CALL_OVERRIDE");
 
     // Saved facts.calls() MUST come from the Pass-2 post-override HighFunction (direct CALL to 0x1400),
     // NOT stale Pass-1 CALLIND!
@@ -398,6 +440,21 @@ public class VerifyDartLifecycle extends GhidraScript {
         .findFirst().orElse(null);
     require(callTarget != null && callTarget.expression().contains("00001400"),
         "Published CallInput must reflect Pass-2 post-override direct call to 0x1400, got: " + callTarget);
+
+    // Negative: identical caller loading from an EXPLICIT patchable=true PP slot (even with
+    // bits == stableTaggedBits) must NOT propagate receiver type or install a GDT call override.
+    var callerPatchable = discover(0x1460, "554889e5498b7f1f8b4fffc1e90c498b8680000000ff14c85dc3");
+    Address patchableSlotRec = anchor.add(33 * 8L);
+    facts.add(patchableSlotRec, "{\"poolRef\":1,\"index\":11,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":31,\"imm\":0,\"stableTaggedBits\":17,\"patchable\":true}");
+    DartObjectGraph.link(p, patchableSlotRec, instRec, RefType.DATA);
+    DartObjectGraph.link(p, toAddr(0x1464), patchableSlotRec, RefType.READ);
+    require(new DartValueAnalyzer().added(p, new AddressSet(callerPatchable.getEntryPoint()), monitor, log),
+        log.toString());
+    for (var ref : p.getReferenceManager().getReferencesFrom(toAddr(0x1475))) {
+      require(ref.getReferenceType() != RefType.CALL_OVERRIDE_UNCONDITIONAL,
+          "Explicit patchable=true PP slot must NOT propagate class into DartObjectIndex GDT devirtualization");
+    }
   }
 
   private void testSemanticFactsBackfillsTypeClassRef(Program p, StringPropertyMap facts,

@@ -30,13 +30,17 @@ import java.util.LinkedHashSet;
     shortDescription = "Dart analysis and records", description = "Run scoped program/function tasks and browse saved Dart evidence.")
 public final class DartViewsPlugin extends ProgramPlugin {
   private final DartObjectProvider objects;
+  private final DartExplorerProvider explorer;
   public DartViewsPlugin(PluginTool tool) {
     super(tool);
     objects = new DartObjectProvider(tool, getName());
     objects.setAnalyzeAction((program, address) -> openTask(Task.FUNCTIONS,
         program, address, new ghidra.program.model.address.AddressSet()));
+    explorer = new DartExplorerProvider(tool, getName());
+    explorer.setInspectRecordsAction((program, address) -> objects.show(program, address));
     taskAction("Analyze Program...", Task.PROGRAM);
     taskAction("Analyze Functions...", Task.FUNCTIONS);
+    action("Dart Explorer", false, () -> explorer.show(currentProgram));
     action("Browse Dart Records", false, () -> {
       Address address = currentLocation == null ? currentProgram.getImageBase() : currentLocation.getAddress();
       objects.show(currentProgram, address);
@@ -54,6 +58,7 @@ public final class DartViewsPlugin extends ProgramPlugin {
 
   @Override
   protected void programActivated(Program program) {
+    explorer.setProgram(program);
     if (!DartTarget.supports(program)) return;
     var viewer = tool.getService(ghidra.app.services.CodeViewerService.class);
     if (viewer == null) return;
@@ -72,12 +77,15 @@ public final class DartViewsPlugin extends ProgramPlugin {
   @Override
   protected void programClosed(Program program) {
     objects.clear(program);
+    explorer.clear(program);
   }
 
   @Override
   protected void dispose() {
     objects.clear();
     objects.removeFromTool();
+    explorer.disposeView();
+    explorer.removeFromTool();
     super.dispose();
   }
 
@@ -161,6 +169,7 @@ public final class DartViewsPlugin extends ProgramPlugin {
               : " did not complete; inspect the preceding messages."));
           ghidra.util.Swing.runLater(() -> {
             objects.refresh(target);
+            explorer.refresh(target);
           });
           return ok;
         } catch (ghidra.util.exception.CancelledException e) {

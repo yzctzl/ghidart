@@ -336,7 +336,11 @@ final class DartFunctionFacts implements AutoCloseable {
       int firstUse = defined == null ? 0 : (int) defined.subtract(function.getEntryPoint());
       for (var local : function.getLocalVariables()) {
         if (!local.getVariableStorage().equals(storage)) continue;
-        if (!split || local.getFirstUseOffset() == firstUse
+        // Distinct proved locals can reuse a register at different PCs (e.g.
+        // two consecutive call results). Never displace a user-owned local.
+        boolean separateLocal = split || (provedType != null && storage.isRegisterStorage());
+        if (!separateLocal
+            || local.getFirstUseOffset() == firstUse
             || names.stream().noneMatch(n -> n.symbol() == local.getSymbol().getID())) return false;
       }
       String name = preferred;

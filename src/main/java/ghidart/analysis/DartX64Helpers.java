@@ -473,6 +473,13 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
   private static boolean scaledClass(Varnode index, Varnode scale, Set<Varnode> classIds) {
     if (!scale.isConstant() || scale.getOffset() != 8) return false;
     var op = index.getDef();
+    // With a typed GDT, Ghidra folds the selector displacement into
+    // PTRADD(table, cid +/- constant, 8). SSA already includes it in the slot.
+    if (op != null && (op.getOpcode() == PcodeOp.INT_ADD || op.getOpcode() == PcodeOp.INT_SUB)
+        && op.getInput(1).isConstant()) {
+      index = op.getInput(0);
+      op = index.getDef();
+    }
     if (op != null && op.getOpcode() == PcodeOp.INT_ZEXT) index = op.getInput(0);
     return classIds.contains(index);
   }

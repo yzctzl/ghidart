@@ -273,6 +273,8 @@ final class DartSnapshotSymbols {
       text += "; snapshot value" + (entry.isPatchable(objects.profile) ? ", patchable slot" : "");
       comment(address, text);
     }
+    Namespace unresolved = ghidart.listing.DartNamespaces.findNamespace(program, root, "Unresolved");
+    ghidart.listing.DartNamespaces.prune(program, unresolved, monitor);
     log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + classes + " class records organized, "
         + functions + " scoped functions. "
         + "Browse Packages/SDK/App/Runtime for declarations; Dart records retain object and pool relationships.");
@@ -526,7 +528,9 @@ final class DartSnapshotSymbols {
       else vmByBytes.merge(key, sym.getName(), (a, b) -> "");
     }
     if (vmByBytes.isEmpty()) return;
-    Namespace unresolvedScope = namespace(namespace(root, "Unresolved", false), snapshot.scope(), false);
+    Namespace unresolved = ghidart.listing.DartNamespaces.findNamespace(program, root, "Unresolved");
+    Namespace unresolvedScope = ghidart.listing.DartNamespaces.findNamespace(program, unresolved, snapshot.scope());
+    if (unresolvedScope == null) return;
     var matches = new java.util.LinkedHashMap<ghidra.program.model.listing.Function, String>();
     var nameCounts = new HashMap<String, Integer>();
     for (var code : objects.codes) {

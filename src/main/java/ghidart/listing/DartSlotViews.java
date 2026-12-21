@@ -49,9 +49,8 @@ public final class DartSlotViews {
     Address start = model(program, table, offset + Math.max(8, width), monitor);
     Address slot = start.add(offset);
     try {
-      Namespace library = DartNamespaces.namespace(program, program.getGlobalNamespace(), "Library", false, SourceType.ANALYSIS);
-      Namespace owner = DartNamespaces.namespace(program,
-          DartNamespaces.namespace(program, library, "THR", false, SourceType.ANALYSIS),
+      Namespace thr = DartNamespaces.runtimeSlot(program, "THR", SourceType.ANALYSIS);
+      Namespace owner = DartNamespaces.namespace(program, thr,
           "pointer_" + Long.toHexString(pointer), false, SourceType.ANALYSIS);
       slot(program, slot, owner, "slot_" + offset / 8,
           "THR[+0x" + Long.toHexString(pointer) + "] +0x" + Long.toHexString(offset)
@@ -102,8 +101,8 @@ public final class DartSlotViews {
   }
 
   public static Namespace exportedOwner(Program program, String structure) throws Exception {
-    Namespace library = DartNamespaces.namespace(program, program.getGlobalNamespace(), "Library", false, SourceType.ANALYSIS);
-    Namespace owner = DartNamespaces.namespace(program, library, structure.equals("DartThread") ? "THR" : "PP", false, SourceType.ANALYSIS);
+    Namespace owner = DartNamespaces.runtimeSlot(program,
+        structure.equals("DartThread") ? "THR" : "PP", SourceType.ANALYSIS);
     return structure.equals("DartThread") ? owner
         : DartNamespaces.namespace(program, owner, "Export", false, SourceType.ANALYSIS);
   }
@@ -552,9 +551,8 @@ public final class DartSlotViews {
     boolean events = program.isSendingEvents();
     program.setEventsEnabled(false);
     try {
-      var library = DartNamespaces.namespace(program, program.getGlobalNamespace(), "Library", false, SourceType.ANALYSIS);
       if (sizes.isEmpty()) return;
-      var pp = DartNamespaces.namespace(program, library, "PP", false, SourceType.ANALYSIS);
+      var pp = DartNamespaces.runtimeSlot(program, "PP", SourceType.ANALYSIS);
       var scope = DartNamespaces.namespace(program, pp, snapshot.scope(), false, SourceType.ANALYSIS);
       for (var pool : sizes.entrySet()) {
         String name = !snapshot.scope().equals("vm") && pool.getKey().equals(global) ? "PP" : "PP_" + snapshot.scope() + "_" + pool.getKey();
@@ -606,11 +604,13 @@ public final class DartSlotViews {
 
   public static void pruneExport(Program program) {
     var table = program.getSymbolTable();
-    var library = table.getNamespace("Library", program.getGlobalNamespace());
-    var pp = library == null ? null : table.getNamespace("PP", library);
-    var exported = pp == null ? null : table.getNamespace("Export", pp);
-    if (exported != null && exported.getSymbol().getSource() != SourceType.USER_DEFINED
-        && !table.getSymbols(exported).hasNext()) exported.getSymbol().delete();
+    for (String rootName : new String[] {"Runtime", "Library"}) {
+      var root = DartNamespaces.findNamespace(program, program.getGlobalNamespace(), rootName);
+      var pp = DartNamespaces.findNamespace(program, root, "PP");
+      var exported = DartNamespaces.findNamespace(program, pp, "Export");
+      if (exported != null && exported.getSymbol().getSource() != SourceType.USER_DEFINED
+          && !table.getSymbols(exported).hasNext()) exported.getSymbol().delete();
+    }
   }
 
   /** Locate the unique memory operand on the instruction at {@code site} for a

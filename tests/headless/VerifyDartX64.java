@@ -84,6 +84,12 @@ public class VerifyDartX64 extends GhidraScript {
         "structural THR stack_overflow_stub role not proved");
     require(ghidart.listing.DartSlotViews.threadPointerType(p) != null,
         "/Dart/DartThread structure must be published from proved roles");
+    require(ghidart.listing.DartNamespaces.findNamespace(p, p.getGlobalNamespace(), "Library") == null,
+        "Fresh THR publication must not create legacy Library namespace");
+    var runtimeThr = ghidart.listing.DartNamespaces.findNamespace(p,
+        ghidart.listing.DartNamespaces.findNamespace(p, p.getGlobalNamespace(), "Runtime"), "THR");
+    require(runtimeThr != null && p.getSymbolTable().getSymbols(runtimeThr).hasNext(),
+        "THR slots must be published under Runtime::THR");
     // Auto-analysis publishThreadAccesses alone must already type THR as DartThread*.
     var autoGuardC = decompile(p.getFunctionManager().getFunctionAt(toAddr(0x1101)));
     require(autoGuardC.contains("THR->stack_limit") && autoGuardC.contains("THR->stack_overflow_stub")
@@ -98,6 +104,7 @@ public class VerifyDartX64 extends GhidraScript {
         && !guardC.contains("extraout_") && !guardC.contains("unaff_"),
         "DartValueAnalyzer did not preserve DartThread typing: " + guardC);
     helperRoles();
+    namespaceMigration();
     println("X64_PASS managed ABI, bounded CFG, PP literals, stack checks and SDK helper roles");
   }
 
@@ -359,6 +366,54 @@ public class VerifyDartX64 extends GhidraScript {
     require(ghidart.analysis.DartStubContracts.writeBarrierWrappers(
         p, toAddr(0x17f0), toAddr(0x17f0 + wbBadBytes.length - 1)).isEmpty(),
         "mismatched WriteBarrierWrappers THR offset must be rejected");
+  }
+
+  private void namespaceMigration() throws Exception {
+    var p = currentProgram;
+    var symTab = p.getSymbolTable();
+    var global = p.getGlobalNamespace();
+    p.getOptions("ghidart").setInt("namespacePresentation", 1);
+    var oldLib = ghidart.listing.DartNamespaces.namespace(p, global, "Library", false, SourceType.ANALYSIS);
+    var oldThr = ghidart.listing.DartNamespaces.namespace(p, oldLib, "THR", false, SourceType.ANALYSIS);
+    var oldPp = ghidart.listing.DartNamespaces.namespace(p, oldLib, "PP", false, SourceType.ANALYSIS);
+    var oldScope = ghidart.listing.DartNamespaces.namespace(p, oldPp, "isolate", false, SourceType.ANALYSIS);
+    var oldPool = ghidart.listing.DartNamespaces.namespace(p, oldScope, "pool_42", false, SourceType.ANALYSIS);
+    symTab.createLabel(toAddr(0x1800), "migrated_thr_slot", oldThr, SourceType.ANALYSIS);
+    symTab.createLabel(toAddr(0x1808), "migrated_pp_slot", oldPool, SourceType.ANALYSIS);
+    var emptyUnresolved = ghidart.listing.DartNamespaces.namespace(p, global, "Unresolved", false, SourceType.ANALYSIS);
+    ghidart.listing.DartNamespaces.namespace(p, emptyUnresolved, "isolate", false, SourceType.ANALYSIS);
+
+    ghidart.listing.DartNamespaces.migrate(p, monitor);
+
+    require(p.getOptions("ghidart").getInt("namespacePresentation", 0) == 2,
+        "namespacePresentation must advance to v2");
+    require(symTab.getNamespace("Library", global) == null,
+        "Empty Library namespace must be pruned after v2 migration");
+    require(symTab.getNamespace("Unresolved", global) == null,
+        "Empty Unresolved namespace must be pruned after v2 migration");
+    var runtime = symTab.getNamespace("Runtime", global);
+    var newThr = ghidart.listing.DartNamespaces.findNamespace(p, runtime, "THR");
+    var newPool = ghidart.listing.DartNamespaces.findNamespace(p,
+        ghidart.listing.DartNamespaces.findNamespace(p,
+            ghidart.listing.DartNamespaces.findNamespace(p, runtime, "PP"), "isolate"), "pool_42");
+    require(newThr != null && symTab.getSymbol("migrated_thr_slot", toAddr(0x1800), newThr) != null,
+        "THR slot must migrate to Runtime::THR");
+    require(newPool != null && symTab.getSymbol("migrated_pp_slot", toAddr(0x1808), newPool) != null,
+        "PP slot must migrate to Runtime::PP::isolate::pool_42");
+
+    // USER_DEFINED symbols in legacy Library::THR must remain untouched.
+    p.getOptions("ghidart").setInt("namespacePresentation", 1);
+    var userLib = ghidart.listing.DartNamespaces.namespace(p, global, "Library", false, SourceType.ANALYSIS);
+    var userThr = ghidart.listing.DartNamespaces.namespace(p, userLib, "THR", false, SourceType.ANALYSIS);
+    var userSym = symTab.createLabel(toAddr(0x1810), "user_thr_slot", userThr, SourceType.USER_DEFINED);
+    ghidart.listing.DartNamespaces.migrate(p, monitor);
+    require(userSym.getParentNamespace().equals(userThr)
+        && symTab.getNamespace("Library", global) != null,
+        "v2 migration must preserve USER_DEFINED symbols inside legacy Library::THR");
+    userSym.delete();
+    ghidart.listing.DartNamespaces.prune(p, userLib, monitor);
+    require(symTab.getNamespace("Library", global) == null,
+        "Manual prune after removing user symbol must clean up Library");
   }
 
   private String overrideName(long site) {

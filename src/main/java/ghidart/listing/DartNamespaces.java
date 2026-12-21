@@ -13,7 +13,27 @@ import ghidra.util.exception.InvalidInputException;
  * and SDK URIs distinct; remove host build paths from file URIs in both sources.
  */
 public final class DartNamespaces {
+  /** Canonical top-level Dart Symbol Tree categories. */
+  public static final java.util.List<String> TOP_LEVEL_CATEGORIES =
+      java.util.List.of("App", "Packages", "SDK", "Runtime", "Unresolved");
+
   private DartNamespaces() {}
+
+  public static Namespace runtime(Program program, SourceType source)
+      throws InvalidInputException, DuplicateNameException {
+    return namespace(program, program.getGlobalNamespace(), "Runtime", false, source);
+  }
+
+  public static Namespace runtimeSlot(Program program, String slot, SourceType source)
+      throws InvalidInputException, DuplicateNameException {
+    return namespace(program, runtime(program, source), slot, false, source);
+  }
+
+  /** Read-only namespace lookup that never creates empty scaffolding. */
+  public static Namespace findNamespace(Program program, Namespace parent, String name) {
+    if (parent == null || name == null || name.isBlank()) return null;
+    return program.getSymbolTable().getNamespace(clean(name), parent);
+  }
 
   public static Namespace library(Program program, String uri, SourceType source)
       throws InvalidInputException, DuplicateNameException {
@@ -80,63 +100,83 @@ public final class DartNamespaces {
    */
   public static void migrate(Program program, ghidra.util.task.TaskMonitor monitor)
       throws ghidra.util.exception.CancelledException {
-    if (program.getOptions("ghidart").getInt("namespacePresentation", 0) == 1) return;
+    var options = program.getOptions("ghidart");
+    int version = options.getInt("namespacePresentation", 0);
+    if (version >= 2) return;
     var table = program.getSymbolTable();
-    var logical = new java.util.ArrayList<ghidra.program.model.symbol.Symbol>();
-    for (var block : program.getMemory().getBlocks()) {
-      if (!ghidart.snapshot.DartObjectGraph.isIdentity(program, block.getStart())) continue;
-      var symbols = table.getSymbolIterator(block.getStart(), true);
-      while (symbols.hasNext()) {
-        monitor.checkCancelled();
-        var symbol = symbols.next();
-        if (!block.contains(symbol.getAddress())) break;
-        if (symbol.getSource() == SourceType.ANALYSIS) logical.add(symbol);
-      }
-    }
-    for (var symbol : logical) {
-      ghidart.snapshot.DartObjectGraph.name(program, symbol.getAddress(), symbol.getName(true));
-      symbol.delete();
-    }
     try {
-      Namespace old = table.getNamespace("Library", program.getGlobalNamespace());
-      if (old != null) {
-        var children = new java.util.ArrayList<ghidra.program.model.symbol.Symbol>();
-        table.getSymbols(old).forEachRemaining(children::add);
-        for (var symbol : children) {
-          monitor.checkCancelled();
-          if (!(symbol.getObject() instanceof Namespace child)
-              || symbol.getSource() == SourceType.USER_DEFINED) continue;
-          if (java.util.Set.of("THR", "PP").contains(child.getName())) continue;
-          if (child.getName().equals("ObjectPools")) {
-            prune(program, child, monitor);
-            continue;
+      if (version < 1) {
+        var logical = new java.util.ArrayList<ghidra.program.model.symbol.Symbol>();
+        for (var block : program.getMemory().getBlocks()) {
+          if (!ghidart.snapshot.DartObjectGraph.isIdentity(program, block.getStart())) continue;
+          var symbols = table.getSymbolIterator(block.getStart(), true);
+          while (symbols.hasNext()) {
+            monitor.checkCancelled();
+            var symbol = symbols.next();
+            if (!block.contains(symbol.getAddress())) break;
+            if (symbol.getSource() == SourceType.ANALYSIS) logical.add(symbol);
           }
-          String category = switch (child.getName()) {
-            case "package" -> "Packages";
-            case "dart", "SDK" -> "SDK";
-            case "app" -> "App";
-            case "Runtime", "VM" -> "Runtime";
-            case "Unresolved" -> "Unresolved";
-            default -> "Packages";
-          };
-          Namespace target = namespace(program, program.getGlobalNamespace(), category, false, SourceType.ANALYSIS);
-          if (child.getName().equals("SDK")) {
-            target = namespace(program, target, "UnknownLibrary", false, SourceType.ANALYSIS);
-          } else if (!java.util.Set.of("package", "dart", "app", "Runtime", "VM", "Unresolved").contains(child.getName())) {
-            target = namespace(program, target, "UnknownSource", false, SourceType.ANALYSIS);
-            target = namespace(program, target, child.getName(), false, SourceType.ANALYSIS);
-          }
-          moveContents(program, child, target, monitor);
         }
-        prune(program, old, monitor);
+        for (var symbol : logical) {
+          ghidart.snapshot.DartObjectGraph.name(program, symbol.getAddress(), symbol.getName(true));
+          symbol.delete();
+        }
+        Namespace old = table.getNamespace("Library", program.getGlobalNamespace());
+        if (old != null) {
+          var children = new java.util.ArrayList<ghidra.program.model.symbol.Symbol>();
+          table.getSymbols(old).forEachRemaining(children::add);
+          for (var symbol : children) {
+            monitor.checkCancelled();
+            if (!(symbol.getObject() instanceof Namespace child)
+                || symbol.getSource() == SourceType.USER_DEFINED) continue;
+            if (java.util.Set.of("THR", "PP").contains(child.getName())) continue;
+            if (child.getName().equals("ObjectPools")) {
+              prune(program, child, monitor);
+              continue;
+            }
+            String category = switch (child.getName()) {
+              case "package" -> "Packages";
+              case "dart", "SDK" -> "SDK";
+              case "app" -> "App";
+              case "Runtime", "VM" -> "Runtime";
+              case "Unresolved" -> "Unresolved";
+              default -> "Packages";
+            };
+            Namespace target = namespace(program, program.getGlobalNamespace(), category, false, SourceType.ANALYSIS);
+            if (child.getName().equals("SDK")) {
+              target = namespace(program, target, "UnknownLibrary", false, SourceType.ANALYSIS);
+            } else if (!java.util.Set.of("package", "dart", "app", "Runtime", "VM", "Unresolved").contains(child.getName())) {
+              target = namespace(program, target, "UnknownSource", false, SourceType.ANALYSIS);
+              target = namespace(program, target, child.getName(), false, SourceType.ANALYSIS);
+            }
+            moveContents(program, child, target, monitor);
+          }
+          prune(program, old, monitor);
+        }
+        Namespace objects = table.getNamespace(clean("Dart Objects"), program.getGlobalNamespace());
+        if (objects != null) prune(program, objects, monitor);
       }
-      Namespace objects = table.getNamespace(clean("Dart Objects"), program.getGlobalNamespace());
-      if (objects != null) prune(program, objects, monitor);
+      if (version < 2) {
+        Namespace old = table.getNamespace("Library", program.getGlobalNamespace());
+        if (old != null) {
+          for (String slot : new String[] {"THR", "PP"}) {
+            monitor.checkCancelled();
+            Namespace child = table.getNamespace(slot, old);
+            if (child == null || child.getSymbol().getSource() == SourceType.USER_DEFINED) continue;
+            Namespace target = runtimeSlot(program, slot, SourceType.ANALYSIS);
+            moveContents(program, child, target, monitor);
+            prune(program, child, monitor);
+          }
+          prune(program, old, monitor);
+        }
+        Namespace unresolved = table.getNamespace("Unresolved", program.getGlobalNamespace());
+        if (unresolved != null) prune(program, unresolved, monitor);
+      }
     } catch (InvalidInputException | DuplicateNameException
         | ghidra.program.model.listing.CircularDependencyException e) {
       throw new IllegalStateException("Cannot migrate Dart namespace presentation", e);
     }
-    program.getOptions("ghidart").setInt("namespacePresentation", 1);
+    options.setInt("namespacePresentation", 2);
   }
 
   private static void moveContents(Program program, Namespace from, Namespace to,
@@ -165,8 +205,10 @@ public final class DartNamespaces {
     }
   }
 
-  private static void prune(Program program, Namespace owner, ghidra.util.task.TaskMonitor monitor)
+  /** Recursively delete empty non-user-defined namespaces bottom-up. */
+  public static void prune(Program program, Namespace owner, ghidra.util.task.TaskMonitor monitor)
       throws ghidra.util.exception.CancelledException {
+    if (owner == null || owner.isGlobal()) return;
     var symbols = new java.util.ArrayList<ghidra.program.model.symbol.Symbol>();
     program.getSymbolTable().getSymbols(owner).forEachRemaining(symbols::add);
     for (var symbol : symbols) {

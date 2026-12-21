@@ -114,9 +114,14 @@ public final class DartValueAnalyzer {
    * expression shows the actual arithmetic without guessing a receiver CID.
    */
   public record CallInput(String site, int input, int width, String expression,
-      List<ValueSource> sources, ValueExpression tree, String contract) {
+      List<ValueSource> sources, ValueExpression tree, String contract, String argumentName) {
     public CallInput(String site, int input, int width, String expression, List<ValueSource> sources) {
-      this(site, input, width, expression, sources, null, null);
+      this(site, input, width, expression, sources, null, null, null);
+    }
+
+    public String label() {
+      if (input < 0) return "Call target";
+      return "Physical input " + input + (argumentName == null ? "" : " (" + argumentName + ")");
     }
   }
 
@@ -526,12 +531,18 @@ public final class DartValueAnalyzer {
         }
         case PcodeOp.CALL, PcodeOp.CALLIND -> {
           var contract = callContract(program, op, values);
+          var signature = DartRuntimeCalls.callSignature(program, function, site);
+          var args = signature != null && signature.getCallingConventionName() != null
+              && (signature.getCallingConventionName().startsWith("__dart_args_")
+              || "__dart_stack_args".equals(signature.getCallingConventionName()))
+              ? signature.getArguments() : null;
           for (int i = 0; i < op.getNumInputs(); i++) {
             var node = op.getInput(i);
             calls.add(new CallInput(site.toString(), i - 1, node.getSize(),
                 expression(program, node, 0), List.copyOf(sources(program, values, high,
                     node, java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()),
-                    new int[] {512})), tree(loads, node, 0, new int[] {256}), contract));
+                    new int[] {512})), tree(loads, node, 0, new int[] {256}), contract,
+                args != null && i > 0 && args.length == op.getNumInputs() - 1 ? args[i - 1].getName() : null));
           }
           var instruction = program.getListing().getInstructionAt(site);
           if (instruction != null && instruction.getFlowType().isComputed()

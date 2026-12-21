@@ -228,11 +228,75 @@ public class VerifyDartTaskFlow extends GhidraScript {
       require(target.getReturn().getVariableStorage().equals(
                   new ghidra.program.model.listing.VariableStorage(p, p.getRegister("x0"))),
           "user return changed");
+      verifyArguments(root);
+      verifyStackDispatch();
       println("DART_TASK_FLOW_PASS: dispatch, unknown/clobbered rejection, field readers/writers, "
               + "query, warnings, rerun/revocation");
     } finally {
       p.endTransaction(tx, false);
       p.release(this);
+    }
+  }
+
+  private void verifyStackDispatch() throws Exception {
+    for (int i = 0; i < 2; i++) {
+      long entry = 0x3600 + 0x80 * i;
+      var caller = fn(entry, "pair_" + i, "ldur x3,[x2,#-1]", "ubfx x3,x3,#12,#20",
+          i == 0 ? "stp x5,x2,[x15]" : "stp x5,x6,[x15]", "add x7,x3,#15",
+          "ldr x7,[x21,x7,LSL #3]", "blr x7", "tbz w0,#4,0x" + Long.toHexString(entry + 32),
+          "nop", "ret");
+      var log = new MessageLog();
+      require(new ghidart.analysis.DartAbiAnalyzer().added(p,
+          new AddressSet(caller.getEntryPoint()), monitor, log), log.toString());
+      int found = 0;
+      for (var symbol : p.getSymbolTable().getSymbols(a(entry + 20))) {
+        var override = ghidra.program.model.pcode.HighFunctionDBUtil.readOverride(symbol);
+        if (override == null) continue;
+        var sig = (ghidra.program.model.listing.FunctionSignature) override.getDataType();
+        require("__dart_stack_args".equals(sig.getCallingConventionName()), "unexpected convention");
+        found++;
+      }
+      require(found == 1 - i, "dispatch receiver must match the class ID source");
+    }
+  }
+
+  private void verifyArguments(Address root) throws Exception {
+    var facts = p.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    p.getOptions("ghidart.L2").setString("ghidart.L2.isolate.cids", "{\"immutableArray\":42}");
+    var slot = root.add(16);
+    var list = root.add(24);
+    facts.add(slot, "{\"poolRef\":1,\"index\":0,\"kind\":\"TAGGED\",\"refId\":3,"
+        + "\"bits\":17,\"stableTaggedBits\":17,\"patchable\":false}");
+    // Array type, type args len, count, size, positional, name, position, sentinel.
+    facts.add(list, "{\"serialized\":{\"cid\":42,\"references\":[4,5,6,7,7,8,7,4]}}");
+    facts.add(root.add(32), "{\"baseRole\":\"null\"}");
+    facts.add(root.add(40), "{\"integer\":0}");
+    facts.add(root.add(48), "{\"integer\":2}");
+    facts.add(root.add(56), "{\"integer\":1}");
+    var key = root.add(64);
+    DartObjectGraph.link(p, slot, list, RefType.DATA);
+    fn(0x3500, "descriptor_target", "ret");
+    var caller = fn(0x3580, "named_call", "str x2,[x15]", "mov x1,x3", "ldr x4,[x27,#16]",
+        "bl 0x3500", "ret");
+    DartObjectGraph.link(p, a(0x3588), slot, RefType.READ);
+    var abi = new ghidart.analysis.DartAbiAnalyzer();
+    var log = new MessageLog();
+    var selection = new AddressSet(caller.getEntryPoint());
+    for (var name : java.util.List.of("first", "second", "second", "")) {
+      facts.add(key, "{\"inheritedString\":{\"value\":\"" + name + "\"}}");
+      require(abi.added(p, selection, monitor, log), log.toString());
+      int found = 0;
+      for (var symbol : p.getSymbolTable().getSymbols(a(0x358c))) {
+        var saved = ghidra.program.model.pcode.HighFunctionDBUtil.readOverride(symbol);
+        if (saved == null) continue;
+        var signature = (ghidra.program.model.listing.FunctionSignature) saved.getDataType();
+        var args = signature.getArguments();
+        require(args.length == 3 && args[2].getName().equals(name), "stale named input " + signature);
+        found++;
+      }
+      require(!caller.getReturn().getVariableStorage().equals(ghidart.target.DartTarget.wordResult(p)),
+          "an input descriptor cannot prove a forwarded return value");
+      require(found == (name.isEmpty() ? 0 : 1), "wrong descriptor override count " + found + log);
     }
   }
 

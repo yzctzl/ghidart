@@ -62,6 +62,7 @@ final class DartThreadCalls {
       }
     }
     int recovered = 0;
+    var argumentsAtCall = new DartArgumentCalls(program);
     Helpers helpers = switch (DartTarget.of(program)) {
       case X64 -> new DartX64Helpers(program, provedRoles);
       case ARM64 -> new DartArm64Helpers(program, monitor, provedRoles);
@@ -102,6 +103,7 @@ final class DartThreadCalls {
           continue;
         }
         var contract = helpers.recognize(caller, call);
+        if (contract == null) contract = argumentsAtCall.recognize(caller, call);
         if (contract == null) {
           if (owned) {
             clearContract(program, caller, call.getAddress(), generated);
@@ -110,7 +112,8 @@ final class DartThreadCalls {
         }
         String name = contract.name();
         if (owned && name.equals(existing.getCallingConventionName())
-            && contract.parameters().size() == existing.getArguments().length
+            && contract.parameters().equals(java.util.Arrays.stream(existing.getArguments())
+                .map(ghidra.program.model.data.ParameterDefinition::getName).toList())
             && contract.noReturn() == existing.hasNoReturn()) {
           continue;
         }

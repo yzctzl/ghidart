@@ -273,7 +273,7 @@ final class DartObjectProvider extends ComponentProviderAdapter {
       }
       for (var call : saved.calls()) {
         if (view.getSelectedIndex() != 2 && !call.site().equals(selected.toString())) continue;
-        text.append(call.site()).append("  ").append(call.input() < 0 ? "Call target: " : "Physical input " + call.input() + ": ")
+        text.append(call.site()).append("  ").append(call.label()).append(": ")
             .append(call.expression()).append('\n');
         appendSources(text, program, call.sources());
         text.append("  Value: ").append(DartProgramFacts.valueExpression(program, function, call.tree()).get("display").getAsString()).append('\n');

@@ -19,6 +19,7 @@ public final class ObjectFactsTest {
   }
 
   public static void main(String[] args) throws IOException {
+    testArguments();
     testPoolSlotPatchability();
     testStableTaggedSlot();
     testDoubleBitsAndAccessors();
@@ -28,6 +29,20 @@ public final class ObjectFactsTest {
     testStackOverflowSlots();
     testLayerBoundaries();
     System.out.println("ObjectFactsTest passed");
+  }
+
+  private static void testArguments() {
+    var mixed = DartArguments.decode(List.of(0L, 5L, 2L, 3L, "a", 3L, "b", 4L));
+    require(mixed.registers() == 3 && mixed.stack().equals(List.of("b", "a")),
+        "named arguments must follow physical stack order");
+    var generic = DartArguments.decode(List.of(2L, 2L, 2L, 2L));
+    require(generic.stack().equals(List.of("arg1", "arg0", "typeArguments")),
+        "type vector occupies one word");
+    require(DartArguments.decode(List.of(0L, 2L, 2L, 0L, "a", 1L, "b", 1L)) == null,
+        "conflicting positions");
+    require(DartArguments.decode(List.of(0L, 2L, 1L, 1L, "a", 0L)) == null,
+        "named argument overlaps positional input");
+    require(DartArguments.decode(List.of(0L, 2L, 2L, 1L)) == null, "missing name");
   }
 
   private static void testPoolSlotPatchability() {

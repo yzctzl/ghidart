@@ -106,7 +106,25 @@ public class VerifyDartX64 extends GhidraScript {
     helperRoles();
     autoStubPrototypes();
     namespaceMigration();
+    verifyStackDispatch();
     println("X64_PASS managed ABI, bounded CFG, PP literals, stack checks and SDK helper roles");
+  }
+
+  private void verifyStackDispatch() throws Exception {
+    var p = currentProgram;
+    ghidart.analysis.DartThreadAnalyzer.recordProvedThreadRole(p, "dispatch_table", 0x60);
+    for (int i = 0; i < 2; i++) {
+      // SHR ECX,12 extracts the CID from [RDI-1]. Only the first variant
+      // also passes RDI as the receiver at [RSP+8]. Both test the bool bit.
+      long entry = 0x1e00 + i * 0x80;
+      var caller = discover(entry, "554889e54883ec108b4fffc1e90c48"
+          + (i == 0 ? "897c2408" : "89742408") + "48891424498b4660ff54c820a810740190c9c3");
+      var log = new MessageLog();
+      require(new DartAbiAnalyzer().added(p, new AddressSet(caller.getEntryPoint()), monitor, log),
+          log.toString());
+      require("__dart_stack_args".equals(overrideName(entry + 27)) == (i == 0),
+          "dispatch receiver must match the class ID source: " + log);
+    }
   }
 
   private Function discover(long start, String hex) throws Exception {

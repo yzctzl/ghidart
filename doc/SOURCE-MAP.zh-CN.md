@@ -147,6 +147,12 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 遇到 `Dart: incomplete CFG`，先回查函数体和控制流。范围正确时，检查手工或导入的原型是否已生效。自动推断会先用 [DartThreadCalls](../src/main/java/ghidart/analysis/DartThreadCalls.java) 和 RuntimeEntry 识别器补充辅助调用的约定，再调用 Ghidra 的 `DecompilerParameterIdCmd`，最后根据函数返回路径补上托管返回值的位置。比如调用后写了 x1，x0 里的单个返回值还在，但 x0、x1 组成的双返回值就不完整了。`ReturnContracts` 向当前编译器规格查询三种返回位置，再检查每条路径上写过哪些字节。只有完整的整数返回位置才会用来传播 Dart 对象。
 
+有时只看调用者还能看到一个字符串，多选一层函数，调用却变成了空括号。先找调用前最后一次写入 ARGS 的指令。若它从 PP 取出不可变数组，[DartArguments](../src/main/java/ghidart/snapshot/DartArguments.java) 会按 SDK 的 `ArgumentsDescriptor` 读取参数数量、栈大小和名称的位置。例如位置 3、4 的两个命名参数，位置 4 在栈顶。按数组里的名称顺序取值可能刚好把两者弄反。
+
+[DartArgumentCalls](../src/main/java/ghidart/analysis/DartArgumentCalls.java) 再核对该调用前实际写入的寄存器和栈槽。两边吻合时，才在这个调用点告诉 Ghidra 哪些值会被读取。这样反编译器不会把准备实参的栈写入当成无用赋值删掉。另一次调用可以省略某个命名参数，所以不能把这组输入写成整个函数的固定原型。原生伪代码按物理位置显示实参，Dart 面板里的输入名称用来对照各个值。对于部分通过分发表调用、紧随布尔测试的双栈参数形式，即使还不知道会执行哪个方法，也能从提取类 ID 的对象和栈写入确认接收者。此时仍保留间接调用。
+
+检查返回值时，要区分正常返回和调用抛错 Stub 后的终止路径。Ghidra 在后者也可能生成一条不带返回值的 `RETURN`。如果调用约定或目标函数能确认该调用不会返回，`ReturnContracts` 就只合并其余正常出口。否则，单个异常分支就可能让整个序列化函数看起来返回 `void`。
+
 看 [dispatch.dart](../tests/fixtures/dispatch.dart) 里的 `localNested`，第二个参数从函数入口一直留在 RSI 中。x64 的栈检查慢路径也有一次间接调用。如果把它当作普通函数，反编译器就会认为 RSI 可能被改写，后面调用 `fetch` 时便找不到原来的参数。[DartX64Helpers](../src/main/java/ghidart/analysis/DartX64Helpers.java) 检查 RSP 和 THR 槽位的比较、进入慢路径的条件，以及返回后是否跳回原来的继续执行点。只有这条路径成立，才会为这个调用点应用 `__dart_stack_check`。至于 `fetch` 实际读的是 SIL 的一个字节，两个实现都必须给出一致的物理位置，才能让 [DartDispatchCalls](../src/main/java/ghidart/analysis/DartDispatchCalls.java) 把这个参数交还给反编译器。
 
 有些看上去需要七八个参数的函数，实际上连一个参数也没有。比如 x64 的整数装箱慢路径调用 `AllocateMintSharedWithoutFPURegs` 分配空间，返回后，调用者才把原来的整数写进新对象。要是把 Stub 保存的寄存器全当成输入，Ghidra 会在调用前列出一长串参数，又在调用后用 `extraout_RDX` 代替原来的整数。[DartStubContracts](../src/main/java/ghidart/analysis/DartStubContracts.java) 从快照的根引用找到这段 Code 的身份，DartX64Helpers 据此选择调用约定。

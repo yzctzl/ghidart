@@ -1377,7 +1377,7 @@ public final class DartPoolValues {
     return obj == null ? null : readObjectString(ctx, obj);
   }
 
-  private static String readObjectString(DartObjectFacts ctx, JsonObject obj) {
+  static String readObjectString(DartObjectFacts ctx, JsonObject obj) {
     if (obj.has("payload")) {
       Address payload = ctx.program().getAddressFactory().getAddress(DartObjectFacts.str(obj, "payload"));
       if (payload != null) {

@@ -452,7 +452,7 @@ public final class DartViewsPlugin extends ProgramPlugin {
           + (use.value().isEmpty() ? "" : " [" + (use.kind().equals("call-argument") ? "physical input " : "") + use.value() + "]"));
     }
     for (var call : calls) {
-      print(call.site() + "  " + (call.input() < 0 ? "call target" : "physical input " + call.input())
+      print(call.site() + "  " + call.label()
           + "  " + call.width() + " bytes  " + call.expression());
       if (call.tree() != null) print("    Value: "
           + ghidart.snapshot.DartProgramFacts.valueExpression(currentProgram, function, call.tree()).get("display").getAsString());

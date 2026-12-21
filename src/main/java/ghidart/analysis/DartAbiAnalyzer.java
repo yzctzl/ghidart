@@ -507,7 +507,15 @@ public final class DartAbiAnalyzer {
     }
 
     ghidra.program.model.listing.FunctionSignature override(Function caller, Instruction call) {
-      return DartRuntimeCalls.callSignature(program, caller, call.getAddress());
+      return resultOverride(caller, call.getAddress());
+    }
+
+    // Input-only models need a placeholder output for Ghidra. Never let
+    // that placeholder prove a forwarded result or mask a no-return target.
+    private ghidra.program.model.listing.FunctionSignature resultOverride(Function caller, Address at) {
+      var signature = DartRuntimeCalls.callSignature(program, caller, at);
+      return signature != null && DartArgumentCalls.inputsOnly(signature.getCallingConventionName())
+          ? null : signature;
     }
 
     boolean noReturn(Function caller, Instruction call) {
@@ -548,7 +556,7 @@ public final class DartAbiAnalyzer {
       var overrides = ghidra.program.model.pcode.HighFunction.findOverrideSpace(function);
       if (!known && overrides != null) {
         for (var symbol : program.getSymbolTable().getSymbols(overrides)) {
-          var signature = DartRuntimeCalls.callSignature(program, function, symbol.getAddress());
+          var signature = resultOverride(function, symbol.getAddress());
           if (signature == null || signature.hasNoReturn() || signature.getReturnType().getLength() != 8) continue;
           var model = program.getCompilerSpec().getCallingConvention(signature.getCallingConventionName());
           known |= model != null && model.getStorageLocations(program,

@@ -1091,10 +1091,10 @@ public final class DartSnapshotAnalyzer {
           }
         }, monitor, log);
     String semantics = OWNER + "." + snapshot.scope() + ".semanticFacts";
-    complete &= enhance(program, semantics, 6, "semantic facts", () -> {
+    complete &= enhance(program, semantics, 7, "semantic facts", () -> {
       publishSemanticFacts(program, snapshot.scope(), snapshot.objects(), anchor, monitor);
     }, monitor, log);
-    complete &= enhance(program, OWNER + "." + snapshot.scope() + ".poolFacts", 1,
+    complete &= enhance(program, OWNER + "." + snapshot.scope() + ".poolFacts", 2,
         "PP slot facts", () -> publishPoolFacts(program, snapshot, anchor, monitor), monitor, log);
     complete &= enhance(program, option, 15, "symbol hierarchy", () -> {
       DartSnapshotSymbols.publish(program, snapshot, anchor, monitor, log);
@@ -1200,6 +1200,7 @@ public final class DartSnapshotAnalyzer {
       monitor.increment();
       Address slot = anchor.add(position++ * 8);
       detail(facts, slot, "stableTaggedBits", entry.stableTaggedBits(objects.profile));
+      detail(facts, slot, "patchable", entry.isPatchable(objects.profile));
       if (entry.kind != DartClusterParser.PoolEntryKind.TAGGED) continue;
       Address target = targets.get(entry.refId);
       if (target != null) reference(program, slot, target);
@@ -1221,6 +1222,18 @@ public final class DartSnapshotAnalyzer {
     var types = new java.util.HashSet<Integer>();
     var instances = new java.util.HashSet<Integer>();
     var fields = new java.util.HashSet<Integer>();
+    var doubles = new java.util.HashSet<Integer>();
+    // Persist canonical base-object roles in structured FACTS so consumers never parse display prefixes.
+    var baseScope = rootObjects;
+    while (baseScope.vm != null) baseScope = baseScope.vm;
+    if (baseScope.roots != null) {
+      for (var role : baseScope.roots.baseIdentities().entrySet()) {
+        monitor.checkCancelled();
+        if (role.getKey().startsWith("base.")) {
+          detail(facts, anchor.add(role.getValue() * 8L), "baseRole", role.getKey().substring(5));
+        }
+      }
+    }
     for (var scope = rootObjects; scope != null;
         scope = rootObjects.header.isLoadingUnit ? scope.vm : null) {
       for (var opaque : scope.opaqueObjects.entrySet()) {
@@ -1229,13 +1242,25 @@ public final class DartSnapshotAnalyzer {
             Map.of("status", "opaque", "capability", "Function role", "reason", opaque.getValue()));
       }
       for (var named : scope.namedObjects) {
-        if (named.cid != scope.profile.cids.unlinkedCall) continue;
-        var object = scope.object(named.refId);
-        String selector = scope.string(named.nameRefId);
-        if (object == null || object.references().length != 2 || selector == null) continue;
-        detail(facts, anchor.add(named.refId * 8L), "callSite", Map.of(
-            "kind", "UnlinkedCall", "selector", selector,
-            "descriptor", anchor.add(object.references()[1] * 8L).toString()));
+        if (named.cid == scope.profile.cids.function) {
+          detail(facts, anchor.add(named.refId * 8L), "kind", "Function");
+        } else if (named.cid == scope.profile.cids.library) {
+          detail(facts, anchor.add(named.refId * 8L), "kind", "Library");
+        } else if (named.cid == scope.profile.cids.unlinkedCall) {
+          var object = scope.object(named.refId);
+          String selector = scope.string(named.nameRefId);
+          if (object == null || object.references().length != 2 || selector == null) continue;
+          detail(facts, anchor.add(named.refId * 8L), "callSite", Map.of(
+              "kind", "UnlinkedCall", "selector", selector,
+              "descriptor", anchor.add(object.references()[1] * 8L).toString()));
+        }
+      }
+      for (var object : scope.objects.values()) {
+        monitor.checkCancelled();
+        if (object.cid() == scope.profile.cids.doubleCid && object.scalars().length > 0
+            && doubles.add(object.refId())) {
+          detail(facts, anchor.add(object.refId() * 8L), "doubleBits", object.scalars()[0]);
+        }
       }
       for (var function : scope.functionInfos) {
         monitor.checkCancelled();

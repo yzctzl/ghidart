@@ -43,9 +43,9 @@ public final class DartObjectGraph {
     return value == null ? null : program.getAddressFactory().getAddress(value);
   }
 
+  public static final String NAMES = "ghidart.objects.names";
   private static final String OUT = "ghidart.objects.out";
   private static final String IN = "ghidart.objects.in";
-  private static final String NAMES = "ghidart.objects.names";
 
   private static final ThreadLocal<Batch> ACTIVE = new ThreadLocal<>();
 

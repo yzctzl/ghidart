@@ -712,76 +712,20 @@ public final class DartSlotViews {
    */
   private static StaticFieldTables publishStaticFieldTables(Program program,
       ghidra.program.model.data.CategoryPath category, ghidra.program.model.data.DataType tagged) {
-    var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
-    if (facts == null) return new StaticFieldTables(null, null);
-    var names = program.getUsrPropertyManager().getStringPropertyMap("ghidart.objects.names");
+    var objectFacts = ghidart.snapshot.DartObjectFacts.open(program);
+    if (objectFacts == null) return new StaticFieldTables(null, null);
     var normalFields = new java.util.TreeMap<Integer, StaticFieldEntry>();
     var sharedFields = new java.util.TreeMap<Integer, StaticFieldEntry>();
-    final int maxAllowedId = 65535;
-    var iter = facts.getPropertyIterator();
-    while (iter.hasNext()) {
-      Address addr = iter.next();
-      String raw = facts.getString(addr);
-      if (raw == null || !raw.contains("\"isStatic\":true")) continue;
-      com.google.gson.JsonObject obj;
-      try {
-        obj = com.google.gson.JsonParser.parseString(raw).getAsJsonObject();
-      } catch (RuntimeException e) {
-        continue;
-      }
-      if (!obj.has("storage") || !obj.get("storage").isJsonObject()) continue;
-      var st = obj.getAsJsonObject("storage");
-      if (!st.has("isStatic") || !st.get("isStatic").getAsBoolean()) continue;
-      if (!st.has("offsetOrId") || !st.get("offsetOrId").isJsonPrimitive()) continue;
-      long idLong = st.get("offsetOrId").getAsLong();
-      if (idLong < 0 || idLong > maxAllowedId) continue;
-      int id = (int) idLong;
-      boolean shared = st.has("shared") && st.get("shared").getAsBoolean();
-
-      String rawFieldName = names == null ? null : names.getString(addr);
-      if (rawFieldName != null && rawFieldName.startsWith("Field ")) {
-        rawFieldName = rawFieldName.substring(6);
-      }
-      if (rawFieldName == null || rawFieldName.isBlank()) rawFieldName = "static_" + id;
-      String cleanField = stripPrivateKey(rawFieldName);
-
-      String fullOwner = null;
-      String shortOwner = "";
-      int ownerRef = -1;
-      if (obj.has("object") && obj.get("object").isJsonObject()) {
-        var o = obj.getAsJsonObject("object");
-        if (o.has("ownerRefId")) ownerRef = o.get("ownerRefId").getAsInt();
-      }
-      if (ownerRef <= 0 && obj.has("declaration") && obj.get("declaration").isJsonObject()) {
-        var d = obj.getAsJsonObject("declaration");
-        if (d.has("ownerRefId")) ownerRef = d.get("ownerRefId").getAsInt();
-      }
-      if (ownerRef > 0 && names != null) {
-        var block = program.getMemory().getBlock(addr);
-        if (block != null) {
-          Address ownerAddr = block.getStart().add((long) ownerRef * 8L);
-          String rawOwner = names.getString(ownerAddr);
-          if (rawOwner != null) {
-            if (rawOwner.startsWith("Class ")) {
-              fullOwner = rawOwner.substring(6);
-              shortOwner = stripPrivateKey(trailingSegment(fullOwner));
-            } else if (rawOwner.startsWith("Library ")) {
-              fullOwner = rawOwner.substring(8);
-              String seg = trailingSegment(fullOwner);
-              if (seg.endsWith(".dart")) seg = seg.substring(0, seg.length() - 5);
-              shortOwner = stripPrivateKey(seg);
-            }
-          }
-        }
-      }
-
+    for (var field : objectFacts.staticFields()) {
+      String cleanField = stripPrivateKey(field.fieldName());
+      String shortOwner = stripPrivateKey(field.shortOwner());
       String memberBase = shortOwner.isEmpty() ? cleanField : shortOwner + "_" + cleanField;
-      String member = sanitizeStructMember(memberBase, id);
-      String comment = (fullOwner != null ? fullOwner + "." : "") + rawFieldName
-          + " [" + (shared ? "shared static #" : "static #") + id + "]";
-      var targetMap = shared ? sharedFields : normalFields;
+      String member = sanitizeStructMember(memberBase, field.id());
+      String comment = (field.fullOwner() != null ? field.fullOwner() + "." : "") + field.fieldName()
+          + " [" + (field.shared() ? "shared static #" : "static #") + field.id() + "]";
+      var targetMap = field.shared() ? sharedFields : normalFields;
       // Prefer isolate-scope definitions over earlier vm-scope records if both exist.
-      targetMap.put(id, new StaticFieldEntry(member, comment));
+      targetMap.put(field.id(), new StaticFieldEntry(member, comment));
     }
     var dtm = program.getDataTypeManager();
     var normalPtr = buildStaticFieldTableStruct(dtm, category, "DartStaticFieldTable", tagged, normalFields);
@@ -820,12 +764,6 @@ public final class DartSlotViews {
     }
     var resolved = dtm.addDataType(struct, ghidra.program.model.data.DataTypeConflictHandler.REPLACE_HANDLER);
     return new ghidra.program.model.data.PointerDataType(resolved, dtm);
-  }
-
-  private static String trailingSegment(String qualified) {
-    if (qualified == null || qualified.isEmpty()) return "";
-    int sep = qualified.lastIndexOf("::");
-    return sep >= 0 ? qualified.substring(sep + 2) : qualified;
   }
 
   private static String stripPrivateKey(String name) {
@@ -936,6 +874,7 @@ public final class DartSlotViews {
       }
       var map = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.SLOT_RECORDS);
       if (map == null) map = program.getUsrPropertyManager().createStringPropertyMap(DartObjectGraph.SLOT_RECORDS);
+      var objectFacts = ghidart.snapshot.DartObjectFacts.open(program);
       long position = objects.header.numObjects + 1L;
       monitor.initialize(objects.imagePoolEntries().size(), "Publishing named Dart PP slots");
       for (var entry : objects.imagePoolEntries()) {
@@ -946,7 +885,8 @@ public final class DartSlotViews {
         map.add(record, target.toString());
         map.add(target, record.toString());
         DartObjectGraph.link(program, target, record, RefType.DATA);
-        var info = ghidart.snapshot.DartPoolValues.describeSlotRecord(program, record);
+        var info = objectFacts != null
+            ? ghidart.snapshot.DartPoolValues.describeSlotRecord(objectFacts, record) : null;
         int digits = Math.max(4, String.valueOf(maxIndices.getOrDefault(entry.poolRef, 0)).length());
         String paddedIndex = String.format("%0" + digits + "d", entry.index);
         String suffix = info != null && info.slotTag() != null && !info.slotTag().isEmpty()

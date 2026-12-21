@@ -3,16 +3,13 @@ package ghidart.snapshot;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.data.DataTypeComponent;
 import ghidra.program.model.data.Structure;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.symbol.RefType;
-import ghidra.program.model.util.StringPropertyMap;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -22,10 +19,9 @@ import java.util.Set;
 /**
  * Single read-only semantic resolver for Dart ObjectPool slots.
  *
- * <p>Consumes only already-persisted {@link DartObjectGraph} facts, names, edges
- * and file-backed Listing data. No hardcoded SDK CIDs are used: structural CIDs
- * come from persisted {@link DartClassId.Table} metadata when available, with
- * O(1) structural fallback on pre-existing databases.
+ * <p>Reads persisted L2 facts exclusively through {@link DartObjectFacts} and
+ * file-backed Listing string data. Display text (EOL comments or user symbol
+ * names) never drives object classification or CPOOLREF lifting.
  */
 public final class DartPoolValues {
   private static final Gson JSON = new Gson();
@@ -83,6 +79,42 @@ public final class DartPoolValues {
 
   /** Decoded field slot of a serialized Dart Instance (e.g. const object or enum). */
   public record FieldValue(int offset, String fieldName, String valueSummary, Address refTarget) {}
+
+  /** Slot-level coordinate and mutability, separate from the target Dart object's own semantics. */
+  private record SlotMeta(
+      Address record,
+      Address model,
+      int poolRef,
+      int index,
+      long ppOffset,
+      String entryKind,
+      boolean stable,
+      boolean patchable,
+      int bits,
+      long immediate,
+      int refId) {
+
+    String patchSuffix() {
+      return patchable ? " (patchable)" : "";
+    }
+
+    SlotInfo build(Kind kind, Address targetRecord, Address fileTarget, String summary,
+        String decompilerToken, String slotTag, String valueSourceKind, List<ClassRef> classes) {
+      return new SlotInfo(record, model, poolRef, index, ppOffset, entryKind, stable, patchable,
+          immediate, refId, targetRecord, fileTarget, kind, summary, decompilerToken, null, null,
+          slotTag, valueSourceKind, classes == null ? List.of() : classes);
+    }
+
+    SlotInfo build(Kind kind, Address targetRecord, String summary, String decompilerToken,
+        String slotTag, String valueSourceKind) {
+      return build(kind, targetRecord, null, summary, decompilerToken, slotTag, valueSourceKind, List.of());
+    }
+
+    SlotInfo buildUnknown(Address targetRecord, String summary) {
+      return new SlotInfo(record, model, poolRef, index, ppOffset, entryKind, false, patchable,
+          0L, refId, targetRecord, null, Kind.UNKNOWN, summary, null, null, null, "Obj", "unknown", List.of());
+    }
+  }
 
   /** Complete resolved semantics for one PP slot. */
   public record SlotInfo(
@@ -176,51 +208,25 @@ public final class DartPoolValues {
 
   /** Resolve a PP slot from a PP overlay address, a DartObjects_* slot record, or an instruction site. */
   public static SlotInfo resolve(Program program, Address address) {
-    if (program == null || address == null) return null;
-    var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
-    if (facts == null) return null;
-    Address record = locateSlotRecord(program, facts, address);
-    if (record == null) return null;
-    return describeSlotRecord(program, facts, record);
+    var ctx = DartObjectFacts.open(program);
+    if (ctx == null || address == null) return null;
+    Address record = locateSlotRecord(ctx, address);
+    return record == null ? null : describeSlotRecord(ctx, record);
   }
 
   /** Resolve a PP slot directly when the DartObjects_* slot record is already known. */
   public static SlotInfo describeSlotRecord(Program program, Address record) {
-    if (program == null || record == null) return null;
-    var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
-    return facts == null ? null : describeSlotRecord(program, facts, record);
+    var ctx = DartObjectFacts.open(program);
+    return ctx == null || record == null ? null : describeSlotRecord(ctx, record);
   }
 
-  private static Address locateSlotRecord(Program program, StringPropertyMap facts, Address address) {
-    Address peer = DartObjectGraph.slotPeer(program, address);
-    if (peer != null && hasPoolRef(facts, peer)) return peer;
-    if (hasPoolRef(facts, address)) return address;
-    Address found = null;
-    for (var edge : DartObjectGraph.from(program, address)) {
-      if (edge.getReferenceType() != RefType.READ) continue;
-      if (!hasPoolRef(facts, edge.getToAddress())) continue;
-      if (found != null && !found.equals(edge.getToAddress())) return null;
-      found = edge.getToAddress();
-    }
-    return found;
-  }
+  /** Fast batch entry point reusing one task-local {@link DartObjectFacts} context (cached CIDs). */
+  public static SlotInfo describeSlotRecord(DartObjectFacts ctx, Address record) {
+    if (ctx == null || record == null) return null;
+    JsonObject slot = ctx.jsonAt(record);
+    if (slot == null || !slot.has("poolRef") || !slot.has("index") || !slot.has("kind")) return null;
 
-  private static boolean hasPoolRef(StringPropertyMap facts, Address address) {
-    String raw = facts.getString(address);
-    return raw != null && raw.contains("\"poolRef\"");
-  }
-
-  private static SlotInfo describeSlotRecord(Program program, StringPropertyMap facts, Address record) {
-    String raw = facts.getString(record);
-    if (raw == null) return null;
-    JsonObject slot;
-    try {
-      slot = JsonParser.parseString(raw).getAsJsonObject();
-    } catch (RuntimeException e) {
-      return null;
-    }
-    if (!slot.has("poolRef") || !slot.has("index") || !slot.has("kind")) return null;
-
+    var program = ctx.program();
     int poolRef = slot.get("poolRef").getAsInt();
     int index = slot.get("index").getAsInt();
     long ppOffset = DartClusterParser.PoolEntry.byteOffsetFromUntaggedPool(index);
@@ -231,28 +237,26 @@ public final class DartPoolValues {
     int refId = slot.has("refId") ? slot.get("refId").getAsInt() : 0;
     Address model = DartObjectGraph.slotPeer(program, record);
 
-    boolean patchable = isPatchable(entryKind, bits, stableBits);
+    boolean patchable = DartObjectFacts.isPoolSlotPatchable(slot, entryKind, bits, stableBits);
     boolean stable = switch (entryKind) {
-      case "TAGGED" -> DartObjectGraph.stableTagged(slot);
+      case "TAGGED" -> !patchable && DartObjectGraph.stableTagged(slot);
       case "IMMEDIATE" -> !patchable;
       default -> false;
     };
+    var meta = new SlotMeta(record, model, poolRef, index, ppOffset, entryKind,
+        stable, patchable, bits, imm, refId);
 
     if ("EMPTY".equals(entryKind)) {
-      return new SlotInfo(record, model, poolRef, index, ppOffset, entryKind, false, true, 0L, 0,
-          null, null, Kind.EMPTY, "EMPTY (runtime-filled)", null, null, null, "Empty", "empty", List.of());
+      return meta.build(Kind.EMPTY, null, "EMPTY (runtime-filled)", null, "Empty", "empty");
     }
     if ("NATIVE".equals(entryKind)) {
-      return new SlotInfo(record, model, poolRef, index, ppOffset, entryKind, false, true, 0L, 0,
-          null, null, Kind.NATIVE, "NATIVE (runtime entry)", null, null, null, "Native", "native", List.of());
+      return meta.build(Kind.NATIVE, null, "NATIVE (runtime entry)", null, "Native", "native");
     }
     if ("IMMEDIATE".equals(entryKind)) {
       String hex = "0x" + Long.toHexString(imm);
       String doubleHint = formatImmediateDoubleHint(imm);
-      String summary = hex + (doubleHint != null ? " (double " + doubleHint + ")" : "")
-          + (patchable ? " (patchable)" : "");
-      return new SlotInfo(record, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          imm, 0, null, null, Kind.IMMEDIATE, summary, null, null, null, "Imm", "immediate", List.of());
+      String summary = hex + (doubleHint != null ? " (double " + doubleHint + ")" : "") + meta.patchSuffix();
+      return meta.build(Kind.IMMEDIATE, null, summary, null, "Imm", "immediate");
     }
     if (!"TAGGED".equals(entryKind)) {
       return new SlotInfo(record, model, poolRef, index, ppOffset, entryKind, false, true, 0L, refId,
@@ -260,8 +264,6 @@ public final class DartPoolValues {
           null, null, null, "Slot", "unknown", List.of());
     }
 
-    var cids = loadCids(program, record);
-    var names = program.getUsrPropertyManager().getStringPropertyMap("ghidart.objects.names");
     Address targetRecord = null;
     Address directFileData = null;
     for (var edge : DartObjectGraph.from(program, record)) {
@@ -277,67 +279,59 @@ public final class DartPoolValues {
       }
     }
 
-    // 1. Direct file-backed String payload linked to the pool slot
     if (directFileData != null) {
       String text = readFileString(program, directFileData);
       if (text != null) {
-        return buildStringInfo(record, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-            refId, targetRecord, directFileData, text);
+        return buildStringInfo(meta, targetRecord, directFileData, text);
       }
     }
-
     if (targetRecord == null) {
-      String summary = "TAGGED bits=0x" + Integer.toHexString(bits) + " ref #" + refId
-          + (patchable ? " (patchable)" : "");
-      return new SlotInfo(record, model, poolRef, index, ppOffset, entryKind, false, patchable,
-          0L, refId, null, null, Kind.UNKNOWN, summary, null, null, null, "Obj", "unknown", List.of());
+      return meta.buildUnknown(null,
+          "TAGGED bits=0x" + Integer.toHexString(bits) + " ref #" + refId + meta.patchSuffix());
     }
-
-    // 2. Inspect target object record in DartObjects_*
-    return describeTaggedTarget(program, facts, names, cids, record, model, poolRef, index, ppOffset,
-        entryKind, stable, patchable, bits, refId, targetRecord);
+    return describeTaggedTarget(ctx, meta, targetRecord);
   }
 
-  private static SlotInfo describeTaggedTarget(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Map<String, Integer> cids, Address slotRecord, Address model,
-      int poolRef, int index, long ppOffset, String entryKind, boolean stable, boolean patchable,
-      int bits, int refId, Address target) {
-
-    String raw = facts.getString(target);
-    JsonObject obj = parseObject(raw);
-    String objName = names == null ? null : names.getString(target);
-    // Isolate base references (1..numBaseObjects) inherit their facts/names from DartObjects_vm.
-    if (obj == null && objName == null) {
-      Address inherited = followInherited(program, target);
-      if (inherited != null) {
-        target = inherited;
-        raw = facts.getString(target);
-        obj = parseObject(raw);
-        objName = names == null ? null : names.getString(target);
-        cids = loadCids(program, target);
-      }
+  private static Address locateSlotRecord(DartObjectFacts ctx, Address address) {
+    Address peer = DartObjectGraph.slotPeer(ctx.program(), address);
+    if (peer != null && ctx.hasPoolRef(peer)) return peer;
+    if (ctx.hasPoolRef(address)) return address;
+    Address found = null;
+    for (var edge : DartObjectGraph.from(ctx.program(), address)) {
+      if (edge.getReferenceType() != RefType.READ) continue;
+      if (!ctx.hasPoolRef(edge.getToAddress())) continue;
+      if (found != null && !found.equals(edge.getToAddress())) return null;
+      found = edge.getToAddress();
     }
-    int cid = serializedCid(obj);
-    String patchSuffix = patchable ? " (patchable)" : "";
+    return found;
+  }
 
-    // 2a. BaseObjects::* (null, true, false, empty_array, etc.)
-    if (objName != null && objName.startsWith("BaseObjects::")) {
-      String baseShort = objName.substring("BaseObjects::".length());
-      String summary = patchable && "null".equals(baseShort)
+  private static SlotInfo describeTaggedTarget(DartObjectFacts ctx, SlotMeta meta, Address rawTarget) {
+    var program = ctx.program();
+    var resolved = ctx.resolve(rawTarget);
+    Address target = resolved.address();
+    JsonObject obj = resolved.json();
+    int cid = resolved.cid();
+    Map<String, Integer> cids = resolved.cids();
+    String patchSuffix = meta.patchSuffix();
+
+    // 1. BaseObjects (null, true, false, empty_array, etc.)
+    String baseRole = ctx.baseRole(resolved);
+    if (baseRole != null) {
+      String summary = meta.patchable() && "null".equals(baseRole)
           ? "null (patchable; runtime cache)"
-          : objName + patchSuffix;
-      String token = stable ? "Dart::" + sanitizeId(baseShort) : null;
-      String tag = "null".equals(baseShort) ? (patchable ? "Cache" : "Null") : "Base";
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.BASE_OBJECT, summary, token, null, null, tag, "base", List.of());
+          : "BaseObjects::" + baseRole + patchSuffix;
+      String token = meta.stable() ? "Dart::" + sanitizeId(baseRole) : null;
+      String tag = "null".equals(baseRole) ? (meta.patchable() ? "Cache" : "Null") : "Base";
+      return meta.build(Kind.BASE_OBJECT, target, summary, token, tag, "base");
     }
 
-    // 2b. String record (file-backed, empty "", or inherited)
-    if (obj != null && ("String".equals(str(obj, "kind")) || obj.has("inheritedString"))) {
+    // 2. String (file-backed, empty "", or inherited)
+    if (obj != null && ("String".equals(DartObjectFacts.str(obj, "kind")) || obj.has("inheritedString"))) {
       Address payload = null;
       String text = null;
       if (obj.has("payload")) {
-        payload = program.getAddressFactory().getAddress(str(obj, "payload"));
+        payload = program.getAddressFactory().getAddress(DartObjectFacts.str(obj, "payload"));
         if (payload != null) text = readFileString(program, payload);
       }
       if (text == null && obj.has("length") && obj.get("length").isJsonPrimitive()
@@ -345,293 +339,248 @@ public final class DartPoolValues {
         text = "";
       }
       if (text == null && obj.has("inheritedString") && obj.get("inheritedString").isJsonObject()) {
-        text = str(obj.getAsJsonObject("inheritedString"), "value");
+        text = DartObjectFacts.str(obj.getAsJsonObject("inheritedString"), "value");
       }
       if (text != null) {
-        return buildStringInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable,
-            patchable, refId, target, payload, text);
+        return buildStringInfo(meta, target, payload, text);
       }
     }
 
-    // 2c. Code object
-    if ((obj != null && "Code".equals(str(obj, "kind")))
-        || (objName != null && objName.startsWith("Code "))) {
+    // 3. Code / Field / Class / UnlinkedCall / Function declarations
+    if (ctx.isCode(resolved)) {
       Address fnAddr = resolveCodeFunction(program, target);
-      String full = objName != null && objName.startsWith("Code ")
-          ? objName.substring(5) : (fnAddr != null ? symbolName(program, fnAddr) : "code_" + refId);
-      String shortName = shortDartName(full, 2);
+      String full = ctx.declarationName(target, "Code ");
+      if (full == null) full = fnAddr != null ? symbolName(program, fnAddr) : "code_" + meta.refId();
       String summary = "Code " + full + patchSuffix;
-      String token = stable ? boundToken("Code::" + stripPrivateKeys(shortName), ppOffset) : null;
-      List<ClassRef> classes = singleClass(resolveOwnerClass(program, facts, names, target, obj, 0));
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, fnAddr, Kind.CODE, summary, token, null, null, "Code", "code", classes);
+      String token = meta.stable()
+          ? boundToken("Code::" + stripPrivateKeys(shortDartName(full, 2)), meta.ppOffset()) : null;
+      var classes = singleClass(resolveOwnerClass(ctx, target, obj, 0));
+      return meta.build(Kind.CODE, target, fnAddr, summary, token, "Code", "code", classes);
     }
 
-    // 2d. Field object
-    if ((obj != null && "Field".equals(str(obj, "kind")))
-        || (objName != null && objName.startsWith("Field "))) {
-      String fieldFull = formatFieldName(program, facts, names, target, obj, objName);
-      String shortField = stripPrivateKeys(fieldFull);
-      String storageNote = formatFieldStorage(obj);
-      String summary = "Field " + fieldFull + storageNote + patchSuffix;
-      String token = stable ? boundToken("Field::" + shortField, ppOffset) : null;
-      List<ClassRef> classes = singleClass(resolveOwnerClass(program, facts, names, target, obj, 0));
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.FIELD, summary, token, null, null, "Field", "field", classes);
+    if (ctx.isField(resolved)) {
+      String fieldFull = formatFieldName(ctx, target, obj);
+      String summary = "Field " + fieldFull + formatFieldStorage(obj) + patchSuffix;
+      String token = meta.stable()
+          ? boundToken("Field::" + stripPrivateKeys(fieldFull), meta.ppOffset()) : null;
+      var classes = singleClass(resolveOwnerClass(ctx, target, obj, 0));
+      return meta.build(Kind.FIELD, target, null, summary, token, "Field", "field", classes);
     }
 
-    // 2e. Class object
-    if ((obj != null && "Class".equals(str(obj, "kind")))
-        || (objName != null && objName.startsWith("Class "))) {
-      String clsFull = objName != null && objName.startsWith("Class ") ? objName.substring(6) : "class_" + refId;
+    if (ctx.isClass(resolved)) {
+      String clsFull = ctx.declarationName(target, "Class ");
+      if (clsFull == null) clsFull = "class_" + meta.refId();
       String shortCls = stripPrivateKeys(shortDartName(clsFull, 1));
       String summary = "Class " + clsFull + patchSuffix;
-      String token = stable ? boundToken("Class<" + shortCls + ">", ppOffset) : null;
-      List<ClassRef> classes = singleClass(buildClassRef(program, facts, names, target));
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.CLASS, summary, token, null, null, "Class", "class", classes);
+      String token = meta.stable() ? boundToken("Class<" + shortCls + ">", meta.ppOffset()) : null;
+      var classes = singleClass(buildClassRef(ctx, target));
+      return meta.build(Kind.CLASS, target, null, summary, token, "Class", "class", classes);
     }
 
-    // 2f. UnlinkedCall (callSite)
     if (obj != null && obj.has("callSite") && obj.get("callSite").isJsonObject()) {
-      var cs = obj.getAsJsonObject("callSite");
-      String selector = str(cs, "selector");
-      String summary = "UnlinkedCall " + (selector != null ? selector : "#" + refId) + patchSuffix;
-      String token = stable ? boundToken("UnlinkedCall::" + sanitizeId(selector != null ? selector : "call"), ppOffset) : null;
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.UNLINKED_CALL, summary, token, null, null, "Call", "call_site", List.of());
+      String selector = DartObjectFacts.str(obj.getAsJsonObject("callSite"), "selector");
+      String summary = "UnlinkedCall " + (selector != null ? selector : "#" + meta.refId()) + patchSuffix;
+      String token = meta.stable()
+          ? boundToken("UnlinkedCall::" + sanitizeId(selector != null ? selector : "call"), meta.ppOffset()) : null;
+      return meta.build(Kind.UNLINKED_CALL, target, summary, token, "Call", "call_site");
     }
 
-    // 2g. Function object
-    if ((obj != null && obj.has("functionInfo"))
-        || (objName != null && objName.startsWith("Function "))) {
+    if (ctx.isFunction(resolved)) {
       Address fnAddr = resolveFunctionTarget(program, target);
-      String fnFull = formatFunctionName(program, facts, names, target, obj, objName, fnAddr);
-      String shortFn = stripPrivateKeys(shortDartName(fnFull, 2));
+      String fnFull = formatFunctionName(ctx, target, obj, fnAddr);
       String summary = "Function " + fnFull + patchSuffix;
-      String token = stable ? boundToken("Func::" + shortFn, ppOffset) : null;
-      List<ClassRef> classes = singleClass(resolveOwnerClass(program, facts, names, target, obj, 0));
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, fnAddr, Kind.FUNCTION, summary, token, null, null, "Func", "function", classes);
+      String token = meta.stable()
+          ? boundToken("Func::" + stripPrivateKeys(shortDartName(fnFull, 2)), meta.ppOffset()) : null;
+      var classes = singleClass(resolveOwnerClass(ctx, target, obj, 0));
+      return meta.build(Kind.FUNCTION, target, fnAddr, summary, token, "Func", "function", classes);
     }
 
-    // 2h. Type object
+    // 4. Types (Type, FunctionType, TypeArguments, SubtypeTestCache, TypeParameter, RecordType)
     if (obj != null && (obj.has("type") || obj.has("typeClassRef"))) {
-      String typeText = formatType(program, facts, names, cids, target, obj, 0, new HashSet<>());
+      String typeText = formatType(ctx, target, obj, cids, 0, new HashSet<>());
       String summary = "Type " + typeText + patchSuffix;
-      String token = stable ? boundToken("Type<" + typeText + ">", ppOffset) : null;
+      String token = meta.stable() ? boundToken("Type<" + typeText + ">", meta.ppOffset()) : null;
       var collected = new LinkedHashMap<Address, ClassRef>();
-      collectTypeClasses(program, facts, names, cids, target, obj, 0, new HashSet<>(), collected);
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.TYPE, summary, token, null, null, "Type", "type",
+      collectTypeClasses(ctx, target, obj, cids, 0, new HashSet<>(), collected);
+      return meta.build(Kind.TYPE, target, null, summary, token, "Type", "type",
           List.copyOf(collected.values()));
     }
 
-    // 2i. FunctionType (signature)
     if (obj != null && obj.has("signature") && obj.get("signature").isJsonObject()) {
       var sig = obj.getAsJsonObject("signature");
       int fixed = sig.has("numFixed") ? sig.get("numFixed").getAsInt() : 0;
       int opt = sig.has("numOptional") ? sig.get("numOptional").getAsInt() : 0;
       String text = "Fn(" + fixed + (opt > 0 ? "+" + opt : "") + ")";
-      String summary = "FunctionType " + text + patchSuffix;
-      String token = stable ? boundToken("Type<" + text + ">", ppOffset) : null;
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.FUNCTION_TYPE, summary, token, null, null, "FnType", "type", List.of());
+      String token = meta.stable() ? boundToken("Type<" + text + ">", meta.ppOffset()) : null;
+      return meta.build(Kind.FUNCTION_TYPE, target, "FunctionType " + text + patchSuffix,
+          token, "FnType", "type");
     }
 
-    // 2j. Mint (boxed integer — NEVER PRIMITIVE!)
+    // 5. Boxed numerics (Mint, Double — NEVER PRIMITIVE, NEVER inferred from EOL comments)
     if (obj != null && obj.has("integer") && obj.get("integer").isJsonPrimitive()) {
       long v = obj.get("integer").getAsLong();
       String summary = "Mint " + v + " (0x" + Long.toHexString(v) + ")" + patchSuffix;
-      String token = stable ? "Mint(" + v + ")" : null;
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.MINT, summary, token, null, null, "Mint", "number", List.of());
+      String token = meta.stable() ? "Mint(" + v + ")" : null;
+      return meta.build(Kind.MINT, target, summary, token, "Mint", "number");
     }
 
-    // 2k. Double (boxed double — NEVER PRIMITIVE, NEVER inferred from EOL comments)
-    if (matchesCid(cids, "double", cid) || (obj != null && obj.has("doubleBits"))) {
+    if (DartObjectFacts.matchesCid(cids, "double", cid) || (obj != null && obj.has("doubleBits"))) {
       String dbl = extractDoubleValue(obj);
-      String summary = "Double " + dbl + patchSuffix;
-      String token = stable ? "Double(" + dbl + ")" : null;
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.DOUBLE, summary, token, null, null, "Double", "number", List.of());
+      String token = meta.stable() ? "Double(" + dbl + ")" : null;
+      return meta.build(Kind.DOUBLE, target, "Double " + dbl + patchSuffix, token, "Double", "number");
     }
 
-    // 2l. TypeArguments
-    if (isTypeArguments(program, names, cids, target, obj, cid)) {
-      String args = formatTypeArguments(program, facts, names, cids, target, obj, 0, new HashSet<>());
-      String summary = "TypeArguments" + args + patchSuffix;
-      String token = stable ? boundToken("TypeArgs" + args, ppOffset) : null;
+    if (isTypeArguments(ctx, cids, target, obj, cid)) {
+      String args = formatTypeArguments(ctx, target, obj, cids, 0, new HashSet<>());
+      String token = meta.stable() ? boundToken("TypeArgs" + args, meta.ppOffset()) : null;
       var collected = new LinkedHashMap<Address, ClassRef>();
-      collectTypeArgumentClasses(program, facts, names, cids, target, obj, 0, new HashSet<>(), collected);
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.TYPE_ARGS, summary, token, null, null, "TypeArgs", "type_args",
-          List.copyOf(collected.values()));
+      collectTypeArgumentClasses(ctx, target, obj, cids, 0, new HashSet<>(), collected);
+      return meta.build(Kind.TYPE_ARGS, target, null, "TypeArguments" + args + patchSuffix,
+          token, "TypeArgs", "type_args", List.copyOf(collected.values()));
     }
 
-    // 2m. SubtypeTestCache
-    if (isSubtypeTestCache(program, names, cids, target, obj, cid)) {
-      String summary = "SubtypeTestCache" + (patchable ? " (patchable; runtime cache)" : "");
-      String token = stable ? "SubtypeTestCache_pp_" + Long.toHexString(ppOffset) : null;
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.SUBTYPE_TEST_CACHE, summary, token, null, null, "STC", "cache", List.of());
+    if (isSubtypeTestCache(ctx, cids, target, obj, cid)) {
+      String summary = "SubtypeTestCache" + (meta.patchable() ? " (patchable; runtime cache)" : "");
+      String token = meta.stable() ? "SubtypeTestCache_pp_" + Long.toHexString(meta.ppOffset()) : null;
+      return meta.build(Kind.SUBTYPE_TEST_CACHE, target, summary, token, "STC", "cache");
     }
 
-    // 2n. Closure
-    Address closureFnRecord = findClosureFunction(program, facts, names, cids, target, obj, cid);
-    if (closureFnRecord != null || matchesCid(cids, "closure", cid)) {
+    // 6. Closure
+    Address closureFnRecord = findClosureFunction(ctx, cids, target, obj, cid);
+    if (closureFnRecord != null || DartObjectFacts.matchesCid(cids, "closure", cid)) {
       Address fnAddr = closureFnRecord == null ? null : resolveFunctionTarget(program, closureFnRecord);
-      JsonObject fnObj = closureFnRecord == null ? null : parseObject(facts.getString(closureFnRecord));
-      String fnName = closureFnRecord == null ? "closure_" + refId
-          : formatFunctionName(program, facts, names, closureFnRecord, fnObj,
-              names == null ? null : names.getString(closureFnRecord), fnAddr);
-      String shortFn = stripPrivateKeys(shortDartName(fnName, 2));
-      String summary = "Closure " + fnName + patchSuffix;
-      String token = stable ? boundToken("Closure::" + shortFn, ppOffset) : null;
-      List<ClassRef> classes = closureFnRecord == null ? List.of()
-          : singleClass(resolveOwnerClass(program, facts, names, closureFnRecord, fnObj, 0));
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, fnAddr, Kind.CLOSURE, summary, token, null, null, "Closure", "closure", classes);
+      JsonObject fnObj = closureFnRecord == null ? null : ctx.jsonAt(closureFnRecord);
+      String fnName = closureFnRecord == null ? "closure_" + meta.refId()
+          : formatFunctionName(ctx, closureFnRecord, fnObj, fnAddr);
+      String token = meta.stable()
+          ? boundToken("Closure::" + stripPrivateKeys(shortDartName(fnName, 2)), meta.ppOffset()) : null;
+      var classes = closureFnRecord == null ? List.<ClassRef>of()
+          : singleClass(resolveOwnerClass(ctx, closureFnRecord, fnObj, 0));
+      return meta.build(Kind.CLOSURE, target, fnAddr, "Closure " + fnName + patchSuffix,
+          token, "Closure", "closure", classes);
     }
 
-    // 2o. TypeParameter
-    if (isTypeParameter(program, cids, obj, cid, facts, target)) {
-      String summary = "TypeParameter" + patchSuffix;
-      String token = stable ? "TypeParam_pp_" + Long.toHexString(ppOffset) : null;
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.TYPE_PARAM, summary, token, null, null, "TypeParam", "type", List.of());
+    if (isTypeParameter(ctx, cids, target, obj, cid)) {
+      String token = meta.stable() ? "TypeParam_pp_" + Long.toHexString(meta.ppOffset()) : null;
+      return meta.build(Kind.TYPE_PARAM, target, "TypeParameter" + patchSuffix, token, "TypeParam", "type");
     }
 
-    // 2p. RecordType
-    if (matchesCid(cids, "recordType", cid)) {
-      String summary = "RecordType" + patchSuffix;
-      String token = stable ? "RecordType_pp_" + Long.toHexString(ppOffset) : null;
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.RECORD_TYPE, summary, token, null, null, "RecType", "type", List.of());
+    if (DartObjectFacts.matchesCid(cids, "recordType", cid)) {
+      String token = meta.stable() ? "RecordType_pp_" + Long.toHexString(meta.ppOffset()) : null;
+      return meta.build(Kind.RECORD_TYPE, target, "RecordType" + patchSuffix, token, "RecType", "type");
     }
 
-    // 2q. ConstMap / ConstSet
-    if (isConstMap(program, facts, names, cids, target, obj, cid)) {
-      int pairs = constMapPairCount(program, facts, target, obj);
-      String typeArgs = constCollectionTypeArgs(program, facts, names, cids, target, obj);
+    // 7. Collections & byte buffers (ConstMap, ConstSet, ImmutableArray vs mutable Array, TypedDataView vs TypedData)
+    if (isConstMap(ctx, cids, target, obj, cid)) {
+      int pairs = constMapPairCount(ctx, target, obj);
+      String typeArgs = constCollectionTypeArgs(ctx, cids, target, obj);
       String summary = "ConstMap" + typeArgs + (pairs >= 0 ? "[" + pairs + "]" : "") + patchSuffix;
-      String token = stable ? (pairs == 0
-          ? boundToken("ConstMap" + typeArgs + "[0]", ppOffset)
-          : "ConstMap" + (pairs > 0 ? "_" + pairs : "") + "_pp_" + Long.toHexString(ppOffset)) : null;
-      List<ClassRef> classes = constCollectionClasses(program, facts, names, cids, target, obj);
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.CONST_MAP, summary, token, null, null, "Map", "collection", classes);
-    }
-    if (matchesCid(cids, "constSet", cid)) {
-      String typeArgs = constCollectionTypeArgs(program, facts, names, cids, target, obj);
-      String summary = "ConstSet" + typeArgs + patchSuffix;
-      String token = stable ? "ConstSet_pp_" + Long.toHexString(ppOffset) : null;
-      List<ClassRef> classes = constCollectionClasses(program, facts, names, cids, target, obj);
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.CONST_SET, summary, token, null, null, "Set", "collection", classes);
+      String token = meta.stable() ? (pairs == 0
+          ? boundToken("ConstMap" + typeArgs + "[0]", meta.ppOffset())
+          : "ConstMap" + (pairs > 0 ? "_" + pairs : "") + "_pp_" + Long.toHexString(meta.ppOffset())) : null;
+      var classes = constCollectionClasses(ctx, cids, target, obj);
+      return meta.build(Kind.CONST_MAP, target, null, summary, token, "Map", "collection", classes);
     }
 
-    // 2r. ImmutableArray vs mutable Array (kImmutableArrayCid vs kArrayCid)
+    if (DartObjectFacts.matchesCid(cids, "constSet", cid)) {
+      String typeArgs = constCollectionTypeArgs(ctx, cids, target, obj);
+      String token = meta.stable() ? "ConstSet_pp_" + Long.toHexString(meta.ppOffset()) : null;
+      var classes = constCollectionClasses(ctx, cids, target, obj);
+      return meta.build(Kind.CONST_SET, target, null, "ConstSet" + typeArgs + patchSuffix,
+          token, "Set", "collection", classes);
+    }
+
     if (isImmutableArray(cids, cid)) {
       int len = listLength(obj);
-      String preview = previewListElements(program, facts, names, cids, target, obj, len);
+      String preview = previewListElements(ctx, cids, target, obj, len);
       String summary = "ImmutableList[" + len + "]" + (preview.isEmpty() ? "" : " " + preview) + patchSuffix;
-      String token = stable ? (len == 0 ? "ConstList[0]"
-          : "ConstList[" + len + "]_pp_" + Long.toHexString(ppOffset)) : null;
-      List<ClassRef> classes = constCollectionClasses(program, facts, names, cids, target, obj);
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.IMMUTABLE_LIST, summary, token, null, null, "List", "collection", classes);
-    }
-    if (isMutableArray(program, facts, names, cids, target, obj, cid)) {
-      int len = listLength(obj);
-      String preview = previewListElements(program, facts, names, cids, target, obj, len);
-      String summary = "Array[" + len + "]" + (preview.isEmpty() ? "" : " " + preview) + patchSuffix;
-      String token = stable ? "Array[" + len + "]_pp_" + Long.toHexString(ppOffset) : null;
-      List<ClassRef> classes = constCollectionClasses(program, facts, names, cids, target, obj);
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.ARRAY, summary, token, null, null, "Array", "collection", classes);
+      String token = meta.stable() ? (len == 0 ? "ConstList[0]"
+          : "ConstList[" + len + "]_pp_" + Long.toHexString(meta.ppOffset())) : null;
+      var classes = constCollectionClasses(ctx, cids, target, obj);
+      return meta.build(Kind.IMMUTABLE_LIST, target, null, summary, token, "List", "collection", classes);
     }
 
-    // 2r-bis. TypedDataView (does NOT own inline snapshot bytes) vs owned TypedData
+    if (isMutableArray(ctx, cids, target, obj, cid)) {
+      int len = listLength(obj);
+      String preview = previewListElements(ctx, cids, target, obj, len);
+      String summary = "Array[" + len + "]" + (preview.isEmpty() ? "" : " " + preview) + patchSuffix;
+      String token = meta.stable() ? "Array[" + len + "]_pp_" + Long.toHexString(meta.ppOffset()) : null;
+      var classes = constCollectionClasses(ctx, cids, target, obj);
+      return meta.build(Kind.ARRAY, target, null, summary, token, "Array", "collection", classes);
+    }
+
     if (isTypedDataView(cids, cid)) {
-      var scalars = serializedScalars(obj);
+      var scalars = DartObjectFacts.serializedScalars(obj);
       long len = scalars != null && !scalars.isEmpty() ? scalars.get(0).getAsLong() : -1;
       String summary = "TypedDataView" + (len >= 0 ? "[" + len + "]" : "") + patchSuffix;
-      String token = stable ? "TypedDataView_pp_" + Long.toHexString(ppOffset) : null;
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.TYPED_DATA_VIEW, summary, token, null, null, "BytesView", "typed_data", List.of());
+      String token = meta.stable() ? "TypedDataView_pp_" + Long.toHexString(meta.ppOffset()) : null;
+      return meta.build(Kind.TYPED_DATA_VIEW, target, summary, token, "BytesView", "typed_data");
     }
+
     if (isTypedData(cids, obj, cid)) {
-      var scalars = serializedScalars(obj);
+      var scalars = DartObjectFacts.serializedScalars(obj);
       long len = scalars != null && !scalars.isEmpty() ? scalars.get(0).getAsLong() : -1;
       long elemSize = scalars != null && scalars.size() > 1 ? scalars.get(1).getAsLong() : -1;
       Address dataTarget = findFileDataEdge(program, target);
       String dims = len >= 0 && elemSize > 0 ? "[" + len + " x " + elemSize + "B]"
           : (len >= 0 ? "[" + len + "]" : "");
-      String summary = "TypedData" + dims + patchSuffix;
-      String token = stable ? "TypedData" + (len >= 0 && elemSize > 0 ? "_" + len + "x" + elemSize + "B" : "")
-          + "_pp_" + Long.toHexString(ppOffset) : null;
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, dataTarget, Kind.TYPED_DATA, summary, token, null, null, "Bytes", "typed_data", List.of());
+      String token = meta.stable()
+          ? "TypedData" + (len >= 0 && elemSize > 0 ? "_" + len + "x" + elemSize + "B" : "")
+              + "_pp_" + Long.toHexString(meta.ppOffset()) : null;
+      return meta.build(Kind.TYPED_DATA, target, dataTarget, "TypedData" + dims + patchSuffix,
+          token, "Bytes", "typed_data", List.of());
     }
 
-    // 2r-ter. Dart 3 Record constant (e.g. const (a, b))
+    // 8. Dart 3 Record constant & LibraryPrefix
     if (isRecord(cids, obj, cid)) {
-      var refs = serializedRefs(obj);
+      var refs = DartObjectFacts.serializedRefs(obj);
       int count = refs == null ? 0 : refs.size();
-      String preview = previewRecordFields(program, facts, names, cids, target, refs);
+      String preview = previewRecordFields(ctx, cids, target, refs);
       String summary = "Record" + (preview.isEmpty() ? "[" + count + "]" : preview) + patchSuffix;
-      String token = stable ? "ConstRecord_" + count + "_pp_" + Long.toHexString(ppOffset) : null;
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.RECORD, summary, token, null, null, "Record", "record", List.of());
+      String token = meta.stable() ? "ConstRecord_" + count + "_pp_" + Long.toHexString(meta.ppOffset()) : null;
+      return meta.build(Kind.RECORD, target, summary, token, "Record", "record");
     }
 
-    // 2r-quater. LibraryPrefix (deferred import prefix)
     if (isLibraryPrefix(cids, obj, cid)) {
       String prefixName = null;
       if (obj != null && obj.has("declaration") && obj.get("declaration").isJsonObject()) {
         var decl = obj.getAsJsonObject("declaration");
         if (decl.has("nameRefId")) {
-          prefixName = resolveRefString(program, facts, target, decl.get("nameRefId").getAsInt());
+          prefixName = resolveRefString(ctx, target, decl.get("nameRefId").getAsInt());
         }
       }
-      String summary = "LibraryPrefix " + (prefixName != null ? previewString(prefixName, 40) : "#" + refId) + patchSuffix;
-      String token = stable ? boundToken("LibraryPrefix::" + sanitizeId(prefixName != null ? prefixName : "prefix_" + refId), ppOffset) : null;
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.LIBRARY_PREFIX, summary, token, null, null, "Prefix", "library_prefix", List.of());
+      String summary = "LibraryPrefix " + (prefixName != null ? previewString(prefixName, 40) : "#" + meta.refId())
+          + patchSuffix;
+      String token = meta.stable()
+          ? boundToken("LibraryPrefix::" + sanitizeId(prefixName != null ? prefixName : "prefix_" + meta.refId()),
+              meta.ppOffset()) : null;
+      return meta.build(Kind.LIBRARY_PREFIX, target, summary, token, "Prefix", "library_prefix");
     }
 
-    // 2s. Immutable / user Instance (including Symbol, Enum, and const Object)
-    Address classRec = findInstanceClass(program, facts, names, target);
-    if (classRec != null || (obj != null && obj.has("instanceSlots"))
-        || matchesCid(cids, "instance", cid)) {
-      return describeInstance(program, facts, names, slotRecord, model, poolRef, index, ppOffset,
-          entryKind, stable, patchable, refId, target, obj, classRec, matchesCid(cids, "instance", cid));
+    // 9. User / base Instance (including Symbol, Enum, and const Object)
+    Address classRec = findInstanceClass(ctx, target);
+    boolean isBaseInstance = DartObjectFacts.matchesCid(cids, "instance", cid);
+    if (classRec != null || (obj != null && obj.has("instanceSlots")) || isBaseInstance) {
+      return describeInstance(ctx, meta, target, obj, classRec, isBaseInstance);
     }
 
-    // Generic fallback (never infer semantics from Listing EOL comments)
-    String fallback = (objName != null ? objName : "TAGGED bits=0x" + Integer.toHexString(bits)
-        + " ref #" + refId + (cid >= 0 ? " (cid=" + cid + ")" : "")) + patchSuffix;
-    return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, false, patchable,
-        0L, refId, target, null, Kind.UNKNOWN, fallback, null, null, null, "Obj", "unknown", List.of());
+    // 10. Explicit Unknown fallback (never infer semantics from Listing EOL comments)
+    String objName = resolved.displayName();
+    String fallback = (objName != null ? objName : "TAGGED bits=0x" + Integer.toHexString(meta.bits())
+        + " ref #" + meta.refId() + (cid >= 0 ? " (cid=" + cid + ")" : "")) + patchSuffix;
+    return meta.buildUnknown(target, fallback);
   }
 
-  private static SlotInfo buildStringInfo(Address slotRecord, Address model, int poolRef, int index,
-      long ppOffset, String entryKind, boolean stable, boolean patchable, int refId,
-      Address targetRecord, Address filePayload, String text) {
+  private static SlotInfo buildStringInfo(SlotMeta meta, Address targetRecord,
+      Address filePayload, String text) {
     String problem = stringLiteralProblem(text);
-    boolean fileBacked = isFileBackedString(filePayload, slotRecord, targetRecord);
-    String liftable = (stable && problem == null && (fileBacked || text.isEmpty())) ? text : null;
-    String preview = previewString(text, 80);
-    String summary = "String " + preview + (patchable ? " (patchable)" : "");
+    String liftable = (meta.stable() && problem == null && (filePayload != null || text.isEmpty()))
+        ? text : null;
+    String summary = "String " + previewString(text, 80) + meta.patchSuffix();
     Address fileTarget = text.isEmpty() ? null : filePayload;
-    return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-        0L, refId, targetRecord, fileTarget, Kind.STRING, summary, null, liftable, problem,
-        "String", "string", List.of());
-  }
-
-  private static boolean isFileBackedString(Address payload, Address slotRecord, Address targetRecord) {
-    return payload != null;
+    return new SlotInfo(meta.record(), meta.model(), meta.poolRef(), meta.index(), meta.ppOffset(),
+        meta.entryKind(), meta.stable(), meta.patchable(), 0L, meta.refId(), targetRecord, fileTarget,
+        Kind.STRING, summary, null, liftable, problem, "String", "string", List.of());
   }
 
   /** Native CPOOL prints NUL-terminated UTF-8; reject embedded NUL or unpaired surrogates. */
@@ -646,55 +595,46 @@ public final class DartPoolValues {
     return null;
   }
 
-  private static SlotInfo describeInstance(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Address slotRecord, Address model, int poolRef, int index,
-      long ppOffset, String entryKind, boolean stable, boolean patchable, int refId,
-      Address target, JsonObject obj, Address classRec, boolean isBaseObjectInstance) {
-    String patchSuffix = patchable ? " (patchable)" : "";
-    String fullClass = classRec != null && names != null ? names.getString(classRec) : null;
-    if (fullClass != null && fullClass.startsWith("Class ")) fullClass = fullClass.substring(6);
+  private static SlotInfo describeInstance(DartObjectFacts ctx, SlotMeta meta, Address target,
+      JsonObject obj, Address classRec, boolean isBaseObjectInstance) {
+    String patchSuffix = meta.patchSuffix();
+    String fullClass = classRec != null ? ctx.declarationName(classRec, "Class ") : null;
     if (fullClass == null && isBaseObjectInstance) fullClass = "SDK::core::Object";
     String shortClass = fullClass == null ? "Instance" : stripPrivateKeys(shortDartName(fullClass, 1));
     boolean immutable = isBaseObjectInstance
         || (obj != null && obj.has("immutable") && obj.get("immutable").getAsBoolean());
     String prefix = immutable ? "const " : "";
+    var classes = singleClass(buildClassRef(ctx, classRec));
 
-    // Special case 1: SDK::_internal::Symbol -> Symbol("foo")
-    List<ClassRef> classes = singleClass(buildClassRef(program, facts, names, classRec));
     if (fullClass != null && (fullClass.equals("SDK::_internal::Symbol")
         || fullClass.endsWith("::Symbol"))) {
-      String symText = firstSlotString(program, facts, target, obj);
+      String symText = firstSlotString(ctx, target, obj);
       if (symText != null) {
-        String preview = previewString(symText, 48);
-        String summary = "Symbol(" + preview + ")" + patchSuffix;
-        String token = stable ? formatSymbolToken(symText, ppOffset) : null;
-        return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-            0L, refId, target, null, Kind.SYMBOL, summary, token, null, null, "Symbol", "symbol", classes);
+        String summary = "Symbol(" + previewString(symText, 48) + ")" + patchSuffix;
+        String token = meta.stable() ? formatSymbolToken(symText, meta.ppOffset()) : null;
+        return meta.build(Kind.SYMBOL, target, null, summary, token, "Symbol", "symbol", classes);
       }
     }
 
-    // Special case 2: Dart Enum (has String field named "_name" in L2 class layout)
-    String enumName = findEnumName(program, facts, classRec, target, obj);
+    String enumName = findEnumName(ctx, classRec, target, obj);
     if (enumName != null && !enumName.isEmpty()) {
       String summary = prefix + shortClass + "." + enumName + patchSuffix;
-      String token = stable ? boundToken("const_" + sanitizeId(shortClass) + "_" + sanitizeId(enumName), ppOffset) : null;
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, Kind.CONST_INSTANCE, summary, token, null, null, "Const", "const", classes);
+      String token = meta.stable()
+          ? boundToken("const_" + sanitizeId(shortClass) + "_" + sanitizeId(enumName), meta.ppOffset()) : null;
+      return meta.build(Kind.CONST_INSTANCE, target, null, summary, token, "Const", "const", classes);
     }
 
-    // Special case 3: Empty const singleton like `const Object()`
     int slotCount = (obj != null && obj.has("instanceSlots") && obj.get("instanceSlots").isJsonArray())
         ? obj.getAsJsonArray("instanceSlots").size() : 0;
     String summary = prefix + (fullClass != null ? shortClass : "Instance")
         + (slotCount > 0 ? " {" + slotCount + " fields}" : "") + patchSuffix;
     String token = null;
-    if (stable) {
+    if (meta.stable()) {
       String base = "const_" + sanitizeId(shortClass);
       token = (slotCount == 0 && "Object".equals(shortClass))
-          ? base : boundToken(base + "_pp_" + Long.toHexString(ppOffset), ppOffset);
+          ? base : boundToken(base + "_pp_" + Long.toHexString(meta.ppOffset()), meta.ppOffset());
     }
-    return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-        0L, refId, target, null, Kind.CONST_INSTANCE, summary, token, null, null, "Const", "const", classes);
+    return meta.build(Kind.CONST_INSTANCE, target, null, summary, token, "Const", "const", classes);
   }
 
   private static String formatSymbolToken(String symText, long ppOffset) {
@@ -712,29 +652,27 @@ public final class DartPoolValues {
     return true;
   }
 
-  private static String firstSlotString(Program program, StringPropertyMap facts, Address target,
-      JsonObject obj) {
+  private static String firstSlotString(DartObjectFacts ctx, Address target, JsonObject obj) {
     if (obj == null || !obj.has("instanceSlots") || !obj.get("instanceSlots").isJsonArray()) return null;
     for (var elem : obj.getAsJsonArray("instanceSlots")) {
       if (!elem.isJsonObject()) continue;
       var slot = elem.getAsJsonObject();
       int ref = slot.has("targetRef") ? slot.get("targetRef").getAsInt() : -1;
       if (ref <= 0) continue;
-      String s = resolveRefString(program, facts, target, ref);
+      String s = resolveRefString(ctx, target, ref);
       if (s != null) return s;
     }
     return null;
   }
 
-  private static String findEnumName(Program program, StringPropertyMap facts, Address classRec,
-      Address target, JsonObject obj) {
+  private static String findEnumName(DartObjectFacts ctx, Address classRec, Address target, JsonObject obj) {
     if (classRec == null || obj == null || !obj.has("instanceSlots")
         || !obj.get("instanceSlots").isJsonArray()) return null;
-    JsonObject clsObj = parseObject(facts.getString(classRec));
+    JsonObject clsObj = ctx.jsonAt(classRec);
     if (clsObj == null || !clsObj.has("layout") || !clsObj.get("layout").isJsonObject()) return null;
-    String typePath = str(clsObj.getAsJsonObject("layout"), "typePath");
+    String typePath = DartObjectFacts.str(clsObj.getAsJsonObject("layout"), "typePath");
     if (typePath == null) return null;
-    var dt = program.getDataTypeManager().getDataType(typePath);
+    var dt = ctx.program().getDataTypeManager().getDataType(typePath);
     if (!(dt instanceof Structure struct)) return null;
     for (var elem : obj.getAsJsonArray("instanceSlots")) {
       if (!elem.isJsonObject()) continue;
@@ -743,10 +681,8 @@ public final class DartPoolValues {
       if (ref <= 0 || !slot.has("byteOffset")) continue;
       int offset = slot.get("byteOffset").getAsInt();
       var comp = struct.getComponentAt(offset);
-      if (comp == null) continue;
-      String fieldName = comp.getFieldName();
-      if (isEnumNameField(fieldName, offset)) {
-        return resolveRefString(program, facts, target, ref);
+      if (comp != null && isEnumNameField(comp.getFieldName(), offset)) {
+        return resolveRefString(ctx, target, ref);
       }
     }
     return null;
@@ -769,40 +705,36 @@ public final class DartPoolValues {
 
   /** Resolve the ClassRef associated with a serialized Instance (or PP slot targeting one). */
   public static ClassRef instanceClass(Program program, Address address) {
-    if (program == null || address == null) return null;
-    var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
-    if (facts == null) return null;
-    var names = program.getUsrPropertyManager().getStringPropertyMap("ghidart.objects.names");
-    Address target = unwrapInstanceTarget(program, facts, address);
+    var ctx = DartObjectFacts.open(program);
+    if (ctx == null || address == null) return null;
+    Address target = unwrapInstanceTarget(ctx, address);
     if (target == null) return null;
-    Address classRec = findInstanceClass(program, facts, names, target);
-    return classRec == null ? null : buildClassRef(program, facts, names, classRec);
+    Address classRec = findInstanceClass(ctx, target);
+    return classRec == null ? null : buildClassRef(ctx, classRec);
   }
 
   /** Decode fields of a serialized Dart Instance (or a PP slot pointing to one)
    * using the class's published /Dart/L2/.../CID_* layout names.
    */
   public static List<FieldValue> decodedInstanceFields(Program program, Address address) {
-    if (program == null || address == null) return List.of();
-    var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
-    if (facts == null) return List.of();
-    var names = program.getUsrPropertyManager().getStringPropertyMap("ghidart.objects.names");
-    Address target = unwrapInstanceTarget(program, facts, address);
+    var ctx = DartObjectFacts.open(program);
+    if (ctx == null || address == null) return List.of();
+    Address target = unwrapInstanceTarget(ctx, address);
     if (target == null) return List.of();
-    JsonObject obj = parseObject(facts.getString(target));
+    JsonObject obj = ctx.jsonAt(target);
     if (obj == null || !obj.has("instanceSlots") || !obj.get("instanceSlots").isJsonArray()) {
       return List.of();
     }
-    Address classRec = findInstanceClass(program, facts, names, target);
+    Address classRec = findInstanceClass(ctx, target);
     Structure struct = null;
     if (classRec != null) {
-      ClassRef cls = buildClassRef(program, facts, names, classRec);
+      ClassRef cls = buildClassRef(ctx, classRec);
       if (cls != null && cls.typePath() != null) {
         var dt = program.getDataTypeManager().getDataType(cls.typePath());
         if (dt instanceof Structure s) struct = s;
       }
     }
-    var cids = loadCids(program, target);
+    var cids = ctx.cidsFor(target);
     var result = new ArrayList<FieldValue>();
     for (var elem : obj.getAsJsonArray("instanceSlots")) {
       if (!elem.isJsonObject()) continue;
@@ -829,8 +761,8 @@ public final class DartPoolValues {
         result.add(new FieldValue(offset, fieldName, val, null));
       } else if (slot.has("targetRef") && slot.get("targetRef").getAsInt() > 0) {
         int ref = slot.get("targetRef").getAsInt();
-        Address refAddr = refAddress(program, target, ref);
-        String val = describeValueRef(program, facts, names, cids, refAddr, 0);
+        Address refAddr = ctx.refAddress(target, ref);
+        String val = describeValueRef(ctx, cids, refAddr, 0);
         result.add(new FieldValue(offset, fieldName, val, refAddr));
       } else {
         result.add(new FieldValue(offset, fieldName, "0", null));
@@ -839,177 +771,120 @@ public final class DartPoolValues {
     return List.copyOf(result);
   }
 
-  private static Address unwrapInstanceTarget(Program program, StringPropertyMap facts, Address address) {
+  private static Address unwrapInstanceTarget(DartObjectFacts ctx, Address address) {
     Address candidate = address;
-    SlotInfo slot = resolve(program, address);
-    if (slot != null && slot.targetRecord() != null) {
-      candidate = slot.targetRecord();
+    Address record = locateSlotRecord(ctx, address);
+    if (record != null) {
+      SlotInfo slot = describeSlotRecord(ctx, record);
+      if (slot != null && slot.targetRecord() != null) candidate = slot.targetRecord();
     }
-    String raw = facts.getString(candidate);
-    if (raw == null) {
-      Address inherited = followInherited(program, candidate);
-      if (inherited != null) candidate = inherited;
+    var resolved = ctx.resolve(candidate);
+    if (resolved == null || resolved.json() == null || !resolved.json().has("instanceSlots")) {
+      return null;
     }
-    JsonObject obj = parseObject(facts.getString(candidate));
-    return obj != null && obj.has("instanceSlots") ? candidate : null;
+    return resolved.address();
   }
 
-  private static String describeValueRef(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Map<String, Integer> cids, Address addr, int depth) {
+  private static String describeValueRef(DartObjectFacts ctx, Map<String, Integer> cids,
+      Address addr, int depth) {
     if (addr == null) return "unresolved";
-    String raw = facts.getString(addr);
-    String objName = names == null ? null : names.getString(addr);
-    if (raw == null && objName == null) {
-      Address inherited = followInherited(program, addr);
-      if (inherited != null) {
-        addr = inherited;
-        raw = facts.getString(addr);
-        objName = names == null ? null : names.getString(addr);
-        cids = loadCids(program, addr);
-      }
-    }
-    if (objName != null && objName.startsWith("BaseObjects::")) {
-      return objName.substring("BaseObjects::".length());
-    }
-    JsonObject obj = parseObject(raw);
-    if (obj != null && ("String".equals(str(obj, "kind")) || obj.has("inheritedString"))) {
-      String text = null;
-      if (obj.has("payload")) {
-        Address payload = program.getAddressFactory().getAddress(str(obj, "payload"));
-        if (payload != null) text = readFileString(program, payload);
-      }
-      if (text == null && obj.has("length") && obj.get("length").isJsonPrimitive()
-          && obj.get("length").getAsInt() == 0) {
-        text = "";
-      }
-      if (text == null && obj.has("inheritedString") && obj.get("inheritedString").isJsonObject()) {
-        text = str(obj.getAsJsonObject("inheritedString"), "value");
-      }
+    var resolved = ctx.resolve(addr);
+    addr = resolved.address();
+    JsonObject obj = resolved.json();
+    cids = resolved.cids().isEmpty() ? cids : resolved.cids();
+
+    String baseRole = ctx.baseRole(resolved);
+    if (baseRole != null) return baseRole;
+    if (obj != null && ("String".equals(DartObjectFacts.str(obj, "kind")) || obj.has("inheritedString"))) {
+      String text = readObjectString(ctx, obj);
       if (text != null) return previewString(text, 64);
     }
     if (obj != null && obj.has("integer") && obj.get("integer").isJsonPrimitive()) {
       long v = obj.get("integer").getAsLong();
       return v + " (0x" + Long.toHexString(v) + ")";
     }
-    int cid = serializedCid(obj);
-    if (matchesCid(cids, "double", cid) || (obj != null && obj.has("doubleBits"))) {
+    int cid = resolved.cid();
+    if (DartObjectFacts.matchesCid(cids, "double", cid) || (obj != null && obj.has("doubleBits"))) {
       return extractDoubleValue(obj);
     }
     if (obj != null && (obj.has("type") || obj.has("typeClassRef"))) {
-      return "Type<" + formatType(program, facts, names, cids, addr, obj, 0, new HashSet<>()) + ">";
+      return "Type<" + formatType(ctx, addr, obj, cids, 0, new HashSet<>()) + ">";
     }
-    if (isTypeArguments(program, names, cids, addr, obj, cid)) {
-      return "TypeArgs" + formatTypeArguments(program, facts, names, cids, addr, obj, 0, new HashSet<>());
+    if (isTypeArguments(ctx, cids, addr, obj, cid)) {
+      return "TypeArgs" + formatTypeArguments(ctx, addr, obj, cids, 0, new HashSet<>());
     }
     if (isImmutableArray(cids, cid)) {
       int len = listLength(obj);
-      String prev = previewListElements(program, facts, names, cids, addr, obj, len);
+      String prev = previewListElements(ctx, cids, addr, obj, len);
       return "ImmutableList[" + len + "]" + (prev.isEmpty() ? "" : " " + prev);
     }
-    if (isMutableArray(program, facts, names, cids, addr, obj, cid)) {
+    if (isMutableArray(ctx, cids, addr, obj, cid)) {
       int len = listLength(obj);
-      String prev = previewListElements(program, facts, names, cids, addr, obj, len);
+      String prev = previewListElements(ctx, cids, addr, obj, len);
       return "Array[" + len + "]" + (prev.isEmpty() ? "" : " " + prev);
     }
-    if (isConstMap(program, facts, names, cids, addr, obj, cid)) {
-      int pairs = constMapPairCount(program, facts, addr, obj);
-      return "ConstMap" + constCollectionTypeArgs(program, facts, names, cids, addr, obj)
+    if (isConstMap(ctx, cids, addr, obj, cid)) {
+      int pairs = constMapPairCount(ctx, addr, obj);
+      return "ConstMap" + constCollectionTypeArgs(ctx, cids, addr, obj)
           + (pairs >= 0 ? "[" + pairs + "]" : "");
     }
     if (depth < 2) {
-      Address clsRec = findInstanceClass(program, facts, names, addr);
+      Address clsRec = findInstanceClass(ctx, addr);
       if (clsRec != null) {
-        String clsName = names == null ? null : names.getString(clsRec);
-        if (clsName != null && clsName.startsWith("Class ")) clsName = clsName.substring(6);
+        String clsName = ctx.declarationName(clsRec, "Class ");
         String shortCls = clsName == null ? "Instance" : stripPrivateKeys(shortDartName(clsName, 1));
         if (clsName != null && (clsName.equals("SDK::_internal::Symbol") || clsName.endsWith("::Symbol"))) {
-          String sym = firstSlotString(program, facts, addr, obj);
+          String sym = firstSlotString(ctx, addr, obj);
           if (sym != null) return "Symbol(" + previewString(sym, 40) + ")";
         }
-        String enumVal = findEnumName(program, facts, clsRec, addr, obj);
+        String enumVal = findEnumName(ctx, clsRec, addr, obj);
         if (enumVal != null && !enumVal.isEmpty()) return shortCls + "." + enumVal;
         return "const " + shortCls;
       }
     }
-    if (objName != null) return objName;
-    return DartObjectGraph.describe(program, addr);
+    if (resolved.displayName() != null) return resolved.displayName();
+    return DartObjectGraph.describe(ctx.program(), addr);
   }
 
   private static List<ClassRef> singleClass(ClassRef ref) {
     return ref == null ? List.of() : List.of(ref);
   }
 
-  private static ClassRef buildClassRef(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Address classRec) {
+  private static ClassRef buildClassRef(DartObjectFacts ctx, Address classRec) {
     if (classRec == null) return null;
-    Address resolved = classRec;
-    String raw = facts.getString(resolved);
-    String name = names == null ? null : names.getString(resolved);
-    if (raw == null && name == null) {
-      Address inherited = followInherited(program, resolved);
-      if (inherited != null) {
-        resolved = inherited;
-        raw = facts.getString(resolved);
-        name = names == null ? null : names.getString(resolved);
-      }
-    }
-    String qualified = null;
-    if (name != null && name.startsWith("Class ")) {
-      qualified = name.substring(6);
-    }
+    var resolved = ctx.resolve(classRec);
+    Address addr = resolved.address();
+    String qualified = ctx.declarationName(addr, "Class ");
     String typePath = null;
-    JsonObject obj = parseObject(raw);
+    JsonObject obj = resolved.json();
     if (obj != null && obj.has("layout") && obj.get("layout").isJsonObject()) {
-      String candidate = str(obj.getAsJsonObject("layout"), "typePath");
-      if (candidate != null && program.getDataTypeManager().getDataType(candidate) instanceof Structure) {
+      String candidate = DartObjectFacts.str(obj.getAsJsonObject("layout"), "typePath");
+      if (candidate != null
+          && ctx.program().getDataTypeManager().getDataType(candidate) instanceof Structure) {
         typePath = candidate;
       }
     }
     if (qualified == null && typePath == null) return null;
-    return new ClassRef(resolved, qualified, typePath);
+    return new ClassRef(addr, qualified, typePath);
   }
 
-  private static ClassRef resolveOwnerClass(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Address target, JsonObject obj, int depth) {
+  private static ClassRef resolveOwnerClass(DartObjectFacts ctx, Address target, JsonObject obj, int depth) {
     if (target == null || obj == null || depth > 4) return null;
-    int ownerRef = -1;
-    if (obj.has("object") && obj.get("object").isJsonObject()) {
-      var o = obj.getAsJsonObject("object");
-      if (o.has("ownerRefId")) ownerRef = o.get("ownerRefId").getAsInt();
-      else if (o.has("ownerRef")) ownerRef = o.get("ownerRef").getAsInt();
-    }
-    if (ownerRef <= 0 && obj.has("declaration") && obj.get("declaration").isJsonObject()) {
-      var d = obj.getAsJsonObject("declaration");
-      if (d.has("ownerRefId")) ownerRef = d.get("ownerRefId").getAsInt();
-    }
+    int ownerRef = DartObjectFacts.ownerRefId(obj);
     if (ownerRef <= 0) return null;
-    Address ownerAddr = refAddress(program, target, ownerRef);
+    Address ownerAddr = ctx.refAddress(target, ownerRef);
     if (ownerAddr == null) return null;
-    String ownerName = names == null ? null : names.getString(ownerAddr);
-    JsonObject ownerObj = parseObject(facts.getString(ownerAddr));
-    if (ownerObj == null && ownerName == null) {
-      Address inherited = followInherited(program, ownerAddr);
-      if (inherited != null) {
-        ownerAddr = inherited;
-        ownerName = names == null ? null : names.getString(ownerAddr);
-        ownerObj = parseObject(facts.getString(ownerAddr));
-      }
-    }
-    if ((ownerName != null && ownerName.startsWith("Class "))
-        || (ownerObj != null && "Class".equals(str(ownerObj, "kind")))) {
-      return buildClassRef(program, facts, names, ownerAddr);
-    }
-    return resolveOwnerClass(program, facts, names, ownerAddr, ownerObj, depth + 1);
+    var owner = ctx.resolve(ownerAddr);
+    if (ctx.isClass(owner)) return buildClassRef(ctx, owner.address());
+    return resolveOwnerClass(ctx, owner.address(), owner.json(), depth + 1);
   }
 
-  private static void collectTypeClasses(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Map<String, Integer> cids, Address addr, JsonObject obj, int depth,
-      Set<Address> seen, Map<Address, ClassRef> out) {
+  private static void collectTypeClasses(DartObjectFacts ctx, Address addr, JsonObject obj,
+      Map<String, Integer> cids, int depth, Set<Address> seen, Map<Address, ClassRef> out) {
     if (addr == null || obj == null || depth > MAX_TYPE_DEPTH || !seen.add(addr)) return;
     if (obj.has("typeClassRef")) {
       int clsRef = obj.get("typeClassRef").getAsInt();
-      Address clsAddr = refAddress(program, addr, clsRef);
-      ClassRef ref = buildClassRef(program, facts, names, clsAddr);
+      ClassRef ref = buildClassRef(ctx, ctx.refAddress(addr, clsRef));
       if (ref != null && ref.classRecord() != null) out.putIfAbsent(ref.classRecord(), ref);
       if (obj.has("type") && obj.get("type").isJsonObject()) {
         var t = obj.getAsJsonObject("type");
@@ -1018,10 +893,10 @@ public final class DartPoolValues {
           if (refs.size() >= 3) {
             int taRef = refs.get(2).getAsInt();
             if (taRef > 1) {
-              Address taAddr = refAddress(program, addr, taRef);
-              JsonObject taObj = taAddr == null ? null : parseObject(facts.getString(taAddr));
-              if (taAddr != null && isTypeArguments(program, names, cids, taAddr, taObj, serializedCid(taObj))) {
-                collectTypeArgumentClasses(program, facts, names, cids, taAddr, taObj, depth + 1, seen, out);
+              Address taAddr = ctx.refAddress(addr, taRef);
+              JsonObject taObj = ctx.jsonAt(taAddr);
+              if (taAddr != null && isTypeArguments(ctx, cids, taAddr, taObj, DartObjectFacts.serializedCid(taObj))) {
+                collectTypeArgumentClasses(ctx, taAddr, taObj, cids, depth + 1, seen, out);
               }
             }
           }
@@ -1030,70 +905,56 @@ public final class DartPoolValues {
     }
   }
 
-  private static void collectTypeArgumentClasses(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Map<String, Integer> cids, Address addr, JsonObject obj, int depth,
-      Set<Address> seen, Map<Address, ClassRef> out) {
+  private static void collectTypeArgumentClasses(DartObjectFacts ctx, Address addr, JsonObject obj,
+      Map<String, Integer> cids, int depth, Set<Address> seen, Map<Address, ClassRef> out) {
     if (addr == null || obj == null || depth > MAX_TYPE_DEPTH || !seen.add(addr)) return;
-    var refs = serializedRefs(obj);
+    var refs = DartObjectFacts.serializedRefs(obj);
     if (refs == null || refs.size() <= 1) return;
     int shown = Math.min(refs.size() - 1, 12);
     for (int i = 0; i < shown; i++) {
-      int ref = refs.get(i + 1).getAsInt();
-      Address elem = refAddress(program, addr, ref);
+      Address elem = ctx.refAddress(addr, refs.get(i + 1).getAsInt());
       if (elem == null) continue;
-      JsonObject elemObj = parseObject(facts.getString(elem));
-      if (elemObj == null) {
-        Address inherited = followInherited(program, elem);
-        if (inherited != null) {
-          elem = inherited;
-          elemObj = parseObject(facts.getString(elem));
-        }
-      }
-      collectTypeClasses(program, facts, names, cids, elem, elemObj, depth + 1, new HashSet<>(seen), out);
+      var resolved = ctx.resolve(elem);
+      collectTypeClasses(ctx, resolved.address(), resolved.json(), cids, depth + 1, new HashSet<>(seen), out);
     }
   }
 
-  private static List<ClassRef> constCollectionClasses(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Map<String, Integer> cids, Address target, JsonObject obj) {
-    var refs = serializedRefs(obj);
+  private static List<ClassRef> constCollectionClasses(DartObjectFacts ctx, Map<String, Integer> cids,
+      Address target, JsonObject obj) {
+    var refs = DartObjectFacts.serializedRefs(obj);
     if (refs == null || refs.isEmpty()) return List.of();
     int r0 = refs.get(0).getAsInt();
     if (r0 <= 1) return List.of();
-    Address ta = refAddress(program, target, r0);
+    Address ta = ctx.refAddress(target, r0);
     if (ta == null) return List.of();
-    JsonObject taObj = parseObject(facts.getString(ta));
-    if (!isTypeArguments(program, names, cids, ta, taObj, serializedCid(taObj))) return List.of();
+    JsonObject taObj = ctx.jsonAt(ta);
+    if (!isTypeArguments(ctx, cids, ta, taObj, DartObjectFacts.serializedCid(taObj))) return List.of();
     var collected = new LinkedHashMap<Address, ClassRef>();
-    collectTypeArgumentClasses(program, facts, names, cids, ta, taObj, 0, new HashSet<>(), collected);
+    collectTypeArgumentClasses(ctx, ta, taObj, cids, 0, new HashSet<>(), collected);
     return List.copyOf(collected.values());
   }
 
-  private static Address findInstanceClass(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Address target) {
-    for (var edge : DartObjectGraph.from(program, target)) {
+  private static Address findInstanceClass(DartObjectFacts ctx, Address target) {
+    for (var edge : DartObjectGraph.from(ctx.program(), target)) {
       if (edge.getReferenceType() != RefType.DATA) continue;
       Address to = edge.getToAddress();
-      String n = names == null ? null : names.getString(to);
-      if (n != null && n.startsWith("Class ")) return to;
-      String f = facts.getString(to);
-      if (f != null && f.contains("\"kind\":\"Class\"")) return to;
+      var candidate = ctx.resolve(to);
+      if (ctx.isClass(candidate)) return to;
     }
     return null;
   }
 
-  private static String formatType(Program program, StringPropertyMap facts, StringPropertyMap names,
-      Map<String, Integer> cids, Address addr, JsonObject obj, int depth, Set<Address> seen) {
+  private static String formatType(DartObjectFacts ctx, Address addr, JsonObject obj,
+      Map<String, Integer> cids, int depth, Set<Address> seen) {
     if (depth > MAX_TYPE_DEPTH || !seen.add(addr)) return "…";
     if (obj == null) {
-      String n = names == null ? null : names.getString(addr);
-      if (n != null && n.startsWith("BaseObjects::")) return n.substring("BaseObjects::".length());
-      return "?";
+      String role = ctx.baseRole(ctx.resolve(addr));
+      return role != null ? role : "?";
     }
     if (obj.has("typeClassRef")) {
       int clsRef = obj.get("typeClassRef").getAsInt();
-      Address clsAddr = refAddress(program, addr, clsRef);
-      String clsName = clsAddr == null || names == null ? null : names.getString(clsAddr);
-      if (clsName != null && clsName.startsWith("Class ")) clsName = clsName.substring(6);
+      Address clsAddr = ctx.refAddress(addr, clsRef);
+      String clsName = clsAddr == null ? null : ctx.declarationName(clsAddr, "Class ");
       String shortCls = clsName == null ? "Class#" + clsRef : stripPrivateKeys(shortDartName(clsName, 1));
       String typeArgs = "";
       if (obj.has("type") && obj.get("type").isJsonObject()) {
@@ -1103,11 +964,11 @@ public final class DartPoolValues {
           if (refs.size() >= 3) {
             int taRef = refs.get(2).getAsInt();
             if (taRef > 1) {
-              Address taAddr = refAddress(program, addr, taRef);
+              Address taAddr = ctx.refAddress(addr, taRef);
               if (taAddr != null) {
-                JsonObject taObj = parseObject(facts.getString(taAddr));
-                if (isTypeArguments(program, names, cids, taAddr, taObj, serializedCid(taObj))) {
-                  typeArgs = formatTypeArguments(program, facts, names, cids, taAddr, taObj, depth + 1, seen);
+                JsonObject taObj = ctx.jsonAt(taAddr);
+                if (isTypeArguments(ctx, cids, taAddr, taObj, DartObjectFacts.serializedCid(taObj))) {
+                  typeArgs = formatTypeArguments(ctx, taAddr, taObj, cids, depth + 1, seen);
                 }
               }
             }
@@ -1122,50 +983,42 @@ public final class DartPoolValues {
       int opt = sig.has("numOptional") ? sig.get("numOptional").getAsInt() : 0;
       return "Fn(" + fixed + (opt > 0 ? "+" + opt : "") + ")";
     }
-    int cid = serializedCid(obj);
-    if (isTypeParameter(program, cids, obj, cid, facts, addr)) return "T";
-    if (matchesCid(cids, "recordType", cid)) return "Record";
+    int cid = DartObjectFacts.serializedCid(obj);
+    if (isTypeParameter(ctx, cids, addr, obj, cid)) return "T";
+    if (DartObjectFacts.matchesCid(cids, "recordType", cid)) return "Record";
     return "?";
   }
 
-  private static String formatTypeArguments(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Map<String, Integer> cids, Address addr, JsonObject obj, int depth,
-      Set<Address> seen) {
+  private static String formatTypeArguments(DartObjectFacts ctx, Address addr, JsonObject obj,
+      Map<String, Integer> cids, int depth, Set<Address> seen) {
     if (depth > MAX_TYPE_DEPTH || !seen.add(addr)) return "<…>";
-    var refs = serializedRefs(obj);
+    var refs = DartObjectFacts.serializedRefs(obj);
     if (refs == null || refs.size() <= 1) return "<>";
-    int count = refs.size() - 1; // refs[0] is instantiations cache array
+    int count = refs.size() - 1;
     int shown = Math.min(count, MAX_TYPE_ARGS);
     var parts = new ArrayList<String>(shown);
     for (int i = 0; i < shown; i++) {
-      int ref = refs.get(i + 1).getAsInt();
-      Address elem = refAddress(program, addr, ref);
-      JsonObject elemObj = elem == null ? null : parseObject(facts.getString(elem));
-      parts.add(elem == null ? "?" : formatType(program, facts, names, cids, elem, elemObj, depth + 1, new HashSet<>(seen)));
+      Address elem = ctx.refAddress(addr, refs.get(i + 1).getAsInt());
+      JsonObject elemObj = ctx.jsonAt(elem);
+      parts.add(elem == null ? "?" : formatType(ctx, elem, elemObj, cids, depth + 1, new HashSet<>(seen)));
     }
     if (count > shown) parts.add("…+" + (count - shown));
     return "<" + String.join(",", parts) + ">";
   }
 
-  private static String formatFieldName(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Address target, JsonObject obj, String objName) {
-    String fieldName = objName != null && objName.startsWith("Field ")
-        ? objName.substring(6) : "field";
+  private static String formatFieldName(DartObjectFacts ctx, Address target, JsonObject obj) {
+    String fieldName = ctx.declarationName(target, "Field ");
+    if (fieldName == null) fieldName = "field";
     String ownerName = null;
-    if (obj != null) {
-      JsonObject decl = obj.has("object") && obj.get("object").isJsonObject()
-          ? obj.getAsJsonObject("object")
-          : (obj.has("declaration") && obj.get("declaration").isJsonObject()
-              ? obj.getAsJsonObject("declaration") : null);
-      if (decl != null && decl.has("ownerRefId")) {
-        int ownerRef = decl.get("ownerRefId").getAsInt();
-        if (ownerRef > 0) {
-          Address ownerAddr = refAddress(program, target, ownerRef);
-          String rawOwner = ownerAddr == null || names == null ? null : names.getString(ownerAddr);
-          if (rawOwner != null) {
-            if (rawOwner.startsWith("Class ")) ownerName = shortDartName(rawOwner.substring(6), 1);
-            else if (rawOwner.startsWith("Library ")) ownerName = shortDartName(rawOwner.substring(8), 1);
-          }
+    int ownerRef = DartObjectFacts.ownerRefId(obj);
+    if (ownerRef > 0) {
+      Address ownerAddr = ctx.refAddress(target, ownerRef);
+      if (ownerAddr != null) {
+        var owner = ctx.resolve(ownerAddr);
+        if (ctx.isClass(owner)) {
+          ownerName = shortDartName(ctx.declarationName(owner.address(), "Class "), 1);
+        } else if (ctx.isLibrary(owner)) {
+          ownerName = shortDartName(ctx.declarationName(owner.address(), "Library "), 1);
         }
       }
     }
@@ -1183,26 +1036,23 @@ public final class DartPoolValues {
     return isStatic ? " [static #" + v + "]" : " [off +0x" + Long.toHexString(v) + "]";
   }
 
-  private static String formatFunctionName(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Address target, JsonObject obj, String objName, Address fnAddr) {
+  private static String formatFunctionName(DartObjectFacts ctx, Address target, JsonObject obj,
+      Address fnAddr) {
     if (fnAddr != null) {
-      var fn = program.getFunctionManager().getFunctionAt(fnAddr);
+      var fn = ctx.program().getFunctionManager().getFunctionAt(fnAddr);
       if (fn != null) return fn.getName(true);
     }
-    String fnName = objName != null && objName.startsWith("Function ")
-        ? objName.substring(9) : "fn";
-    if (obj != null && obj.has("declaration") && obj.get("declaration").isJsonObject()) {
-      var decl = obj.getAsJsonObject("declaration");
-      if (decl.has("ownerRefId")) {
-        int ownerRef = decl.get("ownerRefId").getAsInt();
-        if (ownerRef > 0) {
-          Address ownerAddr = refAddress(program, target, ownerRef);
-          String rawOwner = ownerAddr == null || names == null ? null : names.getString(ownerAddr);
-          if (rawOwner != null) {
-            String owner = rawOwner.replaceFirst("^(Class|Library|Function) ", "");
-            return shortDartName(owner, 1) + "::" + fnName;
-          }
-        }
+    String fnName = ctx.declarationName(target, "Function ");
+    if (fnName == null) fnName = "fn";
+    int ownerRef = DartObjectFacts.ownerRefId(obj);
+    if (ownerRef > 0) {
+      Address ownerAddr = ctx.refAddress(target, ownerRef);
+      if (ownerAddr != null) {
+        var owner = ctx.resolve(ownerAddr);
+        String name = ctx.isClass(owner) ? ctx.declarationName(owner.address(), "Class ")
+            : ctx.isLibrary(owner) ? ctx.declarationName(owner.address(), "Library ")
+                : ctx.declarationName(owner.address(), "Function ");
+        if (name != null && !name.isEmpty()) return shortDartName(name, 1) + "::" + fnName;
       }
     }
     return fnName;
@@ -1231,7 +1081,6 @@ public final class DartPoolValues {
       }
     }
     if (resolved != null) return resolved;
-    // Follow Function -> Code -> executable entry
     for (var edge : DartObjectGraph.from(program, funcRecord)) {
       if (edge.getReferenceType() != RefType.DATA) continue;
       Address to = edge.getToAddress();
@@ -1245,167 +1094,157 @@ public final class DartPoolValues {
     return resolved;
   }
 
-  private static Address findClosureFunction(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Map<String, Integer> cids, Address target, JsonObject obj, int cid) {
-    boolean knownClosure = matchesCid(cids, "closure", cid);
+  private static Address findClosureFunction(DartObjectFacts ctx, Map<String, Integer> cids,
+      Address target, JsonObject obj, int cid) {
+    boolean knownClosure = DartObjectFacts.matchesCid(cids, "closure", cid);
     if (!knownClosure && (obj == null || obj.has("declaration") || obj.has("kind")
         || obj.has("instanceSlots"))) {
       return null;
     }
-    var refs = serializedRefs(obj);
+    var refs = DartObjectFacts.serializedRefs(obj);
     if (refs == null || refs.size() < 4 || refs.size() > 7) return null;
     for (int i = 0; i < refs.size(); i++) {
       int r = refs.get(i).getAsInt();
       if (r <= 1) continue;
-      Address a = refAddress(program, target, r);
-      if (a == null) continue;
-      String n = names == null ? null : names.getString(a);
-      if (n != null && n.startsWith("Function ")) return a;
-      String f = facts.getString(a);
-      if (f != null && f.contains("\"functionInfo\"")) return a;
+      Address a = ctx.refAddress(target, r);
+      if (a != null && ctx.isFunction(ctx.resolve(a))) return a;
     }
     return null;
   }
 
-  private static boolean isTypeArguments(Program program, StringPropertyMap names,
-      Map<String, Integer> cids, Address target, JsonObject obj, int cid) {
-    if (matchesCid(cids, "typeArguments", cid)) return true;
-    var refs = serializedRefs(obj);
-    if (refs == null || refs.isEmpty() || names == null) return false;
-    Address first = refAddress(program, target, refs.get(0).getAsInt());
-    if (first == null) return false;
-    String n = names.getString(first);
-    return "BaseObjects::empty_instantiations_cache_array".equals(n);
+  private static boolean isTypeArguments(DartObjectFacts ctx, Map<String, Integer> cids,
+      Address target, JsonObject obj, int cid) {
+    if (DartObjectFacts.matchesCid(cids, "typeArguments", cid)) return true;
+    var refs = DartObjectFacts.serializedRefs(obj);
+    if (refs == null || refs.isEmpty()) return false;
+    Address first = ctx.refAddress(target, refs.get(0).getAsInt());
+    return first != null && "empty_instantiations_cache_array".equals(ctx.baseRole(ctx.resolve(first)));
   }
 
-  private static boolean isSubtypeTestCache(Program program, StringPropertyMap names,
-      Map<String, Integer> cids, Address target, JsonObject obj, int cid) {
-    if (matchesCid(cids, "subtypeTestCache", cid)) return true;
-    var refs = serializedRefs(obj);
-    if (refs == null || refs.isEmpty() || names == null) return false;
-    Address first = refAddress(program, target, refs.get(0).getAsInt());
-    if (first == null) return false;
-    String n = names.getString(first);
-    return "BaseObjects::empty_subtype_test_cache_array".equals(n);
+  private static boolean isSubtypeTestCache(DartObjectFacts ctx, Map<String, Integer> cids,
+      Address target, JsonObject obj, int cid) {
+    if (DartObjectFacts.matchesCid(cids, "subtypeTestCache", cid)) return true;
+    var refs = DartObjectFacts.serializedRefs(obj);
+    if (refs == null || refs.isEmpty()) return false;
+    Address first = ctx.refAddress(target, refs.get(0).getAsInt());
+    return first != null && "empty_subtype_test_cache_array".equals(ctx.baseRole(ctx.resolve(first)));
   }
 
-  private static boolean isTypeParameter(Program program, Map<String, Integer> cids, JsonObject obj,
-      int cid, StringPropertyMap facts, Address target) {
-    if (matchesCid(cids, "typeParameter", cid)) return true;
+  private static boolean isTypeParameter(DartObjectFacts ctx, Map<String, Integer> cids,
+      Address target, JsonObject obj, int cid) {
+    if (DartObjectFacts.matchesCid(cids, "typeParameter", cid)) return true;
     if (obj == null || !obj.has("serialized") || obj.has("kind") || obj.has("type")
         || obj.has("signature") || obj.has("declaration") || obj.has("instanceSlots")) return false;
-    var ser = obj.getAsJsonObject("serialized");
-    var refs = ser.has("references") ? ser.getAsJsonArray("references") : null;
-    var scalars = ser.has("scalars") ? ser.getAsJsonArray("scalars") : null;
+    var refs = DartObjectFacts.serializedRefs(obj);
+    var scalars = DartObjectFacts.serializedScalars(obj);
     if (refs == null || scalars == null || refs.size() != 3 || scalars.size() != 3) return false;
-    Address ref1 = refAddress(program, target, refs.get(1).getAsInt());
-    if (ref1 == null) return false;
-    String f1 = facts.getString(ref1);
-    return f1 != null && f1.contains("\"integer\"");
+    Address ref1 = ctx.refAddress(target, refs.get(1).getAsInt());
+    JsonObject r1 = ctx.jsonAt(ref1);
+    return r1 != null && r1.has("integer");
   }
 
-  private static boolean isConstMap(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Map<String, Integer> cids, Address target, JsonObject obj, int cid) {
-    if (matchesCid(cids, "constMap", cid)) return true;
+  private static boolean isConstMap(DartObjectFacts ctx, Map<String, Integer> cids,
+      Address target, JsonObject obj, int cid) {
+    if (DartObjectFacts.matchesCid(cids, "constMap", cid)) return true;
     if (obj == null || obj.has("kind") || obj.has("instanceSlots") || obj.has("declaration")) return false;
-    var refs = serializedRefs(obj);
-    var scalars = serializedScalars(obj);
+    var refs = DartObjectFacts.serializedRefs(obj);
+    var scalars = DartObjectFacts.serializedScalars(obj);
     if (refs == null || refs.size() != 5 || (scalars != null && !scalars.isEmpty())) return false;
-    Address ta = refAddress(program, target, refs.get(0).getAsInt());
-    Address arr = refAddress(program, target, refs.get(2).getAsInt());
+    Address ta = ctx.refAddress(target, refs.get(0).getAsInt());
+    Address arr = ctx.refAddress(target, refs.get(2).getAsInt());
     if (ta == null || arr == null) return false;
-    JsonObject taObj = parseObject(facts.getString(ta));
-    JsonObject arrObj = parseObject(facts.getString(arr));
-    return isTypeArguments(program, names, cids, ta, taObj, serializedCid(taObj))
-        && (isImmutableArray(cids, serializedCid(arrObj))
-            || isMutableArray(program, facts, names, cids, arr, arrObj, serializedCid(arrObj)));
+    JsonObject taObj = ctx.jsonAt(ta);
+    JsonObject arrObj = ctx.jsonAt(arr);
+    return isTypeArguments(ctx, cids, ta, taObj, DartObjectFacts.serializedCid(taObj))
+        && (isImmutableArray(cids, DartObjectFacts.serializedCid(arrObj))
+            || isMutableArray(ctx, cids, arr, arrObj, DartObjectFacts.serializedCid(arrObj)));
   }
 
-  private static int constMapPairCount(Program program, StringPropertyMap facts, Address target,
-      JsonObject obj) {
-    var refs = serializedRefs(obj);
+  private static int constMapPairCount(DartObjectFacts ctx, Address target, JsonObject obj) {
+    var refs = DartObjectFacts.serializedRefs(obj);
     if (refs == null || refs.size() < 3) return -1;
-    Address arr = refAddress(program, target, refs.get(2).getAsInt());
+    Address arr = ctx.refAddress(target, refs.get(2).getAsInt());
     if (arr == null) return -1;
-    int len = listLength(parseObject(facts.getString(arr)));
+    int len = listLength(ctx.jsonAt(arr));
     return len >= 0 ? len / 2 : -1;
   }
 
-  private static String constCollectionTypeArgs(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Map<String, Integer> cids, Address target, JsonObject obj) {
-    var refs = serializedRefs(obj);
+  private static String constCollectionTypeArgs(DartObjectFacts ctx, Map<String, Integer> cids,
+      Address target, JsonObject obj) {
+    var refs = DartObjectFacts.serializedRefs(obj);
     if (refs == null || refs.isEmpty()) return "";
     int r0 = refs.get(0).getAsInt();
     if (r0 <= 1) return "";
-    Address ta = refAddress(program, target, r0);
+    Address ta = ctx.refAddress(target, r0);
     if (ta == null) return "";
-    JsonObject taObj = parseObject(facts.getString(ta));
-    if (!isTypeArguments(program, names, cids, ta, taObj, serializedCid(taObj))) return "";
-    return formatTypeArguments(program, facts, names, cids, ta, taObj, 0, new HashSet<>());
+    JsonObject taObj = ctx.jsonAt(ta);
+    if (!isTypeArguments(ctx, cids, ta, taObj, DartObjectFacts.serializedCid(taObj))) return "";
+    return formatTypeArguments(ctx, ta, taObj, cids, 0, new HashSet<>());
   }
 
   private static boolean isImmutableArray(Map<String, Integer> cids, int cid) {
-    return matchesCid(cids, "immutableArray", cid);
+    return DartObjectFacts.matchesCid(cids, "immutableArray", cid);
   }
 
-  private static boolean isMutableArray(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Map<String, Integer> cids, Address target, JsonObject obj, int cid) {
-    if (matchesCid(cids, "array", cid)) return true;
+  private static boolean isMutableArray(DartObjectFacts ctx, Map<String, Integer> cids,
+      Address target, JsonObject obj, int cid) {
+    if (DartObjectFacts.matchesCid(cids, "array", cid)) return true;
     // Legacy pre-CID-table structural fallback: never claim immutability without kImmutableArrayCid.
     if (!cids.isEmpty()) return false;
     if (obj == null || obj.has("kind") || obj.has("instanceSlots") || obj.has("declaration")
         || obj.has("type") || obj.has("signature")) return false;
-    var refs = serializedRefs(obj);
-    var scalars = serializedScalars(obj);
+    var refs = DartObjectFacts.serializedRefs(obj);
+    var scalars = DartObjectFacts.serializedScalars(obj);
     if (refs == null || scalars == null || scalars.size() != 2 || scalars.get(1).getAsLong() != -1L) {
       return false;
     }
     long len = scalars.get(0).getAsLong();
     if (len < 0 || refs.size() != len + 1) return false;
-    Address r0 = refAddress(program, target, refs.get(0).getAsInt());
+    Address r0 = ctx.refAddress(target, refs.get(0).getAsInt());
     if (r0 == null) return false;
-    String n0 = names == null ? null : names.getString(r0);
-    if ("BaseObjects::null".equals(n0)) return true;
-    JsonObject r0Obj = parseObject(facts.getString(r0));
-    return isTypeArguments(program, names, cids, r0, r0Obj, serializedCid(r0Obj));
+    if ("null".equals(ctx.baseRole(ctx.resolve(r0)))) return true;
+    JsonObject r0Obj = ctx.jsonAt(r0);
+    return isTypeArguments(ctx, cids, r0, r0Obj, DartObjectFacts.serializedCid(r0Obj));
   }
 
   private static int listLength(JsonObject obj) {
-    var scalars = serializedScalars(obj);
+    var scalars = DartObjectFacts.serializedScalars(obj);
     if (scalars != null && !scalars.isEmpty()) {
       long len = scalars.get(0).getAsLong();
       if (len >= 0 && len <= Integer.MAX_VALUE) return (int) len;
     }
-    var refs = serializedRefs(obj);
+    var refs = DartObjectFacts.serializedRefs(obj);
     return refs != null && refs.size() > 0 ? refs.size() - 1 : 0;
   }
 
-  private static String previewListElements(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Map<String, Integer> cids, Address target, JsonObject obj, int len) {
-    var refs = serializedRefs(obj);
+  private static String previewListElements(DartObjectFacts ctx, Map<String, Integer> cids,
+      Address target, JsonObject obj, int len) {
+    var refs = DartObjectFacts.serializedRefs(obj);
     if (refs == null || len <= 0 || refs.size() <= 1) return "";
     int shown = Math.min(len, 3);
     var items = new ArrayList<String>(shown);
     for (int i = 0; i < shown && i + 1 < refs.size(); i++) {
       int r = refs.get(i + 1).getAsInt();
-      String s = resolveRefString(program, facts, target, r);
+      String s = resolveRefString(ctx, target, r);
       if (s != null) {
         items.add(previewString(s, 20));
         continue;
       }
-      Address a = refAddress(program, target, r);
-      String n = a == null || names == null ? null : names.getString(a);
-      if (n != null && n.startsWith("BaseObjects::")) {
-        items.add(n.substring("BaseObjects::".length()));
+      Address a = ctx.refAddress(target, r);
+      if (a == null) return "";
+      var elem = ctx.resolve(a);
+      String role = ctx.baseRole(elem);
+      if (role != null) {
+        items.add(role);
         continue;
       }
-      JsonObject eo = a == null ? null : parseObject(facts.getString(a));
+      JsonObject eo = elem.json();
       if (eo != null && eo.has("integer")) {
         items.add(String.valueOf(eo.get("integer").getAsLong()));
       } else if (eo != null && eo.has("typeClassRef")) {
-        items.add(formatType(program, facts, names, cids, a, eo, 1, new HashSet<>()));
+        items.add(formatType(ctx, elem.address(), eo, cids, 1, new HashSet<>()));
       } else {
-        return ""; // keep listing compact when elements are opaque objects
+        return "";
       }
     }
     if (len > shown) items.add("…");
@@ -1413,23 +1252,13 @@ public final class DartPoolValues {
   }
 
   private static String extractDoubleValue(JsonObject obj) {
-    if (obj != null) {
-      if (obj.has("doubleBits") && obj.get("doubleBits").isJsonPrimitive()) {
-        return formatDouble(Double.longBitsToDouble(obj.get("doubleBits").getAsLong()));
-      }
-      var scalars = serializedScalars(obj);
-      if (scalars != null && !scalars.isEmpty()) {
-        return formatDouble(Double.longBitsToDouble(scalars.get(0).getAsLong()));
-      }
-    }
-    return "?";
+    Long bits = DartObjectFacts.doubleBits(obj);
+    return bits != null ? formatDouble(Double.longBitsToDouble(bits)) : "?";
   }
 
   private static String formatImmediateDoubleHint(long imm) {
-    // Only display a double hint for plausible finite IEEE-754 double bit patterns
-    // (non-zero exponent and not all-ones NaN/Inf, excluding tiny integers/masks).
     int exp = (int) ((imm >>> 52) & 0x7ffL);
-    if (exp < 0x380 || exp > 0x47f) return null; // outside ~[2^-127, 2^128]
+    if (exp < 0x380 || exp > 0x47f) return null;
     double d = Double.longBitsToDouble(imm);
     return Double.isFinite(d) ? formatDouble(d) : null;
   }
@@ -1439,81 +1268,8 @@ public final class DartPoolValues {
     return Double.toString(d);
   }
 
-  private static boolean isPatchable(String entryKind, int bits, int stableBits) {
-    if ("EMPTY".equals(entryKind) || "NATIVE".equals(entryKind)) return true;
-    int notPatchableBit = (stableBits >= 0 && (stableBits & 0x80) != 0) ? 0x80 : 0x10;
-    return (bits & notPatchableBit) == 0;
-  }
-
-  private static Map<String, Integer> loadCids(Program program, Address record) {
-    var block = program.getMemory().getBlock(record);
-    if (block == null || !block.getName().startsWith("DartObjects_")) return Map.of();
-    String scope = block.getName().substring("DartObjects_".length());
-    String raw = program.getOptions("ghidart.L2").getString("ghidart.L2." + scope + ".cids", null);
-    if (raw == null || raw.isEmpty()) return Map.of();
-    try {
-      var obj = JsonParser.parseString(raw).getAsJsonObject();
-      var map = new HashMap<String, Integer>();
-      for (var e : obj.entrySet()) {
-        if (e.getValue().isJsonPrimitive() && e.getValue().getAsJsonPrimitive().isNumber()) {
-          map.put(e.getKey(), e.getValue().getAsInt());
-        }
-      }
-      return map;
-    } catch (RuntimeException e) {
-      return Map.of();
-    }
-  }
-
-  private static boolean matchesCid(Map<String, Integer> cids, String key, int cid) {
-    Integer expected = cids.get(key);
-    return expected != null && expected > 0 && expected == cid;
-  }
-
-  private static int serializedCid(JsonObject obj) {
-    if (obj == null || !obj.has("serialized") || !obj.get("serialized").isJsonObject()) return -1;
-    var ser = obj.getAsJsonObject("serialized");
-    return ser.has("cid") ? ser.get("cid").getAsInt() : -1;
-  }
-
-  private static JsonArray serializedRefs(JsonObject obj) {
-    if (obj == null || !obj.has("serialized") || !obj.get("serialized").isJsonObject()) return null;
-    var ser = obj.getAsJsonObject("serialized");
-    return ser.has("references") && ser.get("references").isJsonArray()
-        ? ser.getAsJsonArray("references") : null;
-  }
-
-  private static JsonArray serializedScalars(JsonObject obj) {
-    if (obj == null || !obj.has("serialized") || !obj.get("serialized").isJsonObject()) return null;
-    var ser = obj.getAsJsonObject("serialized");
-    return ser.has("scalars") && ser.get("scalars").isJsonArray()
-        ? ser.getAsJsonArray("scalars") : null;
-  }
-
-  private static Address refAddress(Program program, Address sibling, int refId) {
-    if (refId <= 0) return null;
-    var block = program.getMemory().getBlock(sibling);
-    if (block == null) return null;
-    return block.getStart().add((long) refId * 8L);
-  }
-
-  private static Address followInherited(Program program, Address identity) {
-    var sourceBlock = program.getMemory().getBlock(identity);
-    if (sourceBlock == null) return null;
-    for (var edge : DartObjectGraph.from(program, identity)) {
-      if (edge.getReferenceType() != RefType.DATA) continue;
-      Address to = edge.getToAddress();
-      var toBlock = program.getMemory().getBlock(to);
-      if (toBlock != null && !toBlock.equals(sourceBlock)
-          && toBlock.getName().startsWith("DartObjects_")) {
-        return to;
-      }
-    }
-    return null;
-  }
-
   private static boolean isTypedDataView(Map<String, Integer> cids, int cid) {
-    if (matchesCid(cids, "typedDataView", cid)) return true;
+    if (DartObjectFacts.matchesCid(cids, "typedDataView", cid)) return true;
     Integer start = cids.get("typedDataInt8ArrayCid");
     Integer end = cids.get("byteDataViewCid");
     Integer stride = cids.get("typedDataCidStride");
@@ -1525,7 +1281,8 @@ public final class DartPoolValues {
   }
 
   private static boolean isTypedData(Map<String, Integer> cids, JsonObject obj, int cid) {
-    if (matchesCid(cids, "typedData", cid) || matchesCid(cids, "externalTypedData", cid)) {
+    if (DartObjectFacts.matchesCid(cids, "typedData", cid)
+        || DartObjectFacts.matchesCid(cids, "externalTypedData", cid)) {
       return true;
     }
     Integer start = cids.get("typedDataInt8ArrayCid");
@@ -1534,7 +1291,7 @@ public final class DartPoolValues {
     if (start != null && end != null && stride != null && start > 0 && end > start && stride > 0) {
       if (cid >= start && cid < end) {
         int lane = (cid - start) % stride;
-        return lane == 0 || lane == 2; // Internal TypedData (0) or ExternalTypedData (2)
+        return lane == 0 || lane == 2;
       }
       return false;
     }
@@ -1543,8 +1300,8 @@ public final class DartPoolValues {
     var ser = obj.getAsJsonObject("serialized");
     int dataOffset = ser.has("dataOffset") ? ser.get("dataOffset").getAsInt() : -1;
     int dataLength = ser.has("dataLength") ? ser.get("dataLength").getAsInt() : 0;
-    var refs = serializedRefs(obj);
-    var scalars = serializedScalars(obj);
+    var refs = DartObjectFacts.serializedRefs(obj);
+    var scalars = DartObjectFacts.serializedScalars(obj);
     if (dataOffset < 0 || dataLength <= 0 || (refs != null && !refs.isEmpty())
         || scalars == null || scalars.size() < 2) return false;
     long len = scalars.get(0).getAsLong();
@@ -1553,26 +1310,26 @@ public final class DartPoolValues {
   }
 
   private static boolean isRecord(Map<String, Integer> cids, JsonObject obj, int cid) {
-    if (matchesCid(cids, "record", cid)) return true;
+    if (DartObjectFacts.matchesCid(cids, "record", cid)) return true;
     if (obj == null || obj.has("kind") || obj.has("instanceSlots") || obj.has("declaration")
         || obj.has("type") || obj.has("signature") || obj.has("integer")) return false;
-    var refs = serializedRefs(obj);
-    var scalars = serializedScalars(obj);
+    var refs = DartObjectFacts.serializedRefs(obj);
+    var scalars = DartObjectFacts.serializedScalars(obj);
     if (refs == null || refs.isEmpty() || scalars == null || scalars.size() != 1) return false;
     long shape = scalars.get(0).getAsLong();
     return shape > 0 && (shape & 0xffffL) == refs.size();
   }
 
   private static boolean isLibraryPrefix(Map<String, Integer> cids, JsonObject obj, int cid) {
-    if (matchesCid(cids, "libraryPrefix", cid)) return true;
+    if (DartObjectFacts.matchesCid(cids, "libraryPrefix", cid)) return true;
     if (obj == null || !obj.has("declaration") || !obj.get("declaration").isJsonObject()
         || obj.has("kind") || obj.has("functionInfo") || obj.has("callSite")) return false;
     var decl = obj.getAsJsonObject("declaration");
     int nameRef = decl.has("nameRefId") ? decl.get("nameRefId").getAsInt() : -1;
     int ownerRef = decl.has("ownerRefId") ? decl.get("ownerRefId").getAsInt() : -1;
     int sigRef = decl.has("signatureRefId") ? decl.get("signatureRefId").getAsInt() : -1;
-    var refs = serializedRefs(obj);
-    var scalars = serializedScalars(obj);
+    var refs = DartObjectFacts.serializedRefs(obj);
+    var scalars = DartObjectFacts.serializedScalars(obj);
     return nameRef > 0 && ownerRef < 0 && sigRef < 0
         && refs != null && refs.size() == 2 && scalars != null && scalars.size() == 2;
   }
@@ -1591,38 +1348,39 @@ public final class DartPoolValues {
     return null;
   }
 
-  private static String previewRecordFields(Program program, StringPropertyMap facts,
-      StringPropertyMap names, Map<String, Integer> cids, Address target, JsonArray refs) {
+  private static String previewRecordFields(DartObjectFacts ctx, Map<String, Integer> cids,
+      Address target, JsonArray refs) {
     if (refs == null || refs.isEmpty()) return "()";
     int shown = Math.min(refs.size(), 3);
     var items = new ArrayList<String>(shown);
     for (int i = 0; i < shown; i++) {
-      Address a = refAddress(program, target, refs.get(i).getAsInt());
-      items.add(describeValueRef(program, facts, names, cids, a, 1));
+      items.add(describeValueRef(ctx, cids, ctx.refAddress(target, refs.get(i).getAsInt()), 1));
     }
     if (refs.size() > shown) items.add("…");
     return "(" + String.join(", ", items) + ")";
   }
 
-  private static String resolveRefString(Program program, StringPropertyMap facts, Address sibling,
-      int refId) {
-    Address a = refAddress(program, sibling, refId);
+  private static String resolveRefString(DartObjectFacts ctx, Address sibling, int refId) {
+    Address a = ctx.refAddress(sibling, refId);
     if (a == null) return null;
-    JsonObject obj = parseObject(facts.getString(a));
-    if (obj == null) return null;
+    JsonObject obj = ctx.jsonAt(a);
+    return obj == null ? null : readObjectString(ctx, obj);
+  }
+
+  private static String readObjectString(DartObjectFacts ctx, JsonObject obj) {
     if (obj.has("payload")) {
-      Address payload = program.getAddressFactory().getAddress(str(obj, "payload"));
+      Address payload = ctx.program().getAddressFactory().getAddress(DartObjectFacts.str(obj, "payload"));
       if (payload != null) {
-        String s = readFileString(program, payload);
+        String s = readFileString(ctx.program(), payload);
         if (s != null) return s;
       }
     }
     if (obj.has("length") && obj.get("length").isJsonPrimitive() && obj.get("length").getAsInt() == 0
-        && "String".equals(str(obj, "kind"))) {
+        && "String".equals(DartObjectFacts.str(obj, "kind"))) {
       return "";
     }
     if (obj.has("inheritedString") && obj.get("inheritedString").isJsonObject()) {
-      return str(obj.getAsJsonObject("inheritedString"), "value");
+      return DartObjectFacts.str(obj.getAsJsonObject("inheritedString"), "value");
     }
     return null;
   }
@@ -1680,19 +1438,5 @@ public final class DartPoolValues {
     String cleaned = token.replace('\n', ' ').replace('\r', ' ').trim();
     if (cleaned.length() <= MAX_TOKEN_LEN) return cleaned;
     return cleaned.substring(0, MAX_TOKEN_LEN - 1) + "…";
-  }
-
-  private static JsonObject parseObject(String raw) {
-    if (raw == null || raw.isEmpty()) return null;
-    try {
-      return JsonParser.parseString(raw).getAsJsonObject();
-    } catch (RuntimeException e) {
-      return null;
-    }
-  }
-
-  private static String str(JsonObject obj, String key) {
-    return obj != null && obj.has(key) && obj.get(key).isJsonPrimitive()
-        ? obj.get(key).getAsString() : null;
   }
 }

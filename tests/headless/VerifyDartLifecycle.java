@@ -126,6 +126,29 @@ public class VerifyDartLifecycle extends GhidraScript {
     var fakeSmiInfo = DartPoolValues.describeSlotRecord(p, fakeSmiSlot);
     require(fakeSmiInfo != null && fakeSmiInfo.kind() == DartPoolValues.Kind.UNKNOWN,
         "EOL comment must NOT turn unknown object into SMI: " + fakeSmiInfo);
+
+    // 4. Structured baseRole and explicit patchable flag must NOT depend on display-name prefixes:
+    Address baseRec = anchor.add(42 * 8L);
+    Address baseSlot = anchor.add(43 * 8L);
+    facts.add(baseRec, "{\"baseRole\":\"true\"}");
+    DartObjectGraph.name(p, baseRec, "renamed display text without prefix");
+    facts.add(baseSlot, "{\"poolRef\":1,\"index\":12,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":42,\"imm\":0,\"stableTaggedBits\":17,\"patchable\":false}");
+    DartObjectGraph.link(p, baseSlot, baseRec, RefType.DATA);
+    var baseInfo = DartPoolValues.describeSlotRecord(p, baseSlot);
+    require(baseInfo != null && baseInfo.kind() == DartPoolValues.Kind.BASE_OBJECT
+        && "Dart::true".equals(baseInfo.decompilerToken()) && !baseInfo.patchable(),
+        "Structured baseRole must win regardless of display name: " + baseInfo);
+
+    // Explicit patchable=true must prevent lifting even when bits==stableTaggedBits.
+    Address patchSlot = anchor.add(44 * 8L);
+    facts.add(patchSlot, "{\"poolRef\":1,\"index\":13,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":42,\"imm\":0,\"stableTaggedBits\":17,\"patchable\":true}");
+    DartObjectGraph.link(p, patchSlot, baseRec, RefType.DATA);
+    var patchInfo = DartPoolValues.describeSlotRecord(p, patchSlot);
+    require(patchInfo != null && patchInfo.patchable() && !patchInfo.stable()
+        && !DartConstantPool.evidence(p, patchSlot).liftable(),
+        "Explicit patchable=true must disable lifting: " + patchInfo);
   }
 
   private void testArrayAndTypedDataMutability(Program p, StringPropertyMap facts, Address anchor,
@@ -369,31 +392,33 @@ public class VerifyDartLifecycle extends GhidraScript {
 
   private void testSemanticFactsBackfillsTypeClassRef(Program p, StringPropertyMap facts,
       Address anchor, DartVersionProfile profile) throws Exception {
-    // Simulate an older same-generation DB where ref #2 is a Class (cid=500) and ref #3 is a Type
-    // targeting classId=500, but ref #3 is missing "typeClassRef" and its DATA link to ref #2.
+    // Simulate an older same-generation DB where ref #1 is Double, ref #2 is Class (cid=500),
+    // ref #3 is Type targeting classId=500, and ref #1 is also a base identity (base.null).
+    long dblBits = Double.doubleToRawLongBits(2.5);
     var header = syntheticHeader(profile, 0, 3);
-    var c1 = new DartClusterParser.ClusterMeta(0, profile.cids.clazz, false, false, 2, 0);
-    c1.count = 1;
-    c1.stopRef = 3;
-    var c2 = new DartClusterParser.ClusterMeta(1, profile.cids.type, false, false, 3, 0);
-    c2.count = 1;
-    c2.stopRef = 4;
-    // Also ref #1 so numObjects=3 has exact objects {1, 2, 3}
-    var c0 = new DartClusterParser.ClusterMeta(0, profile.cids.instance, false, false, 1, 0);
+    var c0 = new DartClusterParser.ClusterMeta(0, profile.cids.doubleCid, false, false, 1, 0);
     c0.count = 1;
     c0.stopRef = 2;
-    var obj1 = new DartClusterParser.ObjectData(1, profile.cids.instance, new int[0], new long[0], -1, 0);
+    var c1 = new DartClusterParser.ClusterMeta(1, profile.cids.clazz, false, false, 2, 0);
+    c1.count = 1;
+    c1.stopRef = 3;
+    var c2 = new DartClusterParser.ClusterMeta(2, profile.cids.type, false, false, 3, 0);
+    c2.count = 1;
+    c2.stopRef = 4;
+    var obj1 = new DartClusterParser.ObjectData(1, profile.cids.doubleCid, new int[0], new long[] {dblBits}, -1, 0);
     var obj2 = new DartClusterParser.ObjectData(2, profile.cids.clazz, new int[0], new long[0], -1, 0);
     var obj3 = new DartClusterParser.ObjectData(3, profile.cids.type, new int[0], new long[] {500L << 3}, -1, 0);
     var clsInfo = new DartClusterParser.ClassInfo(2, 0, 0, 0, 0, 3, 0, 500, 4, 2, 0, 0, 0L);
     // In Dart 3.11 (profile.typeHasCompressedCid): classId is encoded in scalars[0] >>> 3.
     var typeInfo = new DartClusterParser.TypeInfo(3, profile.cids.type, new int[0], new long[] {500L << 3});
-    var roots = new DartClusterParser.RootData(Map.of(), new int[0], new int[0], 0, new long[0], 0);
+    var roots = new DartClusterParser.RootData(Map.of(), new int[0], new int[0], 0, new long[0], 0,
+        null, Map.of("base.empty_array", 1));
     var result = new DartClusterParser.Result(header, profile, List.of(c0, c1, c2),
         List.of(obj1, obj2, obj3), Map.of(), List.of(), List.of(), List.of(), List.of(typeInfo),
         List.of(clsInfo), List.of(), List.of(), List.of(), Map.of(), 0, 0, roots, 3, List.of(), null);
     require(result.typeClassId(typeInfo) == 500, "Unexpected synthetic typeClassId: " + result.typeClassId(typeInfo));
 
+    Address dblRec = anchor.add(1 * 8L);
     Address typeRec = anchor.add(3 * 8L);
     Address clsRec = anchor.add(2 * 8L);
     facts.add(typeRec, "{\"type\":{\"refId\":3,\"cid\":" + profile.cids.type + "}}");
@@ -404,6 +429,10 @@ public class VerifyDartLifecycle extends GhidraScript {
     String updated = facts.getString(typeRec);
     require(updated != null && updated.contains("\"typeClassRef\":2"),
         "publishSemanticFacts must backfill typeClassRef on existing DBs, got: " + updated);
+    String updatedDbl = facts.getString(dblRec);
+    require(updatedDbl != null && updatedDbl.contains("\"doubleBits\":" + dblBits)
+        && updatedDbl.contains("\"baseRole\":\"empty_array\""),
+        "publishSemanticFacts must backfill doubleBits and baseRole, got: " + updatedDbl);
     boolean linked = DartObjectGraph.from(p, typeRec).stream()
         .anyMatch(e -> e.getReferenceType() == RefType.DATA && e.getToAddress().equals(clsRec));
     require(linked, "publishSemanticFacts must link Type -> Class DATA edge on backfill");

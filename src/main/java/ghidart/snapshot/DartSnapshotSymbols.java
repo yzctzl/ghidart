@@ -252,6 +252,7 @@ final class DartSnapshotSymbols {
     collectStrings(objects, snapshot.data());
     long references = objects.header.numObjects + 1;
     int position = 0;
+    var objectFacts = DartObjectFacts.open(program);
     monitor.initialize(objects.imagePoolEntries().size(), "Describing Dart pool slots");
     for (var entry : objects.imagePoolEntries()) {
       monitor.increment();
@@ -259,7 +260,7 @@ final class DartSnapshotSymbols {
       Address address = anchor.add((references + position++) * 8);
       DartObjectGraph.name(program, address, "Pool #" + entry.poolRef + " slot " + entry.index
           + " PP+0x" + Long.toHexString(entry.byteOffsetFromUntaggedPool()));
-      var info = DartPoolValues.describeSlotRecord(program, address);
+      var info = objectFacts != null ? DartPoolValues.describeSlotRecord(objectFacts, address) : null;
       String text;
       if (info != null) {
         text = "PP+0x" + Long.toHexString(entry.byteOffsetFromUntaggedPool())

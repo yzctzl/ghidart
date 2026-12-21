@@ -20,7 +20,7 @@ import ghidra.util.task.TaskMonitor;
 public final class DartStartupAnalyzer extends AbstractAnalyzer {
   public static final String NAME = "Dart Program Analysis";
   private static final String STATUS = "startupAnalysis";
-  private static final int PIPELINE_VERSION = 1;
+  private static final int PIPELINE_VERSION = 2;
 
   public DartStartupAnalyzer() {
     super(NAME, "Read snapshot objects, add matching b4a information and recover missing boundaries.",

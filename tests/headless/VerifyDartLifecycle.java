@@ -256,7 +256,7 @@ public class VerifyDartLifecycle extends GhidraScript {
     };
 
     // Initial publishPools creates PP overlay + slot labels.
-    DartSlotViews.publishPools(p, source, anchor, monitor);
+    DartSlotViews.publishPools(p, source.scope(), source.objects(), anchor, monitor);
     var ppSpace = p.getAddressFactory().getAddressSpace("PP");
     Address pp0 = ppSpace.getAddress(0x10);
     Address pp1 = ppSpace.getAddress(0x18);
@@ -271,7 +271,7 @@ public class VerifyDartLifecycle extends GhidraScript {
     sym1.setName("user_named_slot", SourceType.USER_DEFINED);
 
     // Simulate slotViews upgrade rerun while poolReferences stays at same version (skipped).
-    DartSlotViews.publishPools(p, source, anchor, monitor);
+    DartSlotViews.publishPools(p, source.scope(), source.objects(), anchor, monitor);
 
     require(refs.getReference(toAddr(0x1000), pp0, 1) != null,
         "Re-running publishPools MUST NOT drop existing ANALYSIS PP instruction READ XREFs");

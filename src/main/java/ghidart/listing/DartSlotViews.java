@@ -1,7 +1,7 @@
 package ghidart.listing;
 
-import ghidart.analysis.DartPoolReferences;
 import ghidart.datatype.DartSlotDataType;
+import ghidart.snapshot.DartClusterParser;
 import ghidart.snapshot.DartObjectFacts;
 import ghidart.snapshot.DartObjectGraph;
 import ghidart.snapshot.DartPoolValues;
@@ -29,7 +29,7 @@ import java.util.List;
  * {@code PP:offset}). Bytes stay uninitialized: a snapshot reference ID is not a runtime
  * pointer or a constant value. Object semantics live in {@link DartPoolValues} /
  * {@link DartObjectFacts}; THR P-code proving and {@code /Dart/DartThread} typing live in
- * {@link ghidart.analysis.DartThreadAnalyzer}.
+ * {@code DartThreadAnalyzer}.
  */
 public final class DartSlotViews {
   private DartSlotViews() {}
@@ -248,9 +248,9 @@ public final class DartSlotViews {
     return DartObjectGraph.slotPeer(program, record);
   }
 
-  public static void publishPools(Program program, DartPoolReferences.Source snapshot,
-      Address anchor, TaskMonitor monitor) throws IOException, CancelledException {
-    var objects = snapshot.objects();
+  public static void publishPools(Program program, String scopeName,
+      DartClusterParser.Result objects, Address anchor, TaskMonitor monitor)
+      throws IOException, CancelledException {
     Integer global = objects.roots.references().get("object_store.global_object_pool");
     var sizes = new HashMap<Integer, Long>();
     var maxIndices = new HashMap<Integer, Integer>();
@@ -265,10 +265,10 @@ public final class DartSlotViews {
     try {
       if (sizes.isEmpty()) return;
       var pp = DartNamespaces.runtimeSlot(program, "PP", SourceType.ANALYSIS);
-      var scope = DartNamespaces.namespace(program, pp, snapshot.scope(), false, SourceType.ANALYSIS);
+      var scope = DartNamespaces.namespace(program, pp, scopeName, false, SourceType.ANALYSIS);
       for (var pool : sizes.entrySet()) {
-        String name = !snapshot.scope().equals("vm") && pool.getKey().equals(global)
-            ? "PP" : "PP_" + snapshot.scope() + "_" + pool.getKey();
+        String name = !scopeName.equals("vm") && pool.getKey().equals(global)
+            ? "PP" : "PP_" + scopeName + "_" + pool.getKey();
         Address start = model(program, name, pool.getValue(), monitor);
         bases.put(pool.getKey(), start);
         owners.put(pool.getKey(),
@@ -320,7 +320,7 @@ public final class DartSlotViews {
   }
 
   /** Clear analysis-owned instruction READ/WRITE references targeting DartSlots_PP.
-   * Called ONLY by {@link DartPoolReferences#publish} right before rebuilding all
+   * Called ONLY by {@code DartPoolReferences.publish} right before rebuilding all
    * proved L2 PP accesses, never by {@link #publishPools} slot-view refreshes.
    */
   public static void clearAnalysisPoolAccesses(Program program, TaskMonitor monitor)

@@ -179,9 +179,9 @@ public final class DartSnapshotAnalyzer {
         ghidart.listing.DartNamespaces.migrate(program, monitor);
         for (Snapshot snapshot : snapshots) publish(program, snapshot, monitor, log);
         DartAotAnalyzer.shortenEntryLabels(program, monitor);
-        boolean slotDisplay = enhance(program, OWNER + ".slotDisplay", 1, "slot display", () -> {
+        boolean slotDisplay = enhance(program, OWNER + ".slotDisplay", 1, "slot display", false, () -> {
           ghidart.listing.DartSlotViews.upgradeAnchors(program, monitor);
-        }, monitor, log);
+        }, monitor, log) != StepOutcome.FAILED;
         ghidart.importer.B4aFacts.restoreModelReferences(program, monitor);
         monitor.checkCancelled();
         boolean partial = !recovery.failure().isEmpty() || !slotDisplay
@@ -1046,10 +1046,10 @@ public final class DartSnapshotAnalyzer {
   /** Independent, retryable enrichments of a fully validated structural generation. */
   private static void enrich(Program program, Snapshot snapshot, TaskMonitor monitor, MessageLog log)
       throws IOException, CancelledException {
-    if (snapshot.scope().equals("isolate"))
+    String scope = snapshot.scope();
+    if (scope.equals("isolate"))
       program.getOptions(OWNER).setInt(CID_BITS, snapshot.objects().profile.dataLayout.cidBits());
-    String option = OWNER + "." + snapshot.scope() + ".presentation";
-    Address anchor = program.getMemory().getBlock("DartObjects_" + snapshot.scope()).getStart();
+    Address anchor = program.getMemory().getBlock("DartObjects_" + scope).getStart();
     monitor.initialize(snapshot.objects().classes.size(), "Linking Dart class declarations");
     for (var cls : snapshot.objects().classes) {
       monitor.checkCancelled();
@@ -1057,8 +1057,7 @@ public final class DartSnapshotAnalyzer {
       ghidart.importer.B4aFacts.annotateClass(program, anchor.add(cls.refId * 8L), cls.classId);
     }
     boolean complete = snapshot.objects().opaqueObjects.isEmpty();
-    complete &= enhance(program, OWNER + "." + snapshot.scope() + ".stringData", 1,
-        "string data", () -> {
+    complete &= enhance(program, scope, PublishStep.STRING_DATA, false, () -> {
           DartStrings.prepareSnapshotData(program, snapshot.data(), snapshot.bytes().length, monitor);
           int defined = 0;
           int conflicts = 0;
@@ -1084,23 +1083,23 @@ public final class DartSnapshotAnalyzer {
             }
             monitor.increment();
           }
-          log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + defined
+          log.appendMsg("Dart AOT Objects", scope + ": " + defined
               + " string data definitions; " + conflicts + " conflicts (existing data preserved).");
           if (conflicts > 0) {
             throw new IOException(conflicts + " string data conflicts; first at " + firstConflict);
           }
-        }, monitor, log);
-    String semantics = OWNER + "." + snapshot.scope() + ".semanticFacts";
-    complete &= enhance(program, semantics, 7, "semantic facts", () -> {
-      publishSemanticFacts(program, snapshot.scope(), snapshot.objects(), anchor, monitor);
+        }, monitor, log) != StepOutcome.FAILED;
+    var semanticOutcome = enhance(program, scope, PublishStep.SEMANTIC_FACTS, false, () -> {
+      publishSemanticFacts(program, scope, snapshot.objects(), anchor, monitor);
     }, monitor, log);
-    complete &= enhance(program, OWNER + "." + snapshot.scope() + ".poolFacts", 2,
-        "PP slot facts", () -> publishPoolFacts(program, snapshot, anchor, monitor), monitor, log);
-    complete &= enhance(program, option, 15, "symbol hierarchy", () -> {
+    complete &= semanticOutcome != StepOutcome.FAILED;
+    var poolFactsOutcome = enhance(program, scope, PublishStep.POOL_FACTS, false,
+        () -> publishPoolFacts(program, snapshot, anchor, monitor), monitor, log);
+    complete &= poolFactsOutcome != StepOutcome.FAILED;
+    complete &= enhance(program, scope, PublishStep.SYMBOLS, false, () -> {
       DartSnapshotSymbols.publish(program, snapshot, anchor, monitor, log);
-    }, monitor, log);
-    String stubProtoOption = OWNER + "." + snapshot.scope() + ".stubPrototypes";
-    complete &= enhance(program, stubProtoOption, 1, "stub prototypes", () -> {
+    }, monitor, log) != StepOutcome.FAILED;
+    complete &= enhance(program, scope, PublishStep.STUB_PROTOTYPES, false, () -> {
       var destinations = fileTargets(program, snapshot);
       var objects = snapshot.objects();
       var rootTargets = new LinkedHashMap<String, Address>();
@@ -1121,42 +1120,78 @@ public final class DartSnapshotAnalyzer {
         }
       }
       int count = ghidart.analysis.DartStubContracts.publishStubPrototypes(
-          program, snapshot.scope(), rootTargets, typeTests, monitor);
-      log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + count + " fixed-ABI stub prototypes published.");
-    }, monitor, log);
-    String typeOption = OWNER + "." + snapshot.scope() + ".classTypes";
-    complete &= enhance(program, typeOption, 6, "class types", () -> {
+          program, scope, rootTargets, typeTests, monitor);
+      log.appendMsg("Dart AOT Objects", scope + ": " + count + " fixed-ABI stub prototypes published.");
+    }, monitor, log) != StepOutcome.FAILED;
+    complete &= enhance(program, scope, PublishStep.CLASS_TYPES, false, () -> {
       DartSnapshotTypes.publish(program, snapshot, monitor, log);
-    }, monitor, log);
-    String codeOption = OWNER + "." + snapshot.scope() + ".functionCodes";
-    complete &= enhance(program, codeOption, 1, "Function/Code relationships", () -> {
+    }, monitor, log) != StepOutcome.FAILED;
+    complete &= enhance(program, scope, PublishStep.FUNCTION_CODES, false, () -> {
       publishFunctionCodes(program, snapshot, anchor, monitor);
-    }, monitor, log);
-    String views = OWNER + "." + snapshot.scope() + ".slotViews";
-    complete &= enhance(program, views, 5, "PP views", () -> {
-      ghidart.listing.DartSlotViews.publishPools(program, snapshot, anchor, monitor);
-    }, monitor, log);
-    String threadOption = OWNER + "." + snapshot.scope() + ".threadReferences";
-    complete &= enhance(program, threadOption, 7, "THR references", () -> {
+    }, monitor, log) != StepOutcome.FAILED;
+    // Upstream object/pool fact upgrades automatically refresh PP slot views.
+    boolean refreshViews = semanticOutcome == StepOutcome.COMPLETED
+        || poolFactsOutcome == StepOutcome.COMPLETED;
+    complete &= enhance(program, scope, PublishStep.SLOT_VIEWS, refreshViews, () -> {
+      ghidart.listing.DartSlotViews.publishPools(program, scope, snapshot.objects(), anchor, monitor);
+    }, monitor, log) != StepOutcome.FAILED;
+    complete &= enhance(program, scope, PublishStep.THREAD_REFERENCES, false, () -> {
       var ranges = new AddressSet();
       for (var payload : snapshot.table().uniqueRanges) {
         Address start = snapshot.instructions().add(payload.pcOffset);
         ranges.add(start, start.add(payload.size - 1));
       }
       int links = ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(program, ranges, monitor);
-      log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + links + " observed THR accesses (no layout required).");
-    }, monitor, log);
-    String poolOption = OWNER + "." + snapshot.scope() + ".poolReferences";
-    complete &= enhance(program, poolOption, 7, "PP references", () -> {
+      log.appendMsg("Dart AOT Objects", scope + ": " + links + " observed THR accesses (no layout required).");
+    }, monitor, log) != StepOutcome.FAILED;
+    complete &= enhance(program, scope, PublishStep.POOL_REFERENCES, false, () -> {
       int links = DartPoolReferences.publish(program, snapshot, anchor, monitor);
-      log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + links + " PP slot references.");
-    }, monitor, log);
-    program.getOptions(OWNER).setBoolean(OWNER + "." + snapshot.scope() + ".partial", !complete);
+      log.appendMsg("Dart AOT Objects", scope + ": " + links + " PP slot references.");
+    }, monitor, log) != StepOutcome.FAILED;
+    program.getOptions(OWNER).setBoolean(OWNER + "." + scope + ".partial", !complete);
   }
+
+  /** Versioned L2 enrichment steps for a snapshot scope.
+   * Bumping a step version triggers idempotent re-execution on existing databases;
+   * SLOT_VIEWS also cascades automatically whenever SEMANTIC_FACTS or POOL_FACTS runs.
+   */
+  private enum PublishStep {
+    STRING_DATA("stringData", 1, "string data"),
+    SEMANTIC_FACTS("semanticFacts", 7, "semantic facts"),
+    POOL_FACTS("poolFacts", 2, "PP slot facts"),
+    SYMBOLS("presentation", 15, "symbol hierarchy"),
+    STUB_PROTOTYPES("stubPrototypes", 1, "stub prototypes"),
+    CLASS_TYPES("classTypes", 6, "class types"),
+    FUNCTION_CODES("functionCodes", 1, "Function/Code relationships"),
+    SLOT_VIEWS("slotViews", 6, "PP views"),
+    THREAD_REFERENCES("threadReferences", 8, "THR references"),
+    POOL_REFERENCES("poolReferences", 8, "PP references");
+
+    final String suffix;
+    final int version;
+    final String label;
+
+    PublishStep(String suffix, int version, String label) {
+      this.suffix = suffix;
+      this.version = version;
+      this.label = label;
+    }
+
+    String key(String scope) {
+      return OWNER + "." + scope + "." + suffix;
+    }
+  }
+
+  private enum StepOutcome { UP_TO_DATE, COMPLETED, FAILED }
 
   @FunctionalInterface
   private interface Enhancement {
     void publish() throws IOException, CancelledException;
+  }
+
+  private static StepOutcome enhance(Program program, String scope, PublishStep step, boolean force,
+      Enhancement action, TaskMonitor monitor, MessageLog log) throws CancelledException {
+    return enhance(program, step.key(scope), step.version, step.label, force, action, monitor, log);
   }
 
   /** Expected presentation conflicts must not discard unrelated, valid facts.
@@ -1164,10 +1199,10 @@ public final class DartSnapshotAnalyzer {
    * retain valid additions, but never receive a completion stamp; reruns retry them.
    * Cancellation and unexpected programming failures still abort the transaction.
    */
-  private static boolean enhance(Program program, String key, int version, String label,
-      Enhancement action, TaskMonitor monitor, MessageLog log) throws CancelledException {
+  private static StepOutcome enhance(Program program, String key, int version, String label,
+      boolean force, Enhancement action, TaskMonitor monitor, MessageLog log) throws CancelledException {
     var options = program.getOptions(OWNER);
-    if (options.getInt(key, 0) == version) return true;
+    if (!force && options.getInt(key, 0) == version) return StepOutcome.UP_TO_DATE;
     long started = System.nanoTime();
     monitor.setMessage("Publishing Dart " + label);
     try {
@@ -1176,12 +1211,12 @@ public final class DartSnapshotAnalyzer {
           + String.format(java.util.Locale.ROOT, "%.2f", (System.nanoTime() - started) / 1e9) + " s.");
       options.setInt(key, version);
       options.removeOption(key + ".error");
-      return true;
+      return StepOutcome.COMPLETED;
     } catch (IOException e) {
       options.setString(key + ".error", e.getMessage());
       log.appendMsg("Dart AOT Objects", label + " incomplete: " + e.getMessage()
           + "; validated facts retained; this step will retry on reanalysis.");
-      return false;
+      return StepOutcome.FAILED;
     }
   }
 

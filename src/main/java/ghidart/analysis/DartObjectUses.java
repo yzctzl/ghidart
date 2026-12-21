@@ -639,7 +639,7 @@ final class DartObjectUses {
             }
             case PcodeOp.CALL -> {
               if (node.getSize() != 8) break;
-              if (DartRuntimeCalls.hasOverride(program, high.getFunction(), op.getSeqnum().getTarget())) break;
+              if (DartThreadCalls.blocksResult(program, high.getFunction(), op.getSeqnum().getTarget())) break;
               Address target = op.getInput(0).getAddress();
               var ins = program.getListing().getInstructionAt(op.getSeqnum().getTarget());
               if (ins != null && ins.getFlowType().isComputed()

@@ -184,6 +184,18 @@ public class VerifyDartObjectChain extends GhidraScript {
     req(decompile(caller).contains("->child"), "native C lost the common field");
     analyze(caller);
     req(decompile(caller).contains("->child"), "repeat analysis lost the common field");
+    // An input-only stack override must not hide the two possible return sources.
+    var stacked = fn(0x3900, "stack_dispatch", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "sub x15,x15,#16", "bl 0x2000", "mov x1,x0", "ldur x0,[x1,#-1]",
+        "ubfx x0,x0,#12,#20", "stp x5,x1,[x15]", "add x7,x0,#0",
+        "ldr x30,[x21,x7,LSL #3]", "blr x30", "tbz w0,#4,0x3934", "nop",
+        "ldur x0,[x0,#7]", "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    analyze(stacked);
+    req(DartValueAnalyzer.callInputs(p, stacked).stream().anyMatch(
+        input -> input.site().equals("00003928") && "receiver".equals(input.argumentName())),
+        "missing stack receiver");
+    req(targets(stacked) == 2 && decompile(stacked).contains("->child"),
+        "stack inputs masked dispatch return: " + decompile(stacked));
     // Both targets return Owner. Its CID selects just the first method
     // for the second call. Remove one return source and re-run in place.
     var chain = fn(0x3300, "dispatch_twice", "stp x29,x30,[x15,#-16]!", "mov x29,x15",

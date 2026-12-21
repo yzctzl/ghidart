@@ -238,6 +238,20 @@ final class DartThreadCalls {
     else map.add(site, owners.toString());
   }
 
+  // A generated input layout says nothing about the returned object. Keep
+  // edited and third-party overrides opaque, even with the same convention.
+  static boolean blocksResult(Program program, Function caller, Address site) {
+    var signature = DartRuntimeCalls.callSignature(program, caller, site);
+    return signature != null && blocksResult(program, caller, site, signature);
+  }
+
+  static boolean blocksResult(Program program, Function caller, Address site,
+      ghidra.program.model.listing.FunctionSignature signature) {
+    if (!DartArgumentCalls.inputsOnly(signature.getCallingConventionName())) return true;
+    var owned = program.getUsrPropertyManager().getStringPropertyMap(HELPER_CALLS);
+    return owned == null || !fingerprint(signature).equals(ownedFingerprint(owned, caller, site));
+  }
+
   private static String fingerprint(ghidra.program.model.listing.FunctionSignature signature) {
     return signature.getPrototypeString(true) + (signature.hasNoReturn() ? " [noreturn]" : "");
   }

@@ -532,9 +532,7 @@ public final class DartValueAnalyzer {
         case PcodeOp.CALL, PcodeOp.CALLIND -> {
           var contract = callContract(program, op, values);
           var signature = DartRuntimeCalls.callSignature(program, function, site);
-          var args = signature != null && signature.getCallingConventionName() != null
-              && (signature.getCallingConventionName().startsWith("__dart_args_")
-              || "__dart_stack_args".equals(signature.getCallingConventionName()))
+          var args = signature != null && DartArgumentCalls.inputsOnly(signature.getCallingConventionName())
               ? signature.getArguments() : null;
           for (int i = 0; i < op.getNumInputs(); i++) {
             var node = op.getInput(i);

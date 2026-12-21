@@ -514,8 +514,8 @@ public final class DartAbiAnalyzer {
     // that placeholder prove a forwarded result or mask a no-return target.
     private ghidra.program.model.listing.FunctionSignature resultOverride(Function caller, Address at) {
       var signature = DartRuntimeCalls.callSignature(program, caller, at);
-      return signature != null && DartArgumentCalls.inputsOnly(signature.getCallingConventionName())
-          ? null : signature;
+      return signature != null && DartThreadCalls.blocksResult(program, caller, at, signature)
+          ? signature : null;
     }
 
     boolean noReturn(Function caller, Instruction call) {

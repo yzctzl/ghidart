@@ -205,31 +205,40 @@ public class VerifyDartLifecycle extends GhidraScript {
         && toAddr(0x1020).equals(ownedTdInfo.fileTarget()),
         "Owned TypedData must resolve to Kind.TYPED_DATA with fileTarget: " + ownedTdInfo);
 
+    // Realistic SDK TypedDataView layout: 3 refs [length_smi, typed_data, offset_in_bytes_smi].
+    // Include scalars:[1] (pre-canonical-split canonical flag) to prove scalars[0] is NEVER misread as length.
+    Address smi4Rec = anchor.add(27 * 8L);
+    Address smi8Rec = anchor.add(28 * 8L);
+    Address smi0Rec = anchor.add(29 * 8L);
+    facts.add(smi4Rec, "{\"integer\":4}");
+    facts.add(smi8Rec, "{\"integer\":8}");
+    facts.add(smi0Rec, "{\"integer\":0}");
+
     Address viewRec = anchor.add(23 * 8L);
     Address viewSlot = anchor.add(24 * 8L);
     facts.add(viewRec, "{\"serialized\":{\"refId\":23,\"cid\":" + (cids.typedDataInt8ArrayCid + 1)
-        + ",\"references\":[21],\"scalars\":[4,0]}}");
+        + ",\"references\":[28,21,27],\"scalars\":[1]}}");
     facts.add(viewSlot, "{\"poolRef\":1,\"index\":6,\"bits\":17,\"kind\":\"TAGGED\","
         + "\"refId\":23,\"imm\":0,\"stableTaggedBits\":17}");
     DartObjectGraph.link(p, viewSlot, viewRec, RefType.DATA);
 
     var viewInfo = DartPoolValues.describeSlotRecord(p, viewSlot);
     require(viewInfo != null && viewInfo.kind() == DartPoolValues.Kind.TYPED_DATA_VIEW
-        && viewInfo.summary().startsWith("TypedDataView") && viewInfo.fileTarget() == null,
-        "TypedDataView must resolve as Kind.TYPED_DATA_VIEW: " + viewInfo);
+        && "TypedDataView[8, +4B]".equals(viewInfo.summary()) && viewInfo.fileTarget() == null,
+        "TypedDataView must decode length/offset from refs[0]/refs[2], not scalars[0]: " + viewInfo);
 
     Address byteDataViewRec = anchor.add(25 * 8L);
     Address byteDataViewSlot = anchor.add(26 * 8L);
     facts.add(byteDataViewRec, "{\"serialized\":{\"refId\":25,\"cid\":" + cids.byteDataViewCid
-        + ",\"references\":[21],\"scalars\":[8,0]}}");
+        + ",\"references\":[27,21,29],\"scalars\":[0]}}");
     facts.add(byteDataViewSlot, "{\"poolRef\":1,\"index\":7,\"bits\":17,\"kind\":\"TAGGED\","
         + "\"refId\":25,\"imm\":0,\"stableTaggedBits\":17}");
     DartObjectGraph.link(p, byteDataViewSlot, byteDataViewRec, RefType.DATA);
 
     var bdvInfo = DartPoolValues.describeSlotRecord(p, byteDataViewSlot);
     require(bdvInfo != null && bdvInfo.kind() == DartPoolValues.Kind.TYPED_DATA_VIEW
-        && bdvInfo.summary().startsWith("TypedDataView") && bdvInfo.fileTarget() == null,
-        "ByteDataView must resolve as Kind.TYPED_DATA_VIEW: " + bdvInfo);
+        && "TypedDataView[4]".equals(bdvInfo.summary()) && bdvInfo.fileTarget() == null,
+        "ByteDataView must decode length from refs[0], not scalars[0]: " + bdvInfo);
   }
 
   private void testPublishPoolsPreservesInstructionXrefs(Program p, Address anchor,

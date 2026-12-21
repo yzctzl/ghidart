@@ -366,11 +366,21 @@ final class DartSnapshotTypes {
               "delayed_type_arguments", "Delayed type arguments");
           closureStruct.replaceAtOffset(8 + 3 * word, tagged, word,
               "function", "Closure Function");
-          closureStruct.replaceAtOffset(8 + 4 * word,
-              word == 8 && contextPtr != null ? contextPtr : tagged, word,
-              "context", "Captured lexical Context");
+          closureStruct.replaceAtOffset(8 + 4 * word, tagged, word,
+              "context", "Captured Context or tear-off receiver");
           closureStruct.replaceAtOffset(8 + 5 * word, tagged, word,
               "hash", "Identity hash");
+        }
+      } else if (old instanceof ghidra.program.model.data.Structure closureStruct) {
+        // Repair older plugin-generated Closure structs that over-typed context as Context*,
+        // while preserving any user-customized field name or comment.
+        int contextOff = 8 + 4 * word;
+        var existing = closureStruct.getComponentAt(contextOff);
+        if (existing != null && "context".equals(existing.getFieldName())
+            && "Captured lexical Context".equals(existing.getComment())
+            && existing.getLength() == word) {
+          closureStruct.replaceAtOffset(contextOff, tagged, word,
+              "context", "Captured Context or tear-off receiver");
         }
       }
     }

@@ -239,7 +239,7 @@ public final class DartPoolValues {
 
     boolean patchable = DartObjectFacts.isPoolSlotPatchable(slot, entryKind, bits, stableBits);
     boolean stable = switch (entryKind) {
-      case "TAGGED" -> !patchable && DartObjectGraph.stableTagged(slot);
+      case "TAGGED" -> DartObjectFacts.isStableTaggedSlot(slot);
       case "IMMEDIATE" -> !patchable;
       default -> false;
     };
@@ -510,9 +510,19 @@ public final class DartPoolValues {
     }
 
     if (isTypedDataView(cids, cid)) {
-      var scalars = DartObjectFacts.serializedScalars(obj);
-      long len = scalars != null && !scalars.isEmpty() ? scalars.get(0).getAsLong() : -1;
-      String summary = "TypedDataView" + (len >= 0 ? "[" + len + "]" : "") + patchSuffix;
+      // UntaggedTypedDataView serializes 3 refs: [0]=length (Smi), [1]=typed_data, [2]=offset_in_bytes (Smi).
+      // Never read scalars[0]: in pre-canonical-split snapshots scalars[0] is the canonical boolean.
+      var refs = DartObjectFacts.serializedRefs(obj);
+      Long len = refs != null && refs.size() >= 1
+          ? ctx.integerAt(ctx.refAddress(target, refs.get(0).getAsInt())) : null;
+      Long byteOffset = refs != null && refs.size() >= 3
+          ? ctx.integerAt(ctx.refAddress(target, refs.get(2).getAsInt())) : null;
+      String dims = "";
+      if (len != null && len >= 0) {
+        dims = (byteOffset != null && byteOffset > 0)
+            ? "[" + len + ", +" + byteOffset + "B]" : "[" + len + "]";
+      }
+      String summary = "TypedDataView" + dims + patchSuffix;
       String token = meta.stable() ? "TypedDataView_pp_" + Long.toHexString(meta.ppOffset()) : null;
       return meta.build(Kind.TYPED_DATA_VIEW, target, summary, token, "BytesView", "typed_data");
     }

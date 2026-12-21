@@ -429,7 +429,9 @@ final class DartObjectIndex {
   Address fieldLayoutClass(Address field) { return fieldLayoutClasses.get(field); }
 
   /** Closed-world layout type of a field read at (offset, width) across all candidate classes,
-   * covering both declared Dart fields and VM-internal Context.parent / fixed-layout Closure.context.
+   * covering declared Dart fields and VM-internal Context.parent.
+   * Closure.context is deliberately left untyped here because tear-off closures store the
+   * captured receiver object there rather than a lexical Context (Dart SDK raw_object.h).
    */
   Address fieldLayoutClass(Set<Address> candidates, long offset, int width) {
     Address common = commonField(candidates, offset, width);
@@ -441,10 +443,6 @@ final class DartObjectIndex {
     if (only.equals(contextClass)) {
       long parentOffset = cls.word == 4 ? 12L : 16L;
       return offset == parentOffset ? contextClass : null;
-    }
-    if (only.equals(closureClass)) {
-      long contextOffset = 8L + 4L * cls.word;
-      return offset == contextOffset ? contextClass : null;
     }
     return null;
   }
@@ -514,7 +512,7 @@ final class DartObjectIndex {
       String raw = facts.getString(ref.getToAddress());
       if (raw == null) return null;
       var slot = JsonParser.parseString(raw).getAsJsonObject();
-      if (!slot.has("poolRef") || !DartObjectGraph.stableTagged(slot)) return null;
+      if (!ghidart.snapshot.DartObjectFacts.isStableTaggedSlot(slot)) return null;
       boolean found = false;
       for (var target : DartObjectGraph.from(program, ref.getToAddress())) {
         Address object = target.getToAddress();

@@ -213,14 +213,38 @@ public final class DartObjectFacts {
     return raw;
   }
 
+  public Long integerAt(Address addr) {
+    JsonObject obj = jsonAt(addr);
+    return obj != null && obj.has("integer") && obj.get("integer").isJsonPrimitive()
+        ? obj.get("integer").getAsLong() : null;
+  }
+
   /** Pool slot patchability, preferring the explicit boolean emitted by DartClusterParser. */
   public static boolean isPoolSlotPatchable(JsonObject slot, String entryKind, int bits, int stableBits) {
     if ("EMPTY".equals(entryKind) || "NATIVE".equals(entryKind)) return true;
     if (slot != null && slot.has("patchable") && slot.get("patchable").isJsonPrimitive()) {
       return slot.get("patchable").getAsBoolean();
     }
+    if ("TAGGED".equals(entryKind) && stableBits >= 0 && bits == stableBits) {
+      return false;
+    }
     int notPatchableBit = (stableBits >= 0 && (stableBits & 0x80) != 0) ? 0x80 : 0x10;
     return (bits & notPatchableBit) == 0;
+  }
+
+  /** Single authoritative predicate for whether a persisted PP slot holds a stable TAGGED object.
+   * Shared by DartPoolValues, DartConstantPool, and DartObjectIndex so constant folding and
+   * receiver/object propagation never disagree on patchable slots.
+   */
+  public static boolean isStableTaggedSlot(JsonObject slot) {
+    if (slot == null || !slot.has("poolRef")) return false;
+    String entryKind = str(slot, "kind");
+    if (!"TAGGED".equals(entryKind)) return false;
+    int bits = slot.has("bits") && slot.get("bits").isJsonPrimitive() ? slot.get("bits").getAsInt() : 0;
+    int stableBits = slot.has("stableTaggedBits") && slot.get("stableTaggedBits").isJsonPrimitive()
+        ? slot.get("stableTaggedBits").getAsInt() : -1;
+    return !isPoolSlotPatchable(slot, "TAGGED", bits, stableBits)
+        && DartObjectGraph.stableTagged(slot);
   }
 
   public static Long doubleBits(JsonObject obj) {

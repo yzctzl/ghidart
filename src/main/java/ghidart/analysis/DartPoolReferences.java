@@ -72,6 +72,7 @@ public final class DartPoolReferences {
         slots.put(offset, slotAddr);
         entries.put(offset, entry);
         if (entry.kind == DartClusterParser.PoolEntryKind.TAGGED
+            && !entry.isPatchable(objects.profile)
             && entry.bits == entry.stableTaggedBits(objects.profile)) {
           Address target = codeRefs.contains(entry.refId)
               ? destinations.get(entry.refId)

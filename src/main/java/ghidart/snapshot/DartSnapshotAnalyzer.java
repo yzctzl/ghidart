@@ -1162,7 +1162,7 @@ public final class DartSnapshotAnalyzer {
     POOL_FACTS("poolFacts", 2, "PP slot facts"),
     SYMBOLS("presentation", 15, "symbol hierarchy"),
     STUB_PROTOTYPES("stubPrototypes", 1, "stub prototypes"),
-    CLASS_TYPES("classTypes", 6, "class types"),
+    CLASS_TYPES("classTypes", 7, "class types"),
     FUNCTION_CODES("functionCodes", 1, "Function/Code relationships"),
     SLOT_VIEWS("slotViews", 6, "PP views"),
     THREAD_REFERENCES("threadReferences", 8, "THR references"),

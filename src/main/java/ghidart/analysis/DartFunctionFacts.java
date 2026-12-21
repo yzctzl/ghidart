@@ -211,6 +211,7 @@ final class DartFunctionFacts implements AutoCloseable {
 
   int link(List<Link> links) {
     var references = program.getReferenceManager();
+    int added = 0;
     for (var link : links) {
       Address from = program.getAddressFactory().getAddress(link.from());
       Address to = program.getAddressFactory().getAddress(link.to());
@@ -221,6 +222,7 @@ final class DartFunctionFacts implements AutoCloseable {
         if (!exists) {
           ghidart.snapshot.DartObjectGraph.link(program, from, to, type);
           owned.add(link);
+          added++;
         }
         continue;
       }
@@ -238,8 +240,9 @@ final class DartFunctionFacts implements AutoCloseable {
       references.addMemoryReference(from, to, type, SourceType.ANALYSIS, -1);
       if (type == RefType.CALL_OVERRIDE_UNCONDITIONAL) callOverrideInstalled = true;
       owned.add(link);
+      added++;
     }
-    return owned.size();
+    return added;
   }
 
   boolean hasCallOverride() {

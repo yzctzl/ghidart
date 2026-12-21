@@ -7,7 +7,6 @@ import com.google.gson.JsonParser;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.data.DataTypeComponent;
 import ghidra.program.model.data.Structure;
-import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.symbol.RefType;
 import ghidra.program.model.util.StringPropertyMap;
@@ -53,9 +52,11 @@ public final class DartPoolValues {
     DOUBLE,
     SMI,
     IMMUTABLE_LIST,
+    ARRAY,
     CONST_MAP,
     CONST_SET,
     TYPED_DATA,
+    TYPED_DATA_VIEW,
     RECORD,
     LIBRARY_PREFIX,
     SYMBOL,
@@ -164,6 +165,9 @@ public final class DartPoolValues {
     map.put("instance", cids.instance);
     map.put("libraryPrefix", cids.libraryPrefix);
     map.put("record", cids.record);
+    map.put("typedData", cids.typedData);
+    map.put("externalTypedData", cids.externalTypedData);
+    map.put("typedDataView", cids.typedDataView);
     map.put("typedDataInt8ArrayCid", cids.typedDataInt8ArrayCid);
     map.put("byteDataViewCid", cids.byteDataViewCid);
     map.put("typedDataCidStride", cids.typedDataCidStride);
@@ -444,11 +448,9 @@ public final class DartPoolValues {
           0L, refId, target, null, Kind.MINT, summary, token, null, null, "Mint", "number", List.of());
     }
 
-    // 2k. Double (boxed double — NEVER PRIMITIVE!)
-    String targetEol = program.getListing().getComment(CommentType.EOL, target);
-    if (matchesCid(cids, "double", cid)
-        || (targetEol != null && targetEol.startsWith("Dart serialized double "))) {
-      String dbl = extractDoubleValue(obj, targetEol);
+    // 2k. Double (boxed double — NEVER PRIMITIVE, NEVER inferred from EOL comments)
+    if (matchesCid(cids, "double", cid) || (obj != null && obj.has("doubleBits"))) {
+      String dbl = extractDoubleValue(obj);
       String summary = "Double " + dbl + patchSuffix;
       String token = stable ? "Double(" + dbl + ")" : null;
       return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
@@ -529,8 +531,8 @@ public final class DartPoolValues {
           0L, refId, target, null, Kind.CONST_SET, summary, token, null, null, "Set", "collection", classes);
     }
 
-    // 2r. ImmutableArray / Array
-    if (isImmutableList(program, facts, names, cids, target, obj, cid)) {
+    // 2r. ImmutableArray vs mutable Array (kImmutableArrayCid vs kArrayCid)
+    if (isImmutableArray(cids, cid)) {
       int len = listLength(obj);
       String preview = previewListElements(program, facts, names, cids, target, obj, len);
       String summary = "ImmutableList[" + len + "]" + (preview.isEmpty() ? "" : " " + preview) + patchSuffix;
@@ -540,8 +542,25 @@ public final class DartPoolValues {
       return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
           0L, refId, target, null, Kind.IMMUTABLE_LIST, summary, token, null, null, "List", "collection", classes);
     }
+    if (isMutableArray(program, facts, names, cids, target, obj, cid)) {
+      int len = listLength(obj);
+      String preview = previewListElements(program, facts, names, cids, target, obj, len);
+      String summary = "Array[" + len + "]" + (preview.isEmpty() ? "" : " " + preview) + patchSuffix;
+      String token = stable ? "Array[" + len + "]_pp_" + Long.toHexString(ppOffset) : null;
+      List<ClassRef> classes = constCollectionClasses(program, facts, names, cids, target, obj);
+      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
+          0L, refId, target, null, Kind.ARRAY, summary, token, null, null, "Array", "collection", classes);
+    }
 
-    // 2r-bis. TypedData (Int32List, Uint8List, Float32List, etc.)
+    // 2r-bis. TypedDataView (does NOT own inline snapshot bytes) vs owned TypedData
+    if (isTypedDataView(cids, cid)) {
+      var scalars = serializedScalars(obj);
+      long len = scalars != null && !scalars.isEmpty() ? scalars.get(0).getAsLong() : -1;
+      String summary = "TypedDataView" + (len >= 0 ? "[" + len + "]" : "") + patchSuffix;
+      String token = stable ? "TypedDataView_pp_" + Long.toHexString(ppOffset) : null;
+      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
+          0L, refId, target, null, Kind.TYPED_DATA_VIEW, summary, token, null, null, "BytesView", "typed_data", List.of());
+    }
     if (isTypedData(cids, obj, cid)) {
       var scalars = serializedScalars(obj);
       long len = scalars != null && !scalars.isEmpty() ? scalars.get(0).getAsLong() : -1;
@@ -590,17 +609,7 @@ public final class DartPoolValues {
           entryKind, stable, patchable, refId, target, obj, classRec, matchesCid(cids, "instance", cid));
     }
 
-    // 2t. Smi / fallback EOL
-    if (targetEol != null && targetEol.startsWith("Dart serialized ")) {
-      String detail = targetEol.substring("Dart serialized ".length());
-      String summary = detail + patchSuffix;
-      Kind k = detail.startsWith("Smi") ? Kind.SMI : Kind.UNKNOWN;
-      String token = stable && k == Kind.SMI ? "Smi(" + detail.replaceFirst("^Smi\\s+", "") + ")" : null;
-      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-          0L, refId, target, null, k, summary, token, null, null, k == Kind.SMI ? "Smi" : "Obj", "number", List.of());
-    }
-
-    // Generic fallback
+    // Generic fallback (never infer semantics from Listing EOL comments)
     String fallback = (objName != null ? objName : "TAGGED bits=0x" + Integer.toHexString(bits)
         + " ref #" + refId + (cid >= 0 ? " (cid=" + cid + ")" : "")) + patchSuffix;
     return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, false, patchable,
@@ -883,9 +892,8 @@ public final class DartPoolValues {
       return v + " (0x" + Long.toHexString(v) + ")";
     }
     int cid = serializedCid(obj);
-    String eol = program.getListing().getComment(CommentType.EOL, addr);
-    if (matchesCid(cids, "double", cid) || (eol != null && eol.startsWith("Dart serialized double "))) {
-      return extractDoubleValue(obj, eol);
+    if (matchesCid(cids, "double", cid) || (obj != null && obj.has("doubleBits"))) {
+      return extractDoubleValue(obj);
     }
     if (obj != null && (obj.has("type") || obj.has("typeClassRef"))) {
       return "Type<" + formatType(program, facts, names, cids, addr, obj, 0, new HashSet<>()) + ">";
@@ -893,10 +901,15 @@ public final class DartPoolValues {
     if (isTypeArguments(program, names, cids, addr, obj, cid)) {
       return "TypeArgs" + formatTypeArguments(program, facts, names, cids, addr, obj, 0, new HashSet<>());
     }
-    if (isImmutableList(program, facts, names, cids, addr, obj, cid)) {
+    if (isImmutableArray(cids, cid)) {
       int len = listLength(obj);
       String prev = previewListElements(program, facts, names, cids, addr, obj, len);
-      return "List[" + len + "]" + (prev.isEmpty() ? "" : " " + prev);
+      return "ImmutableList[" + len + "]" + (prev.isEmpty() ? "" : " " + prev);
+    }
+    if (isMutableArray(program, facts, names, cids, addr, obj, cid)) {
+      int len = listLength(obj);
+      String prev = previewListElements(program, facts, names, cids, addr, obj, len);
+      return "Array[" + len + "]" + (prev.isEmpty() ? "" : " " + prev);
     }
     if (isConstMap(program, facts, names, cids, addr, obj, cid)) {
       int pairs = constMapPairCount(program, facts, addr, obj);
@@ -919,7 +932,6 @@ public final class DartPoolValues {
       }
     }
     if (objName != null) return objName;
-    if (eol != null && eol.startsWith("Dart serialized ")) return eol.substring("Dart serialized ".length());
     return DartObjectGraph.describe(program, addr);
   }
 
@@ -1305,7 +1317,8 @@ public final class DartPoolValues {
     JsonObject taObj = parseObject(facts.getString(ta));
     JsonObject arrObj = parseObject(facts.getString(arr));
     return isTypeArguments(program, names, cids, ta, taObj, serializedCid(taObj))
-        && isImmutableList(program, facts, names, cids, arr, arrObj, serializedCid(arrObj));
+        && (isImmutableArray(cids, serializedCid(arrObj))
+            || isMutableArray(program, facts, names, cids, arr, arrObj, serializedCid(arrObj)));
   }
 
   private static int constMapPairCount(Program program, StringPropertyMap facts, Address target,
@@ -1331,9 +1344,15 @@ public final class DartPoolValues {
     return formatTypeArguments(program, facts, names, cids, ta, taObj, 0, new HashSet<>());
   }
 
-  private static boolean isImmutableList(Program program, StringPropertyMap facts,
+  private static boolean isImmutableArray(Map<String, Integer> cids, int cid) {
+    return matchesCid(cids, "immutableArray", cid);
+  }
+
+  private static boolean isMutableArray(Program program, StringPropertyMap facts,
       StringPropertyMap names, Map<String, Integer> cids, Address target, JsonObject obj, int cid) {
-    if (matchesCid(cids, "immutableArray", cid) || matchesCid(cids, "array", cid)) return true;
+    if (matchesCid(cids, "array", cid)) return true;
+    // Legacy pre-CID-table structural fallback: never claim immutability without kImmutableArrayCid.
+    if (!cids.isEmpty()) return false;
     if (obj == null || obj.has("kind") || obj.has("instanceSlots") || obj.has("declaration")
         || obj.has("type") || obj.has("signature")) return false;
     var refs = serializedRefs(obj);
@@ -1393,18 +1412,15 @@ public final class DartPoolValues {
     return "[" + String.join(", ", items) + "]";
   }
 
-  private static String extractDoubleValue(JsonObject obj, String eol) {
+  private static String extractDoubleValue(JsonObject obj) {
     if (obj != null) {
+      if (obj.has("doubleBits") && obj.get("doubleBits").isJsonPrimitive()) {
+        return formatDouble(Double.longBitsToDouble(obj.get("doubleBits").getAsLong()));
+      }
       var scalars = serializedScalars(obj);
       if (scalars != null && !scalars.isEmpty()) {
-        double d = Double.longBitsToDouble(scalars.get(0).getAsLong());
-        return formatDouble(d);
+        return formatDouble(Double.longBitsToDouble(scalars.get(0).getAsLong()));
       }
-    }
-    if (eol != null && eol.startsWith("Dart serialized double ")) {
-      String rest = eol.substring("Dart serialized double ".length());
-      int sp = rest.indexOf(' ');
-      return sp > 0 ? rest.substring(0, sp) : rest;
     }
     return "?";
   }
@@ -1496,11 +1512,31 @@ public final class DartPoolValues {
     return null;
   }
 
-  private static boolean isTypedData(Map<String, Integer> cids, JsonObject obj, int cid) {
+  private static boolean isTypedDataView(Map<String, Integer> cids, int cid) {
+    if (matchesCid(cids, "typedDataView", cid)) return true;
     Integer start = cids.get("typedDataInt8ArrayCid");
     Integer end = cids.get("byteDataViewCid");
-    if (start != null && end != null && start > 0 && end > start && cid >= start && cid <= end) {
+    Integer stride = cids.get("typedDataCidStride");
+    if (end != null && end > 0 && cid == end) return true;
+    if (start != null && end != null && stride != null && start > 0 && end > start && stride > 0) {
+      return cid >= start && cid < end && (cid - start) % stride == 1;
+    }
+    return false;
+  }
+
+  private static boolean isTypedData(Map<String, Integer> cids, JsonObject obj, int cid) {
+    if (matchesCid(cids, "typedData", cid) || matchesCid(cids, "externalTypedData", cid)) {
       return true;
+    }
+    Integer start = cids.get("typedDataInt8ArrayCid");
+    Integer end = cids.get("byteDataViewCid");
+    Integer stride = cids.get("typedDataCidStride");
+    if (start != null && end != null && stride != null && start > 0 && end > start && stride > 0) {
+      if (cid >= start && cid < end) {
+        int lane = (cid - start) % stride;
+        return lane == 0 || lane == 2; // Internal TypedData (0) or ExternalTypedData (2)
+      }
+      return false;
     }
     if (obj == null || !obj.has("serialized") || !obj.get("serialized").isJsonObject()
         || obj.has("kind") || obj.has("instanceSlots") || obj.has("declaration")) return false;

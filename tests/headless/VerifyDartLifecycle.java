@@ -1,0 +1,471 @@
+import ghidart.analysis.DartConstantPool;
+import ghidart.analysis.DartFunctionAnalyzer;
+import ghidart.analysis.DartPoolReferences;
+import ghidart.analysis.DartValueAnalyzer;
+import ghidart.listing.DartSlotViews;
+import ghidart.snapshot.DartClusterParser;
+import ghidart.snapshot.DartObjectGraph;
+import ghidart.snapshot.DartPoolValues;
+import ghidart.snapshot.DartSnapshotAnalyzer;
+import ghidart.snapshot.DartSnapshotHeader;
+import ghidart.snapshot.DartVersionProfile;
+import ghidra.app.script.GhidraScript;
+import ghidra.app.util.importer.MessageLog;
+import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.data.CategoryPath;
+import ghidra.program.model.data.Structure;
+import ghidra.program.model.listing.CommentType;
+import ghidra.program.model.listing.Function;
+import ghidra.program.model.listing.Program;
+import ghidra.program.model.symbol.RefType;
+import ghidra.program.model.symbol.SourceType;
+import ghidra.program.model.util.StringPropertyMap;
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Correctness and database-lifecycle regression tests.
+ *
+ * <p>Verifies invariants that must never silently regress:
+ * <ol>
+ *   <li>User edits to EOL comments never alter object semantics or CPOOLREF lifting.</li>
+ *   <li>Mutable {@code Array} is never mislabeled as {@code ImmutableList}/{@code ConstList},
+ *       and {@code TypedDataView} is separated from owned {@code TypedData}.</li>
+ *   <li>Re-running {@code DartSlotViews.publishPools} never drops existing PP instruction XREFs
+ *       or user-defined edits.</li>
+ *   <li>Proved THR roles are stored structurally (renaming a THR symbol does not break analysis,
+ *       and conflicting evidence revokes stale roles cleanly).</li>
+ *   <li>Post-call-override decompilation publishes {@code facts} and {@code semantics} from the
+ *       same final {@code HighFunction}.</li>
+ * </ol>
+ */
+public class VerifyDartLifecycle extends GhidraScript {
+  private static void require(boolean ok, String reason) {
+    if (!ok) throw new AssertionError(reason);
+  }
+
+  @Override
+  public void run() throws Exception {
+    var p = currentProgram;
+    var code = p.getMemory().createInitializedBlock("managed", toAddr(0x1000), 0x1000, (byte) 0, monitor, false);
+    code.setExecute(true);
+    var anchor = p.getAddressFactory().getAddressSpace("OTHER").getAddress(0x200000000L);
+    p.getMemory().createInitializedBlock("DartObjects_isolate", anchor, 0x400, (byte) 0, monitor, false)
+        .setArtificial(true);
+    var facts = p.getUsrPropertyManager().createStringPropertyMap(DartObjectGraph.FACTS);
+
+    var profile = DartVersionProfile.forVersion("3.11.5");
+    var cids = profile.cids;
+    p.getOptions("ghidart.L2").setString("ghidart.L2.isolate.cids", cidJson(cids));
+
+    testEolCommentsDoNotDriveSemantics(p, facts, anchor, cids);
+    testArrayAndTypedDataMutability(p, facts, anchor, cids);
+    testPublishPoolsPreservesInstructionXrefs(p, anchor, profile);
+    testThreadRolesDecoupledFromSymbolsAndRevokedOnConflict(p);
+    testValueAnalyzerPass2Consistency(p, facts, anchor);
+    testSemanticFactsBackfillsTypeClassRef(p, facts, anchor, profile);
+
+    println("LIFECYCLE_PASS eol-independence, array/typeddata, pp-xref-preserve, thr-roles, pass2-consistency, typeClassRef-backfill");
+  }
+
+  private void testEolCommentsDoNotDriveSemantics(Program p, StringPropertyMap facts, Address anchor,
+      ghidart.snapshot.DartClassId.Table cids) {
+    // 1. Real Double (cid=doubleCid, scalar=IEEE-754 bits for 3.14159):
+    //    Editing its EOL comment must NOT change Kind.DOUBLE or CPOOLREF lifting.
+    long piBits = Double.doubleToRawLongBits(3.14159);
+    Address dblRec = anchor.add(10 * 8L);
+    Address dblSlot = anchor.add(11 * 8L);
+    facts.add(dblRec, "{\"serialized\":{\"refId\":10,\"cid\":" + cids.doubleCid
+        + ",\"references\":[],\"scalars\":[" + piBits + "],\"dataOffset\":-1,\"dataLength\":0}}");
+    facts.add(dblSlot, "{\"poolRef\":1,\"index\":0,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":10,\"imm\":0,\"stableTaggedBits\":17}");
+    DartObjectGraph.link(p, dblSlot, dblRec, RefType.DATA);
+    p.getListing().setComment(dblRec, CommentType.EOL, "user edited note");
+
+    var dblInfo = DartPoolValues.describeSlotRecord(p, dblSlot);
+    require(dblInfo != null && dblInfo.kind() == DartPoolValues.Kind.DOUBLE
+        && "Double 3.14159".equals(dblInfo.summary())
+        && "Double(3.14159)".equals(dblInfo.decompilerToken()),
+        "Double must resolve from structured bits even after EOL comment edit: " + dblInfo);
+    var dblEv = DartConstantPool.evidence(p, dblSlot);
+    require(dblEv.liftable() && "Double(3.14159)".equals(dblEv.value()),
+        "Double CPOOLREF evidence must survive EOL edit: " + dblEv);
+
+    // 2. Unknown object with forged "Dart serialized double 9.99" EOL comment:
+    //    Display comments MUST NEVER fabricate Kind.DOUBLE or liftable CPOOLREF.
+    Address fakeDblRec = anchor.add(12 * 8L);
+    Address fakeDblSlot = anchor.add(13 * 8L);
+    facts.add(fakeDblRec, "{\"serialized\":{\"refId\":12,\"cid\":9999,\"references\":[],\"scalars\":[]}}");
+    facts.add(fakeDblSlot, "{\"poolRef\":1,\"index\":1,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":12,\"imm\":0,\"stableTaggedBits\":17}");
+    DartObjectGraph.link(p, fakeDblSlot, fakeDblRec, RefType.DATA);
+    p.getListing().setComment(fakeDblRec, CommentType.EOL, "Dart serialized double 9.99");
+
+    var fakeDblInfo = DartPoolValues.describeSlotRecord(p, fakeDblSlot);
+    require(fakeDblInfo != null && fakeDblInfo.kind() == DartPoolValues.Kind.UNKNOWN,
+        "EOL comment must NOT turn unknown object into DOUBLE: " + fakeDblInfo);
+    require(!DartConstantPool.evidence(p, fakeDblSlot).liftable(),
+        "EOL-comment-only object must NOT be lifted by DartConstantPool");
+
+    // 3. Unknown object with forged "Dart serialized Smi 42" EOL comment:
+    Address fakeSmiRec = anchor.add(14 * 8L);
+    Address fakeSmiSlot = anchor.add(15 * 8L);
+    facts.add(fakeSmiRec, "{\"serialized\":{\"refId\":14,\"cid\":9998,\"references\":[],\"scalars\":[]}}");
+    facts.add(fakeSmiSlot, "{\"poolRef\":1,\"index\":2,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":14,\"imm\":0,\"stableTaggedBits\":17}");
+    DartObjectGraph.link(p, fakeSmiSlot, fakeSmiRec, RefType.DATA);
+    p.getListing().setComment(fakeSmiRec, CommentType.EOL, "Dart serialized Smi 42");
+
+    var fakeSmiInfo = DartPoolValues.describeSlotRecord(p, fakeSmiSlot);
+    require(fakeSmiInfo != null && fakeSmiInfo.kind() == DartPoolValues.Kind.UNKNOWN,
+        "EOL comment must NOT turn unknown object into SMI: " + fakeSmiInfo);
+  }
+
+  private void testArrayAndTypedDataMutability(Program p, StringPropertyMap facts, Address anchor,
+      ghidart.snapshot.DartClassId.Table cids) {
+    Address nullRec = anchor.add(1 * 8L);
+    DartObjectGraph.name(p, nullRec, "BaseObjects::null");
+    Address elemStr = anchor.add(16 * 8L);
+    facts.add(elemStr, "{\"inheritedString\":{\"value\":\"item\"}}");
+
+    // 1. ImmutableArray (kImmutableArrayCid) -> ImmutableList[2] / ConstList[2]
+    Address immArrRec = anchor.add(17 * 8L);
+    Address immArrSlot = anchor.add(18 * 8L);
+    facts.add(immArrRec, "{\"serialized\":{\"refId\":17,\"cid\":" + cids.immutableArray
+        + ",\"references\":[1,16,1],\"scalars\":[2,-1]}}");
+    facts.add(immArrSlot, "{\"poolRef\":1,\"index\":3,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":17,\"imm\":0,\"stableTaggedBits\":17}");
+    DartObjectGraph.link(p, immArrSlot, immArrRec, RefType.DATA);
+
+    var immInfo = DartPoolValues.describeSlotRecord(p, immArrSlot);
+    require(immInfo != null && immInfo.kind() == DartPoolValues.Kind.IMMUTABLE_LIST
+        && immInfo.summary().startsWith("ImmutableList[2]")
+        && immInfo.decompilerToken() != null && immInfo.decompilerToken().startsWith("ConstList[2]"),
+        "Expected ImmutableList[2]/ConstList[2], got: " + immInfo);
+
+    // 2. Mutable Array (kArrayCid) -> NEVER ImmutableList or ConstList!
+    Address mutArrRec = anchor.add(19 * 8L);
+    Address mutArrSlot = anchor.add(20 * 8L);
+    facts.add(mutArrRec, "{\"serialized\":{\"refId\":19,\"cid\":" + cids.array
+        + ",\"references\":[1,16,1],\"scalars\":[2,-1]}}");
+    facts.add(mutArrSlot, "{\"poolRef\":1,\"index\":4,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":19,\"imm\":0,\"stableTaggedBits\":17}");
+    DartObjectGraph.link(p, mutArrSlot, mutArrRec, RefType.DATA);
+
+    var mutInfo = DartPoolValues.describeSlotRecord(p, mutArrSlot);
+    require(mutInfo != null && mutInfo.kind() == DartPoolValues.Kind.ARRAY
+        && mutInfo.summary().startsWith("Array[2]")
+        && !mutInfo.summary().contains("ImmutableList")
+        && (mutInfo.decompilerToken() == null || !mutInfo.decompilerToken().contains("ConstList")),
+        "Mutable Array must resolve as Kind.ARRAY, never ImmutableList/ConstList: " + mutInfo);
+
+    // 3. Owned TypedData vs TypedDataView (stride +1 and byteDataViewCid)
+    Address ownedTdRec = anchor.add(21 * 8L);
+    Address ownedTdSlot = anchor.add(22 * 8L);
+    facts.add(ownedTdRec, "{\"serialized\":{\"refId\":21,\"cid\":" + cids.typedDataInt8ArrayCid
+        + ",\"references\":[],\"scalars\":[8,1,-1],\"dataOffset\":32,\"dataLength\":8}}");
+    DartObjectGraph.link(p, ownedTdRec, toAddr(0x1020), RefType.DATA);
+    facts.add(ownedTdSlot, "{\"poolRef\":1,\"index\":5,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":21,\"imm\":0,\"stableTaggedBits\":17}");
+    DartObjectGraph.link(p, ownedTdSlot, ownedTdRec, RefType.DATA);
+
+    var ownedTdInfo = DartPoolValues.describeSlotRecord(p, ownedTdSlot);
+    require(ownedTdInfo != null && ownedTdInfo.kind() == DartPoolValues.Kind.TYPED_DATA
+        && toAddr(0x1020).equals(ownedTdInfo.fileTarget()),
+        "Owned TypedData must resolve to Kind.TYPED_DATA with fileTarget: " + ownedTdInfo);
+
+    Address viewRec = anchor.add(23 * 8L);
+    Address viewSlot = anchor.add(24 * 8L);
+    facts.add(viewRec, "{\"serialized\":{\"refId\":23,\"cid\":" + (cids.typedDataInt8ArrayCid + 1)
+        + ",\"references\":[21],\"scalars\":[4,0]}}");
+    facts.add(viewSlot, "{\"poolRef\":1,\"index\":6,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":23,\"imm\":0,\"stableTaggedBits\":17}");
+    DartObjectGraph.link(p, viewSlot, viewRec, RefType.DATA);
+
+    var viewInfo = DartPoolValues.describeSlotRecord(p, viewSlot);
+    require(viewInfo != null && viewInfo.kind() == DartPoolValues.Kind.TYPED_DATA_VIEW
+        && viewInfo.summary().startsWith("TypedDataView") && viewInfo.fileTarget() == null,
+        "TypedDataView must resolve as Kind.TYPED_DATA_VIEW: " + viewInfo);
+
+    Address byteDataViewRec = anchor.add(25 * 8L);
+    Address byteDataViewSlot = anchor.add(26 * 8L);
+    facts.add(byteDataViewRec, "{\"serialized\":{\"refId\":25,\"cid\":" + cids.byteDataViewCid
+        + ",\"references\":[21],\"scalars\":[8,0]}}");
+    facts.add(byteDataViewSlot, "{\"poolRef\":1,\"index\":7,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":25,\"imm\":0,\"stableTaggedBits\":17}");
+    DartObjectGraph.link(p, byteDataViewSlot, byteDataViewRec, RefType.DATA);
+
+    var bdvInfo = DartPoolValues.describeSlotRecord(p, byteDataViewSlot);
+    require(bdvInfo != null && bdvInfo.kind() == DartPoolValues.Kind.TYPED_DATA_VIEW
+        && bdvInfo.summary().startsWith("TypedDataView") && bdvInfo.fileTarget() == null,
+        "ByteDataView must resolve as Kind.TYPED_DATA_VIEW: " + bdvInfo);
+  }
+
+  private void testPublishPoolsPreservesInstructionXrefs(Program p, Address anchor,
+      DartVersionProfile profile) throws Exception {
+    // Build minimal synthetic isolate Result with 1 global pool (poolRef=1, 2 entries).
+    var header = syntheticHeader(profile, 0, 1);
+    var poolCluster = new DartClusterParser.ClusterMeta(0, profile.cids.objectPool, false, false, 1, 0);
+    poolCluster.count = 1;
+    poolCluster.stopRef = 2;
+    var poolObj = new DartClusterParser.ObjectData(1, profile.cids.objectPool, new int[0], new long[0], -1, 0);
+    var entry0 = new DartClusterParser.PoolEntry(1, 0, 0x11, DartClusterParser.PoolEntryKind.IMMEDIATE, 0, 0x1234L);
+    var entry1 = new DartClusterParser.PoolEntry(1, 1, 0x11, DartClusterParser.PoolEntryKind.IMMEDIATE, 0, 0x5678L);
+    var roots = new DartClusterParser.RootData(
+        Map.of("object_store.global_object_pool", 1), new int[0], new int[0], 0, new long[0], 0);
+    var result = new DartClusterParser.Result(header, profile, List.of(poolCluster), List.of(poolObj),
+        Map.of(), List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+        List.of(entry0, entry1), Map.of(), 0, 0, roots, 1, List.of(), null);
+
+    var source = new DartPoolReferences.Source() {
+      @Override public String scope() { return "isolate"; }
+      @Override public DartClusterParser.Result objects() { return result; }
+      @Override public List<DartPoolReferences.Range> ranges() { return List.of(); }
+      @Override public Map<Integer, Address> fileTargets(Program program) { return Map.of(); }
+    };
+
+    // Initial publishPools creates PP overlay + slot labels.
+    DartSlotViews.publishPools(p, source, anchor, monitor);
+    var ppSpace = p.getAddressFactory().getAddressSpace("PP");
+    Address pp0 = ppSpace.getAddress(0x10);
+    Address pp1 = ppSpace.getAddress(0x18);
+
+    // Simulate poolReferences having linked an ANALYSIS READ XREF from 0x1000 -> PP:0x10,
+    // plus a user-defined label and user-defined READ ref on PP:0x18.
+    var refs = p.getReferenceManager();
+    refs.addMemoryReference(toAddr(0x1000), pp0, RefType.READ, SourceType.ANALYSIS, 1);
+    refs.addMemoryReference(toAddr(0x1000), pp1, RefType.READ, SourceType.USER_DEFINED, 1);
+    var sym1 = p.getSymbolTable().getPrimarySymbol(pp1);
+    require(sym1 != null, "Expected PP:0x18 primary symbol");
+    sym1.setName("user_named_slot", SourceType.USER_DEFINED);
+
+    // Simulate slotViews upgrade rerun while poolReferences stays at same version (skipped).
+    DartSlotViews.publishPools(p, source, anchor, monitor);
+
+    require(refs.getReference(toAddr(0x1000), pp0, 1) != null,
+        "Re-running publishPools MUST NOT drop existing ANALYSIS PP instruction READ XREFs");
+    require(refs.getReference(toAddr(0x1000), pp1, 1) != null,
+        "Re-running publishPools MUST preserve USER_DEFINED PP references");
+    var sym1After = p.getSymbolTable().getPrimarySymbol(pp1);
+    require(sym1After != null && "user_named_slot".equals(sym1After.getName())
+        && sym1After.getSource() == SourceType.USER_DEFINED,
+        "Re-running publishPools MUST preserve USER_DEFINED slot symbol names");
+  }
+
+  private void testThreadRolesDecoupledFromSymbolsAndRevokedOnConflict(Program p) throws Exception {
+    // f1: proves stack_limit at THR+0x38, stack_overflow_stub at THR+0x240, write_barrier_mask at THR+0x50.
+    // 0x1100: push rbp; mov rbp,rsp; cmp rsp,[r14+0x38]; jbe +13;
+    //         mov r11b,[rdi-1]; shr r11d,2; and r11d,[r14+0x50]; pop rbp; ret;
+    //         call [r14+0x240]; jmp -18
+    var fGuard = discover(0x1100, "554889e5493b663876054889f85dc341ff9640020000ebf2");
+    var fBarrier1 = discover(0x1140,
+        "554889e5448a5fff41c1eb0245235e50448458ff740741ff96a00500004889f85dc3");
+    var region1 = fGuard.getBody().union(fBarrier1.getBody());
+    DartSlotViews.publishThreadAccesses(p, region1, monitor);
+
+    require(DartSlotViews.provedThreadOffset(p, "stack_limit") == 0x38,
+        "Initial stack_limit offset must be 0x38");
+    require(DartSlotViews.provedThreadOffset(p, "write_barrier_mask") == 0x50,
+        "Initial write_barrier_mask offset must be 0x50");
+
+    // 1. User renames THR:0x38 symbol to a custom name.
+    var thrSpace = p.getAddressFactory().getAddressSpace("THR");
+    Address limitAddr = thrSpace.getAddress(0x38);
+    var limitSym = p.getSymbolTable().getPrimarySymbol(limitAddr);
+    require(limitSym != null, "Expected symbol at THR:0x38");
+    limitSym.setName("user_custom_limit", SourceType.USER_DEFINED);
+
+    require(DartSlotViews.provedThreadOffset(p, "stack_limit") == 0x38,
+        "Renaming THR symbol must NOT break provedThreadOffset(\"stack_limit\")");
+    DartSlotViews.publishThreadStruct(p, 0x600);
+    var dt = p.getDataTypeManager().getDataType(new CategoryPath("/Dart"), "DartThread");
+    require(dt instanceof Structure s && s.getComponentAt(0x38) != null
+        && "stack_limit".equals(s.getComponentAt(0x38).getFieldName()),
+        "DartThread struct must still contain stack_limit after user renames THR symbol");
+
+    // Re-running publishThreadAccesses must preserve user's custom symbol name.
+    DartSlotViews.publishThreadAccesses(p, region1, monitor);
+    var limitSymAfter = p.getSymbolTable().getPrimarySymbol(limitAddr);
+    require(limitSymAfter != null && "user_custom_limit".equals(limitSymAfter.getName()),
+        "Re-running publishThreadAccesses must preserve USER_DEFINED THR symbol");
+
+    // 2. Conflicting evidence for write_barrier_mask (THR+0x58 vs THR+0x50) must REVOKE stale role!
+    var fBarrierConflict = discover(0x1180,
+        "554889e5448a5fff41c1eb0245235e58448458ff740741ff96a00500004889f85dc3");
+    var region2 = region1.union(fBarrierConflict.getBody());
+    DartSlotViews.publishThreadAccesses(p, region2, monitor);
+
+    require(DartSlotViews.provedThreadOffset(p, "write_barrier_mask") == -1,
+        "Conflicting write_barrier_mask offsets (0x50 vs 0x58) must revoke the proved role");
+    var oldMaskSym = p.getSymbolTable().getPrimarySymbol(thrSpace.getAddress(0x50));
+    require(oldMaskSym != null && !"write_barrier_mask".equals(oldMaskSym.getName()),
+        "Stale ANALYSIS symbol write_barrier_mask at THR:0x50 must be revoked on conflict, got: "
+            + (oldMaskSym == null ? "null" : oldMaskSym.getName()));
+  }
+
+  private void testValueAnalyzerPass2Consistency(Program p, StringPropertyMap facts, Address anchor)
+      throws Exception {
+    p.getOptions("ghidart.L2").setInt("isolate.cidBits", 20);
+    // callee at 0x1400: push rbp; mov rbp,rsp; mov rax,rdi; pop rbp; ret
+    var callee = discover(0x1400, "554889e54889f85dc3");
+    callee.setName("gdt_unique_target", SourceType.ANALYSIS);
+
+    // caller at 0x1420:
+    //   0x1420: push rbp; mov rbp,rsp        (55 48 89 e5)
+    //   0x1424: mov rdi, [r15+0x17]          (49 8b 7f 17) -> stable PP instance (cid=500)
+    //   0x1428: mov ecx, [rdi-1]             (8b 4f ff)    -> tags word
+    //   0x142b: shr ecx, 12                  (c1 e9 0c)    -> 20-bit CID = 500
+    //   0x142e: mov rax, [r14+0x80]          (49 8b 86 80 00 00 00)
+    //   0x1435: call [rax + rcx*8]           (ff 14 c8)    -> GDT dispatch index 16 + 500 = 516
+    //   0x1438: pop rbp; ret                 (5d c3)
+    var caller = discover(0x1420, "554889e5498b7f178b4fffc1e90c498b8680000000ff14c85dc3");
+
+    // Class (cid=500, ref #30), Instance (cid=500, ref #31), stable PP slot (ref #32)
+    Address clsRec = anchor.add(30 * 8L);
+    Address instRec = anchor.add(31 * 8L);
+    Address ppSlotRec = anchor.add(32 * 8L);
+    facts.add(clsRec, "{\"kind\":\"Class\",\"object\":{\"refId\":30,\"classId\":500,\"unboxedFields\":0},"
+        + "\"layout\":{\"word\":8,\"size\":16,\"parentRef\":0}}");
+    facts.add(instRec, "{\"serialized\":{\"refId\":31,\"cid\":500}}");
+    facts.add(ppSlotRec, "{\"poolRef\":1,\"index\":10,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":31,\"imm\":0,\"stableTaggedBits\":17}");
+    DartObjectGraph.link(p, ppSlotRec, instRec, RefType.DATA);
+    DartObjectGraph.link(p, toAddr(0x1424), ppSlotRec, RefType.READ);
+
+    // Publish DispatchCodeIndex slot 516 (= 16 + 500) -> 0x1400
+    Address dispatchRec = anchor.add(40 * 8L);
+    facts.add(dispatchRec, "{\"kind\":\"DispatchCodeIndex\",\"index\":516,\"name\":\"dispatch[516]\","
+        + "\"value\":1,\"target\":\"" + callee.getEntryPoint() + "\"}");
+
+    var log = new MessageLog();
+    require(new DartValueAnalyzer().added(p, new AddressSet(caller.getEntryPoint()), monitor, log),
+        log.toString());
+
+    boolean hasOverride = false;
+    for (var ref : p.getReferenceManager().getReferencesFrom(toAddr(0x1435))) {
+      if (ref.getReferenceType() == RefType.CALL_OVERRIDE_UNCONDITIONAL
+          && ref.getToAddress().equals(callee.getEntryPoint())) {
+        hasOverride = true;
+      }
+    }
+    require(hasOverride, "Expected CALL_OVERRIDE_UNCONDITIONAL at 0x1435 -> 0x1400; log=" + log);
+
+    // Saved facts.calls() MUST come from the Pass-2 post-override HighFunction (direct CALL to 0x1400),
+    // NOT stale Pass-1 CALLIND!
+    var saved = DartValueAnalyzer.savedValues(p, caller);
+    var callTarget = saved.calls().stream()
+        .filter(c -> c.site().equals(toAddr(0x1435).toString()) && c.input() == -1)
+        .findFirst().orElse(null);
+    require(callTarget != null && callTarget.expression().contains("00001400"),
+        "Published CallInput must reflect Pass-2 post-override direct call to 0x1400, got: " + callTarget);
+  }
+
+  private void testSemanticFactsBackfillsTypeClassRef(Program p, StringPropertyMap facts,
+      Address anchor, DartVersionProfile profile) throws Exception {
+    // Simulate an older same-generation DB where ref #2 is a Class (cid=500) and ref #3 is a Type
+    // targeting classId=500, but ref #3 is missing "typeClassRef" and its DATA link to ref #2.
+    var header = syntheticHeader(profile, 0, 3);
+    var c1 = new DartClusterParser.ClusterMeta(0, profile.cids.clazz, false, false, 2, 0);
+    c1.count = 1;
+    c1.stopRef = 3;
+    var c2 = new DartClusterParser.ClusterMeta(1, profile.cids.type, false, false, 3, 0);
+    c2.count = 1;
+    c2.stopRef = 4;
+    // Also ref #1 so numObjects=3 has exact objects {1, 2, 3}
+    var c0 = new DartClusterParser.ClusterMeta(0, profile.cids.instance, false, false, 1, 0);
+    c0.count = 1;
+    c0.stopRef = 2;
+    var obj1 = new DartClusterParser.ObjectData(1, profile.cids.instance, new int[0], new long[0], -1, 0);
+    var obj2 = new DartClusterParser.ObjectData(2, profile.cids.clazz, new int[0], new long[0], -1, 0);
+    var obj3 = new DartClusterParser.ObjectData(3, profile.cids.type, new int[0], new long[] {500L << 3}, -1, 0);
+    var clsInfo = new DartClusterParser.ClassInfo(2, 0, 0, 0, 0, 3, 0, 500, 4, 2, 0, 0, 0L);
+    // In Dart 3.11 (profile.typeHasCompressedCid): classId is encoded in scalars[0] >>> 3.
+    var typeInfo = new DartClusterParser.TypeInfo(3, profile.cids.type, new int[0], new long[] {500L << 3});
+    var roots = new DartClusterParser.RootData(Map.of(), new int[0], new int[0], 0, new long[0], 0);
+    var result = new DartClusterParser.Result(header, profile, List.of(c0, c1, c2),
+        List.of(obj1, obj2, obj3), Map.of(), List.of(), List.of(), List.of(), List.of(typeInfo),
+        List.of(clsInfo), List.of(), List.of(), List.of(), Map.of(), 0, 0, roots, 3, List.of(), null);
+    require(result.typeClassId(typeInfo) == 500, "Unexpected synthetic typeClassId: " + result.typeClassId(typeInfo));
+
+    Address typeRec = anchor.add(3 * 8L);
+    Address clsRec = anchor.add(2 * 8L);
+    facts.add(typeRec, "{\"type\":{\"refId\":3,\"cid\":" + profile.cids.type + "}}");
+    require(!facts.getString(typeRec).contains("\"typeClassRef\""), "Precondition: typeClassRef must be absent");
+
+    DartSnapshotAnalyzer.publishSemanticFacts(p, "isolate", result, anchor, monitor);
+
+    String updated = facts.getString(typeRec);
+    require(updated != null && updated.contains("\"typeClassRef\":2"),
+        "publishSemanticFacts must backfill typeClassRef on existing DBs, got: " + updated);
+    boolean linked = DartObjectGraph.from(p, typeRec).stream()
+        .anyMatch(e -> e.getReferenceType() == RefType.DATA && e.getToAddress().equals(clsRec));
+    require(linked, "publishSemanticFacts must link Type -> Class DATA edge on backfill");
+  }
+
+  private Function discover(long start, String hex) throws Exception {
+    Address entry = toAddr(start);
+    var bytes = HexFormat.of().parseHex(hex);
+    currentProgram.getMemory().setBytes(entry, bytes);
+    var range = new AddressSet(entry, entry.add(bytes.length - 1));
+    var log = new MessageLog();
+    DartFunctionAnalyzer.recover(currentProgram, new AddressSet(), range, true, monitor, log);
+    var function = currentProgram.getFunctionManager().getFunctionAt(entry);
+    require(function != null && range.equals(function.getBody()), log.toString());
+    return function;
+  }
+
+  private static String cidJson(ghidart.snapshot.DartClassId.Table cids) {
+    return "{\"double\":" + cids.doubleCid
+        + ",\"immutableArray\":" + cids.immutableArray
+        + ",\"array\":" + cids.array
+        + ",\"typedDataInt8ArrayCid\":" + cids.typedDataInt8ArrayCid
+        + ",\"byteDataViewCid\":" + cids.byteDataViewCid
+        + ",\"typedDataCidStride\":" + cids.typedDataCidStride
+        + ",\"typedData\":" + cids.typedData
+        + ",\"typedDataView\":" + cids.typedDataView
+        + ",\"externalTypedData\":" + cids.externalTypedData
+        + "}";
+  }
+
+  private static DartSnapshotHeader syntheticHeader(DartVersionProfile profile,
+      int numBaseObjects, int numObjects) throws Exception {
+    var body = new ByteArrayOutputStream();
+    var hdr = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+    hdr.putLong(0); // placeholder length
+    hdr.putLong(profile.aotKind());
+    body.write(hdr.array());
+    body.write("0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.US_ASCII));
+    body.write("compressed-pointers\0".getBytes(StandardCharsets.US_ASCII));
+    // Clustered counts (Dart 3.11: numBaseObjects, numObjects, numClusters, initialFieldTableLen,
+    // instructionsTableLen, instructionTableDataOffset). VLE: byte with bit 7 set terminates.
+    writeVle(body, numBaseObjects);
+    writeVle(body, numObjects);
+    writeVle(body, 1); // numClusters
+    writeVle(body, 0); // initialFieldTableLen
+    writeVle(body, 0); // instructionsTableLen
+    writeVle(body, 0); // instructionTableDataOffset
+    byte[] payload = body.toByteArray();
+    // Prepend magic (4 bytes); length excludes magic
+    var full = ByteBuffer.allocate(4 + payload.length).order(ByteOrder.LITTLE_ENDIAN);
+    full.putInt(DartSnapshotHeader.SNAPSHOT_MAGIC);
+    full.put(payload);
+    full.putLong(4, payload.length);
+    return DartSnapshotHeader.parse(full.array(), 0, profile, false);
+  }
+
+  private static void writeVle(ByteArrayOutputStream out, int value) {
+    // Dart Unsigned VLE (readUnsigned): 7 bits per byte, high bit 0x80 marks the final byte.
+    while (value > 0x7f) {
+      out.write(value & 0x7f);
+      value >>>= 7;
+    }
+    out.write(value | 0x80);
+  }
+}

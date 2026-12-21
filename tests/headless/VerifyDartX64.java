@@ -570,6 +570,7 @@ public class VerifyDartX64 extends GhidraScript {
     var thrOwner = ghidart.listing.DartSlotViews.exportedOwner(p, "DartThread");
     ghidart.listing.DartSlotViews.slot(p, thr.getAddress(0x70), thrOwner,
         "field_table_values", "Synthetic field_table_values for static table test", SourceType.ANALYSIS);
+    ghidart.listing.DartSlotViews.recordProvedThreadRole(p, "field_table_values", 0x70);
     var barrierRegion = new AddressSet(toAddr(0x1a00), toAddr(0x1a90));
     ghidart.listing.DartSlotViews.publishThreadAccesses(p, barrierRegion, monitor);
 

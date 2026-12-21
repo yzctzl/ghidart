@@ -17,6 +17,7 @@ import java.util.HashMap;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.pcode.Varnode;
@@ -278,14 +279,80 @@ public final class DartSlotViews {
     return List.copyOf(lines);
   }
 
-  /** Return the byte offset of a uniquely proved or imported THR slot role, or -1. */
+  private static final String THREAD_ROLES_OPTION = "threadRoles";
+  private static final com.google.gson.Gson JSON = new com.google.gson.Gson();
+
+  private record StoredThreadRoles(Map<String, Long> roles, java.util.Set<String> conflicted) {}
+
+  private static StoredThreadRoles loadThreadRoles(Program program) {
+    String raw = program.getOptions("ghidart").getString(THREAD_ROLES_OPTION, null);
+    if (raw == null || raw.isEmpty()) return null;
+    try {
+      var obj = com.google.gson.JsonParser.parseString(raw).getAsJsonObject();
+      var roles = new LinkedHashMap<String, Long>();
+      if (obj.has("roles") && obj.get("roles").isJsonObject()) {
+        for (var e : obj.getAsJsonObject("roles").entrySet()) {
+          if (e.getValue().isJsonPrimitive() && e.getValue().getAsJsonPrimitive().isNumber()) {
+            roles.put(e.getKey(), e.getValue().getAsLong());
+          }
+        }
+      }
+      var conflicted = new java.util.LinkedHashSet<String>();
+      if (obj.has("conflicted") && obj.get("conflicted").isJsonArray()) {
+        for (var elem : obj.getAsJsonArray("conflicted")) {
+          if (elem.isJsonPrimitive()) conflicted.add(elem.getAsString());
+        }
+      }
+      return new StoredThreadRoles(roles, conflicted);
+    } catch (RuntimeException e) {
+      return new StoredThreadRoles(new LinkedHashMap<>(), new java.util.LinkedHashSet<>());
+    }
+  }
+
+  private static void saveThreadRoles(Program program, StoredThreadRoles state) {
+    var root = new LinkedHashMap<String, Object>();
+    root.put("roles", state.roles());
+    root.put("conflicted", List.copyOf(state.conflicted()));
+    program.getOptions("ghidart").setString(THREAD_ROLES_OPTION, JSON.toJson(root));
+  }
+
+  /** Record a validated THR role offset in structured program storage (independent of symbol names). */
+  public static void recordProvedThreadRole(Program program, String role, long offset) {
+    if (program == null || role == null || role.isBlank() || offset < 0) return;
+    var state = loadThreadRoles(program);
+    if (state == null) {
+      state = new StoredThreadRoles(new LinkedHashMap<>(), new java.util.LinkedHashSet<>());
+    }
+    state.conflicted().remove(role);
+    state.roles().put(role, offset);
+    saveThreadRoles(program, state);
+  }
+
+  /** Return the byte offset of a uniquely proved or imported THR slot role, or -1.
+   * Reads structured threadRoles first so user symbol renames never break analysis.
+   */
   public static long provedThreadOffset(Program program, String role) {
+    if (program == null || role == null) return -1;
+    var stored = loadThreadRoles(program);
+    if (stored != null) {
+      if (stored.conflicted().contains(role)) return -1;
+      Long offset = stored.roles().get(role);
+      if (offset != null && offset >= 0) return offset;
+      // Also honor b4a-imported DartThread fields without trusting arbitrary ANALYSIS/USER renames.
+      return importedThreadSymbolOffset(program, role, true);
+    }
+    // Legacy pre-upgrade DB fallback when structured threadRoles has not been persisted yet.
+    return importedThreadSymbolOffset(program, role, false);
+  }
+
+  private static long importedThreadSymbolOffset(Program program, String role, boolean importedOnly) {
     var block = program.getMemory().getBlock("DartSlots_THR");
-    if (block == null || role == null) return -1;
+    if (block == null) return -1;
     var table = program.getSymbolTable();
     long found = -1;
     for (var symbol : table.getSymbols(role)) {
       if (!block.contains(symbol.getAddress())) continue;
+      if (importedOnly && symbol.getSource() != SourceType.IMPORTED) continue;
       long offset = symbol.getAddress().getOffset();
       if (found >= 0 && found != offset) return -1;
       found = offset;
@@ -378,15 +445,22 @@ public final class DartSlotViews {
       }
     }
     if (accesses.isEmpty()) return 0;
-    var provedRoles = new HashMap<Long, String>();
-    var conflictedOffsets = new java.util.HashSet<Long>();
+    var scanProved = new LinkedHashMap<String, Long>();
+    var scanConflicted = new java.util.LinkedHashSet<String>();
+    var claimedOffsets = new HashMap<Long, String>();
     for (var entry : roleCandidates.entrySet()) {
       String role = entry.getKey();
       var counts = entry.getValue();
       if (counts.size() == 1) {
         long offset = counts.keySet().iterator().next();
-        if (provedRoles.containsKey(offset)) conflictedOffsets.add(offset);
-        else provedRoles.put(offset, role);
+        String prior = claimedOffsets.putIfAbsent(offset, role);
+        if (prior != null && !prior.equals(role)) {
+          scanConflicted.add(role);
+          scanConflicted.add(prior);
+          scanProved.remove(prior);
+        } else {
+          scanProved.put(role, offset);
+        }
       } else if ("stack_overflow_stub".equals(role) && counts.size() == 2) {
         // Dart VM stores adjacent without_fpu_regs and with_fpu_regs stack-overflow entry points.
         var sorted = counts.keySet().stream().sorted().toList();
@@ -394,16 +468,82 @@ public final class DartSlotViews {
         if (hi - lo == 8) {
           long primary = counts.get(lo) >= counts.get(hi) ? lo : hi;
           long alt = primary == lo ? hi : lo;
-          if (provedRoles.containsKey(primary)) conflictedOffsets.add(primary);
-          else provedRoles.put(primary, "stack_overflow_stub");
-          if (provedRoles.containsKey(alt)) conflictedOffsets.add(alt);
-          else provedRoles.put(alt, "stack_overflow_stub_alt");
+          for (var pair : List.of(
+              java.util.Map.entry("stack_overflow_stub", primary),
+              java.util.Map.entry("stack_overflow_stub_alt", alt))) {
+            String prior = claimedOffsets.putIfAbsent(pair.getValue(), pair.getKey());
+            if (prior != null && !prior.equals(pair.getKey())) {
+              scanConflicted.add(pair.getKey());
+              scanConflicted.add(prior);
+              scanProved.remove(prior);
+            } else {
+              scanProved.put(pair.getKey(), pair.getValue());
+            }
+          }
+        } else {
+          scanConflicted.add(role);
         }
+      } else if (counts.size() > 1) {
+        scanConflicted.add(role);
       }
     }
-    conflictedOffsets.forEach(provedRoles::remove);
+
+    // Merge into structured threadRoles and revoke any previously proved role that now conflicts.
+    var stored = loadThreadRoles(program);
+    if (stored == null) {
+      stored = new StoredThreadRoles(new LinkedHashMap<>(), new java.util.LinkedHashSet<>());
+    }
+    var revoked = new LinkedHashMap<Long, String>();
+    for (String conflictedRole : scanConflicted) {
+      stored.conflicted().add(conflictedRole);
+      Long previousOffset = stored.roles().remove(conflictedRole);
+      if (previousOffset != null) revoked.put(previousOffset, conflictedRole);
+    }
+    for (var entry : scanProved.entrySet()) {
+      String role = entry.getKey();
+      long offset = entry.getValue();
+      if (stored.conflicted().contains(role)) continue;
+      Long existingOffset = stored.roles().get(role);
+      if (existingOffset != null && existingOffset != offset) {
+        stored.roles().remove(role);
+        stored.conflicted().add(role);
+        revoked.put(existingOffset, role);
+        continue;
+      }
+      String collidingRole = null;
+      for (var existing : stored.roles().entrySet()) {
+        if (existing.getValue() == offset && !existing.getKey().equals(role)) {
+          collidingRole = existing.getKey();
+          break;
+        }
+      }
+      if (collidingRole != null) {
+        stored.roles().remove(collidingRole);
+        stored.conflicted().add(collidingRole);
+        stored.conflicted().add(role);
+        revoked.put(offset, collidingRole);
+        continue;
+      }
+      stored.roles().put(role, offset);
+    }
+    saveThreadRoles(program, stored);
+
+    var provedRoles = new HashMap<Long, String>();
+    for (var entry : stored.roles().entrySet()) {
+      provedRoles.put(entry.getValue(), entry.getKey());
+    }
     Address start = model(program, "THR", length, monitor);
     try {
+      // Revert stale ANALYSIS symbols for revoked roles back to offset_<hex> (preserving user/imported edits).
+      for (var rev : revoked.entrySet()) {
+        if (rev.getKey() < 0 || rev.getKey() >= length) continue;
+        Address revAddr = start.add(rev.getKey());
+        var primary = program.getSymbolTable().getPrimarySymbol(revAddr);
+        if (primary != null && primary.getSource() == SourceType.ANALYSIS
+            && primary.getName().equals(DartNamespaces.clean(rev.getValue()))) {
+          primary.setName("offset_" + Long.toHexString(rev.getKey()), SourceType.ANALYSIS);
+        }
+      }
       Namespace owner = exportedOwner(program, "DartThread");
       var touchedFunctions = new java.util.LinkedHashSet<ghidra.program.model.listing.Function>();
       int references = 0;
@@ -792,21 +932,6 @@ public final class DartSlotViews {
         String name = !snapshot.scope().equals("vm") && pool.getKey().equals(global) ? "PP" : "PP_" + snapshot.scope() + "_" + pool.getKey();
         Address start = model(program, name, pool.getValue(), monitor);
         bases.put(pool.getKey(), start);
-        if (name.equals("PP")) {
-          // Replace export-only PP observations with the pool-proved L2 accesses
-          // rebuilt immediately after this view is published. User refs survive.
-          var block = program.getMemory().getBlock(start);
-          var range = new ghidra.program.model.address.AddressSet(block.getStart(), block.getEnd());
-          var refs = program.getReferenceManager();
-          var targets = refs.getReferenceDestinationIterator(range, true);
-          while (targets.hasNext()) {
-            monitor.checkCancelled();
-            for (var ref : refs.getReferencesTo(targets.next())) {
-              if (ref.getSource() == SourceType.ANALYSIS
-                  && (ref.getReferenceType().isRead() || ref.getReferenceType().isWrite())) refs.delete(ref);
-            }
-          }
-        }
         owners.put(pool.getKey(), DartNamespaces.namespace(program, scope, "pool_" + pool.getKey(), false, SourceType.ANALYSIS));
       }
       var map = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.SLOT_RECORDS);
@@ -850,6 +975,29 @@ public final class DartSlotViews {
       throw new IOException("Cannot publish named pool views", e);
     } finally {
       program.setEventsEnabled(events);
+    }
+  }
+
+  /** Clear analysis-owned instruction READ/WRITE references targeting DartSlots_PP.
+   * Called ONLY by {@link DartPoolReferences#publish} right before rebuilding all
+   * proved L2 PP accesses, never by {@link #publishPools} slot-view refreshes.
+   * User-defined and imported references always survive.
+   */
+  public static void clearAnalysisPoolAccesses(Program program, TaskMonitor monitor)
+      throws CancelledException {
+    var block = program.getMemory().getBlock("DartSlots_PP");
+    if (block == null) return;
+    var range = new ghidra.program.model.address.AddressSet(block.getStart(), block.getEnd());
+    var refs = program.getReferenceManager();
+    var targets = refs.getReferenceDestinationIterator(range, true);
+    while (targets.hasNext()) {
+      monitor.checkCancelled();
+      for (var ref : refs.getReferencesTo(targets.next())) {
+        if (ref.getSource() == SourceType.ANALYSIS
+            && (ref.getReferenceType().isRead() || ref.getReferenceType().isWrite())) {
+          refs.delete(ref);
+        }
+      }
     }
   }
 

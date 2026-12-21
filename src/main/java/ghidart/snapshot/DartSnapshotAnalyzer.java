@@ -1091,8 +1091,8 @@ public final class DartSnapshotAnalyzer {
           }
         }, monitor, log);
     String semantics = OWNER + "." + snapshot.scope() + ".semanticFacts";
-    complete &= enhance(program, semantics, 5, "semantic facts", () -> {
-      publishSemanticFacts(program, snapshot, anchor, monitor);
+    complete &= enhance(program, semantics, 6, "semantic facts", () -> {
+      publishSemanticFacts(program, snapshot.scope(), snapshot.objects(), anchor, monitor);
     }, monitor, log);
     complete &= enhance(program, OWNER + "." + snapshot.scope() + ".poolFacts", 1,
         "PP slot facts", () -> publishPoolFacts(program, snapshot, anchor, monitor), monitor, log);
@@ -1210,17 +1210,19 @@ public final class DartSnapshotAnalyzer {
    * Parent facts use the child's logical anchor, not another file's addresses.
    * Nearest loading-unit definitions win; no native user types are rewritten.
    */
-  private static void publishSemanticFacts(Program program, Snapshot snapshot, Address anchor,
-      TaskMonitor monitor) throws CancelledException, IOException {
+  public static void publishSemanticFacts(Program program, String scopeName,
+      DartClusterParser.Result rootObjects, Address anchor, TaskMonitor monitor)
+      throws CancelledException, IOException {
     var facts = property(program);
-    program.getOptions(OWNER).setString(OWNER + "." + snapshot.scope() + ".cids",
-        JSON.toJson(DartPoolValues.cidMap(snapshot.objects().profile.cids)));
+    program.getOptions(OWNER).setString(OWNER + "." + scopeName + ".cids",
+        JSON.toJson(DartPoolValues.cidMap(rootObjects.profile.cids)));
     var functions = new java.util.HashSet<Integer>();
     var signatures = new java.util.HashSet<Integer>();
+    var types = new java.util.HashSet<Integer>();
     var instances = new java.util.HashSet<Integer>();
     var fields = new java.util.HashSet<Integer>();
-    for (var scope = snapshot.objects(); scope != null;
-        scope = snapshot.objects().header.isLoadingUnit ? scope.vm : null) {
+    for (var scope = rootObjects; scope != null;
+        scope = rootObjects.header.isLoadingUnit ? scope.vm : null) {
       for (var opaque : scope.opaqueObjects.entrySet()) {
         monitor.checkCancelled();
         detail(facts, anchor.add(opaque.getKey() * 8L), "interpretation",
@@ -1245,6 +1247,16 @@ public final class DartSnapshotAnalyzer {
         monitor.checkCancelled();
         if (signatures.add(signature.refId)) {
           detail(facts, anchor.add(signature.refId * 8L), "signature", signature);
+        }
+      }
+      for (var type : scope.types) {
+        monitor.checkCancelled();
+        if (!types.add(type.refId)) continue;
+        Integer classRef = scope.classRefByCid.get(scope.typeClassId(type));
+        if (classRef != null) {
+          Address address = anchor.add(type.refId * 8L);
+          detail(facts, address, "typeClassRef", classRef);
+          reference(program, address, anchor.add(classRef * 8L));
         }
       }
       for (var entry : scope.instanceSlots.entrySet()) {

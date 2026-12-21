@@ -167,9 +167,11 @@ public final class DartConstantPool extends ConstantPool {
       case MINT -> "DartMintRef";
       case DOUBLE -> "DartDoubleRef";
       case IMMUTABLE_LIST -> "DartListRef";
+      case ARRAY -> "DartArrayRef";
       case CONST_MAP -> "DartMapRef";
       case CONST_SET -> "DartSetRef";
       case TYPED_DATA -> "DartTypedDataRef";
+      case TYPED_DATA_VIEW -> "DartTypedDataViewRef";
       case RECORD -> "DartRecordRef";
       case LIBRARY_PREFIX -> "DartLibraryPrefixRef";
       case CONST_INSTANCE -> "DartConstRef";

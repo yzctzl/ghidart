@@ -83,6 +83,9 @@ public final class DartPoolReferences {
       }
       position++;
     }
+    if (!"vm".equals(snapshot.scope())) {
+      ghidart.listing.DartSlotViews.clearAnalysisPoolAccesses(program, monitor);
+    }
     return scan(program, snapshot.ranges(), (site, offset, type) -> {
       Address target = slots.get(offset);
       if (target == null) return false;

@@ -422,6 +422,18 @@ public final class DartValueAnalyzer {
               var postCache = objects.analyze(high, postSsa, dispatch, tables.classIdBits(), monitor);
               postCache.dispatchResults.putAll(pass.objects().dispatchResults);
               semantics = objects.collect(function, high, postCache, monitor);
+              facts = collect(program, function, high, monitor, postSsa);
+              var postLinks = new ArrayList<Link>();
+              for (var link : facts.links()) {
+                if (!"call-override".equals(link.kind())) postLinks.add(link);
+              }
+              for (var use : semantics.uses()) {
+                postLinks.add(new Link(use.site(), use.declaration(), "declaration"));
+              }
+              links += writer.link(postLinks);
+            } else {
+              log.appendMsg(getName(), function.getEntryPoint()
+                  + ": post-override refresh failed; keeping pre-override facts");
             }
           }
           semantics.publishNames(writer, high);

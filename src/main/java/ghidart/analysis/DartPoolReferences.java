@@ -295,22 +295,38 @@ public final class DartPoolReferences {
    * Base-object names live on the logical identity, not on a fabricated heap image.
    */
   private static String valueName(Program program, Address slot) {
+    var info = ghidart.snapshot.DartPoolValues.describeSlotRecord(program, slot);
+    if (info != null) {
+      if (info.kind() == ghidart.snapshot.DartPoolValues.Kind.STRING && info.stringLiteral() != null) {
+        return formatLocalSuffix("_str", info.stringLiteral());
+      }
+      if (info.kind() == ghidart.snapshot.DartPoolValues.Kind.UNLINKED_CALL) {
+        String sel = info.summary().replaceFirst("^UnlinkedCall\\s+", "").replaceFirst("\\s*\\(patchable\\)$", "");
+        return formatLocalSuffix("_call_", sel);
+      }
+      if (info.slotTag() != null && !info.slotTag().isEmpty()) {
+        return "_" + info.slotTag() + (info.patchable() ? "_mut" : "");
+      }
+    }
     for (var reference : ghidart.snapshot.DartObjectGraph.from(program, slot)) {
       if (reference.getReferenceType() != RefType.DATA) continue;
       Address target = reference.getToAddress();
       var data = program.getListing().getDataAt(target);
       if (data != null && data.hasStringValue()) {
-        String value = String.valueOf(data.getValue());
-        var name = new StringBuilder("_str");
-        value.codePoints().limit(32).forEach(character ->
-            name.appendCodePoint(Character.isLetterOrDigit(character) ? character : '_'));
-        return name.toString();
+        return formatLocalSuffix("_str", String.valueOf(data.getValue()));
       }
       String name = ghidart.snapshot.DartObjectGraph.describe(program, target);
       int base = name.indexOf("BaseObjects::");
       if (base >= 0) return "_" + name.substring(base + 13);
     }
     return "";
+  }
+
+  private static String formatLocalSuffix(String prefix, String text) {
+    var name = new StringBuilder(prefix);
+    text.codePoints().limit(32).forEach(character ->
+        name.appendCodePoint(Character.isLetterOrDigit(character) ? character : '_'));
+    return name.toString();
   }
 
   /** Query the sparse reference index once, rather than once per instruction. */

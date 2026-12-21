@@ -1,19 +1,38 @@
-/** Stable managed string references for Ghidra's native constant-pool operation. */
+/** Stable Dart object-pool values for Ghidra's native constant-pool operation. */
 package ghidart.analysis;
 
-import com.google.gson.JsonParser;
 import ghidart.snapshot.DartObjectGraph;
+import ghidart.snapshot.DartPoolValues;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.data.CategoryPath;
+import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.DoubleDataType;
 import ghidra.program.model.data.QWordDataType;
 import ghidra.program.model.data.TypedefDataType;
+import ghidra.program.model.data.UnsignedLongLongDataType;
 import ghidra.program.model.lang.ConstantPool;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.symbol.RefType;
 
-/** A Dart String reference is a managed value, never a pointer to its file characters. */
+/**
+ * Exposes validated, non-patchable Dart ObjectPool values to Ghidra's native
+ * {@code CPOOLREF} pipeline.
+ *
+ * <p>Soundness invariants:
+ * <ul>
+ *   <li>Only non-patchable (fixed) pool entries are lifted; patchable, EMPTY,
+ *       and NATIVE slots remain ordinary memory loads.</li>
+ *   <li>Only raw {@code IMMEDIATE} entries use {@link ConstantPool#PRIMITIVE}
+ *       for constant folding. Boxed {@code Mint}/{@code Double} heap objects
+ *       remain opaque tagged tokens so pointer dereferences are never lied about.</li>
+ *   <li>Floating-point loads ({@code MOVSD}, ARM64 {@code ldr dN}) lift only
+ *       fixed {@code IMMEDIATE} entries and expose them as {@code double}.</li>
+ * </ul>
+ */
 public final class DartConstantPool extends ConstantPool {
   private static final long EXPORTED_SLOT = Long.MIN_VALUE;
+  private static final long FLOAT_LOAD = 1L << 62;
+  private static final long KEY_MASK = ~(EXPORTED_SLOT | FLOAT_LOAD);
   private final Program program;
 
   DartConstantPool(Program program) { this.program = program; }
@@ -21,103 +40,157 @@ public final class DartConstantPool extends ConstantPool {
   /** The same evidence decision drives native lifting and the user's explanation.
    * A recorded initial value alone does not prove a slot remains constant at runtime.
    */
-  public record Evidence(Address slot, String value, String explanation) {
-    public boolean liftable() { return value != null; }
+  public record Evidence(Address slot, String value, String explanation, int tag,
+      String sourceKind, long immediate, String typeName) {
+    public Evidence(Address slot, String value, String explanation) {
+      this(slot, value, explanation, STRING_LITERAL, "string", 0L, "DartStringRef");
+    }
+
+    public boolean liftable() {
+      return value != null && tag >= 0;
+    }
+
+    public boolean isStringLiteral() {
+      return tag == STRING_LITERAL && value != null;
+    }
   }
 
   static Long reference(Program program, Address site) {
+    return reference(program, site, false);
+  }
+
+  static Long reference(Program program, Address site, boolean floatLoad) {
     var evidence = evidence(program, site);
     if (!evidence.liftable()) return null;
+    if (floatLoad && evidence.tag() != PRIMITIVE) return null;
     var slot = evidence.slot();
-    return slot.getAddressSpace().isOverlaySpace()
+    if (slot == null) return null;
+    long key = slot.getAddressSpace().isOverlaySpace()
         ? EXPORTED_SLOT | slot.getOffset() : slot.getOffset();
+    if (floatLoad) key |= FLOAT_LOAD;
+    return key;
   }
 
   public static Evidence evidence(Program program, Address site) {
     var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
     Address modelRecord = DartObjectGraph.slotPeer(program, site);
-    if (facts != null && modelRecord != null && facts.hasProperty(modelRecord)) site = modelRecord;
+    if (facts != null && modelRecord != null && facts.hasProperty(modelRecord)) {
+      return fromSlotRecord(program, modelRecord);
+    }
     String raw = facts == null ? null : facts.getString(site);
-    if (raw != null && raw.contains("\"poolRef\"")) return string(program, site);
+    if (raw != null && raw.contains("\"poolRef\"")) {
+      return fromSlotRecord(program, site);
+    }
     Address slot = null;
     for (var edge : DartObjectGraph.from(program, site)) {
       if (edge.getReferenceType() != RefType.READ) continue;
-      if (slot != null) return new Evidence(null, null,
-          "Several read targets are recorded; one stable pool identity has not been established.");
+      if (slot != null) {
+        return notLiftable(null,
+            "Several read targets are recorded; one stable pool identity has not been established.");
+      }
       slot = edge.getToAddress();
     }
-    if (slot != null) return string(program, slot);
+    if (slot != null) return fromSlotRecord(program, slot);
     var model = program.getMemory().getBlock("DartSlots_PP");
     if (model != null) {
       if (model.contains(site)) return exportedString(program, site);
       for (var ref : program.getReferenceManager().getReferencesFrom(site)) {
         if (ref.getReferenceType() != RefType.READ || !model.contains(ref.getToAddress())
             || DartObjectGraph.slotPeer(program, ref.getToAddress()) != null) continue;
-        if (slot != null) return new Evidence(null, null, "Several exported pool slots are read here.");
+        if (slot != null) return notLiftable(null, "Several exported pool slots are read here.");
         slot = ref.getToAddress();
       }
       if (slot != null) return exportedString(program, slot);
     }
-    return new Evidence(null, null, "No validated pool read is recorded here.");
+    return notLiftable(null, "No validated pool read is recorded here.");
   }
 
-  private static Evidence string(Program program, Address slot) {
-    var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
-    String raw = facts == null ? null : facts.getString(slot);
-    if (raw == null) return new Evidence(slot, null, "The read target has no validated L2 slot record.");
-    var entry = JsonParser.parseString(raw).getAsJsonObject();
-    if (!entry.has("poolRef") || !entry.has("kind")) {
-      return new Evidence(slot, null, "The read target is not a validated object-pool slot.");
+  private static Evidence fromSlotRecord(Program program, Address slot) {
+    var info = DartPoolValues.describeSlotRecord(program, slot);
+    if (info == null) {
+      return notLiftable(slot, "The read target has no validated L2 object-pool slot record.");
     }
-    if (!entry.get("kind").getAsString().equals("TAGGED")) {
-      return new Evidence(slot, null, "This slot contains " + entry.get("kind").getAsString()
-          + "; native String substitution does not apply.");
+    if (!info.stable()) {
+      String reason = switch (info.kind()) {
+        case EMPTY -> "EMPTY pool slot; filled at runtime.";
+        case NATIVE -> "NATIVE pool slot; runtime callback entry.";
+        default -> info.patchable()
+            ? "Patchable pool slot (" + info.summary() + "); value may change at runtime."
+            : "Pool slot (" + info.summary() + ") is not proved immutable.";
+      };
+      return notLiftable(slot, reason);
     }
-    if (!DartObjectGraph.stableTagged(entry)) {
-      return new Evidence(slot, null,
-          "The initial object is recorded, but slot traits do not prove an immutable tagged value.");
+    if (info.isLiftableString()) {
+      return new Evidence(slot, info.stringLiteral(),
+          "Stable tagged String with file-backed characters; eligible for native literal substitution.",
+          STRING_LITERAL, "string", 0L, "DartStringRef");
     }
-    String value = null;
-    for (var edge : DartObjectGraph.from(program, slot)) {
-      if (edge.getReferenceType() != RefType.DATA) continue;
-      var data = program.getListing().getDefinedDataAt(edge.getToAddress());
-      if (data == null || !data.hasStringValue()) continue;
-      // Only file-backed characters published by the validated snapshot reader.
-      var block = program.getMemory().getBlock(data.getAddress());
-      if (block == null || !block.isLoaded() || !block.isInitialized() || block.isArtificial()) continue;
-      if (value != null) return new Evidence(slot, null, "Several character payloads are linked to this slot.");
-      if (!(data.getValue() instanceof String text)) {
-        return new Evidence(slot, null, "The character data has no decodable String value.");
-      }
-      var problem = literalProblem(text);
-      if (problem != null) return new Evidence(slot, null, problem);
-      value = text;
+    if (info.kind() == DartPoolValues.Kind.STRING) {
+      String reason = info.stringProblem() != null ? info.stringProblem()
+          : "No unique file-backed String payload is linked; the initial object remains available in Dart Records.";
+      return notLiftable(slot, reason);
     }
-    return new Evidence(slot, value, value == null
-        ? "No unique file-backed String payload is linked; the initial object remains available in Dart Records."
-        : "Stable tagged String with file-backed characters; eligible for native literal substitution.");
+    if (info.isLiftableImmediate()) {
+      return new Evidence(slot, "0x" + Long.toHexString(info.immediate()),
+          "Stable IMMEDIATE pool constant (" + info.summary() + "); eligible for native constant folding.",
+          PRIMITIVE, "immediate", info.immediate(), null);
+    }
+    if (info.isLiftableToken()) {
+      int tag = recordTag(info.kind());
+      String typeName = recordTypeName(info.kind());
+      return new Evidence(slot, info.decompilerToken(),
+          "Stable tagged " + info.kind() + " (" + info.summary() + "); eligible for native CPOOLREF symbol.",
+          tag, info.valueSourceKind(), 0L, typeName);
+    }
+    return notLiftable(slot,
+        "Stable slot (" + info.summary() + ") has no concise native constant-pool representation.");
+  }
+
+  private static int recordTag(DartPoolValues.Kind kind) {
+    return switch (kind) {
+      case TYPE_ARGS, TYPE, FUNCTION_TYPE, TYPE_PARAM, RECORD_TYPE, CLASS -> CLASS_REFERENCE;
+      case CODE, FUNCTION, CLOSURE -> POINTER_METHOD;
+      default -> POINTER_FIELD;
+    };
+  }
+
+  private static String recordTypeName(DartPoolValues.Kind kind) {
+    return switch (kind) {
+      case TYPE_ARGS -> "DartTypeArgsRef";
+      case TYPE, FUNCTION_TYPE, TYPE_PARAM, RECORD_TYPE -> "DartTypeRef";
+      case CLASS -> "DartClassRef";
+      case CODE -> "DartCodeRef";
+      case FUNCTION -> "DartFuncRef";
+      case CLOSURE -> "DartClosureRef";
+      case FIELD -> "DartFieldRef";
+      case SYMBOL -> "DartSymbolRef";
+      case MINT -> "DartMintRef";
+      case DOUBLE -> "DartDoubleRef";
+      case IMMUTABLE_LIST -> "DartListRef";
+      case CONST_MAP -> "DartMapRef";
+      case CONST_SET -> "DartSetRef";
+      case CONST_INSTANCE -> "DartConstRef";
+      default -> "DartTagged64";
+    };
   }
 
   private static Evidence exportedString(Program program, Address slot) {
-    // Only recognize a stable String from the typed export. Its value can be
-    // known even when no unique position for the characters exists in the file.
     String value = ghidart.importer.B4aFacts.exportedString(program, slot, true);
-    if (value == null) return new Evidence(slot, null, "No stable exported String for this slot.");
-    var problem = literalProblem(value);
+    if (value == null) return notLiftable(slot, "No stable exported String for this slot.");
+    String problem = DartPoolValues.stringLiteralProblem(value);
     return problem == null
-        ? new Evidence(slot, value, "Stable tagged String from the matching b4a export.")
-        : new Evidence(slot, null, problem);
+        ? new Evidence(slot, value, "Stable tagged String from the matching b4a export.",
+            STRING_LITERAL, "string", 0L, "DartStringRef")
+        : notLiftable(slot, problem);
   }
 
-  // Native CPOOL prints NUL-terminated UTF-8, regardless of the source of the text.
-  private static String literalProblem(String text) {
-    if (text.indexOf(0) >= 0) {
-      return "Embedded NUL: kept as explicit-length data; native String literals would truncate it.";
-    }
-    if (!java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(text)) {
-      return "Unpaired UTF-16 units: kept as raw character data to preserve the exact value.";
-    }
-    return null;
+  private static Evidence notLiftable(Address slot, String explanation) {
+    return new Evidence(slot, null, explanation, -1, null, 0L, null);
+  }
+
+  private static boolean validTag(long tag) {
+    return tag == PRIMITIVE || tag == STRING_LITERAL || tag == CLASS_REFERENCE
+        || tag == POINTER_METHOD || tag == POINTER_FIELD;
   }
 
   @Override
@@ -125,24 +198,41 @@ public final class DartConstantPool extends ConstantPool {
     // RuleTransformCpool appends the record tag after its first lookup. Native
     // type propagation can query again using that decorated reference.
     if (references.length != 1
-        && !(references.length == 2 && references[1] == STRING_LITERAL)) {
+        && !(references.length == 2 && validTag(references[1]))) {
       throw new IllegalStateException("Invalid Dart constant reference: "
           + java.util.Arrays.toString(references));
     }
     long key = references[0];
-    String value;
+    boolean floatLoad = (key & FLOAT_LOAD) != 0;
+    long rawOffset = key & KEY_MASK;
+    Evidence ev;
     if ((key & EXPORTED_SLOT) != 0) {
       var start = program.getMemory().getBlock("DartSlots_PP").getStart();
-      value = exportedString(program, start.add(key & ~EXPORTED_SLOT)).value();
+      ev = exportedString(program, start.add(rawOffset));
     } else {
-      Address slot = program.getAddressFactory().getAddressSpace("OTHER").getAddress(key);
-      value = string(program, slot).value();
+      Address slot = program.getAddressFactory().getAddressSpace("OTHER").getAddress(rawOffset);
+      ev = fromSlotRecord(program, slot);
     }
-    if (value == null) throw new IllegalStateException("Dart pool evidence changed; refresh decompilation");
+    if (!ev.liftable()) {
+      throw new IllegalStateException("Dart pool evidence changed; refresh decompilation");
+    }
     var record = new Record();
-    record.tag = STRING_LITERAL;
-    record.setUTF8Data(value);
-    record.type = new TypedefDataType(new CategoryPath("/Dart"), "DartStringRef", QWordDataType.dataType);
+    record.tag = ev.tag();
+    if (ev.tag() == STRING_LITERAL) {
+      record.setUTF8Data(ev.value());
+      record.type = dartRefType("DartStringRef");
+    } else if (ev.tag() == PRIMITIVE) {
+      record.value = ev.immediate();
+      record.token = ev.value();
+      record.type = floatLoad ? DoubleDataType.dataType : UnsignedLongLongDataType.dataType;
+    } else {
+      record.token = ev.value();
+      record.type = dartRefType(ev.typeName() != null ? ev.typeName() : "DartTagged64");
+    }
     return record;
+  }
+
+  private static DataType dartRefType(String name) {
+    return new TypedefDataType(new CategoryPath("/Dart"), name, QWordDataType.dataType);
   }
 }

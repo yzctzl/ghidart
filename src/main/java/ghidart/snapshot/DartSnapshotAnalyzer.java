@@ -1091,12 +1091,12 @@ public final class DartSnapshotAnalyzer {
           }
         }, monitor, log);
     String semantics = OWNER + "." + snapshot.scope() + ".semanticFacts";
-    complete &= enhance(program, semantics, 3, "semantic facts", () -> {
+    complete &= enhance(program, semantics, 4, "semantic facts", () -> {
       publishSemanticFacts(program, snapshot, anchor, monitor);
     }, monitor, log);
     complete &= enhance(program, OWNER + "." + snapshot.scope() + ".poolFacts", 1,
         "PP slot facts", () -> publishPoolFacts(program, snapshot, anchor, monitor), monitor, log);
-    complete &= enhance(program, option, 14, "symbol hierarchy", () -> {
+    complete &= enhance(program, option, 15, "symbol hierarchy", () -> {
       DartSnapshotSymbols.publish(program, snapshot, anchor, monitor, log);
     }, monitor, log);
     String stubProtoOption = OWNER + "." + snapshot.scope() + ".stubPrototypes";
@@ -1133,7 +1133,7 @@ public final class DartSnapshotAnalyzer {
       publishFunctionCodes(program, snapshot, anchor, monitor);
     }, monitor, log);
     String views = OWNER + "." + snapshot.scope() + ".slotViews";
-    complete &= enhance(program, views, 2, "PP views", () -> {
+    complete &= enhance(program, views, 3, "PP views", () -> {
       ghidart.listing.DartSlotViews.publishPools(program, snapshot, anchor, monitor);
     }, monitor, log);
     String threadOption = OWNER + "." + snapshot.scope() + ".threadReferences";
@@ -1213,6 +1213,8 @@ public final class DartSnapshotAnalyzer {
   private static void publishSemanticFacts(Program program, Snapshot snapshot, Address anchor,
       TaskMonitor monitor) throws CancelledException, IOException {
     var facts = property(program);
+    program.getOptions(OWNER).setString(OWNER + "." + snapshot.scope() + ".cids",
+        JSON.toJson(DartPoolValues.cidMap(snapshot.objects().profile.cids)));
     var functions = new java.util.HashSet<Integer>();
     var signatures = new java.util.HashSet<Integer>();
     var instances = new java.util.HashSet<Integer>();

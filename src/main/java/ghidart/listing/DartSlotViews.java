@@ -120,15 +120,22 @@ public final class DartSlotViews {
           primary.setNameAndNamespace(DartNamespaces.clean(name), owner, source);
         } else if (primary.getSource() == SourceType.ANALYSIS
             && !name.startsWith("offset_")
-            && primary.getName().equals("offset_" + Long.toHexString(address.getOffset()))) {
+            && (primary.getName().equals("offset_" + Long.toHexString(address.getOffset()))
+                || (primary.getName().startsWith("slot_") && name.startsWith("slot_")
+                    && !primary.getName().equals(DartNamespaces.clean(name))))) {
           primary.setName(DartNamespaces.clean(name), source);
-        } else if (primary.getParentNamespace().getName().equals("Export")) {
+        } else if (primary.getParentNamespace().equals(owner) == false
+            && primary.getParentNamespace().getName().equals("Export")) {
           primary.setNamespace(owner);
         }
       }
-      if (program.getListing().getComment(CommentType.EOL, address) == null) {
-        program.getListing().setComment(address, CommentType.EOL,
-            "Offset model; not runtime memory. " + description);
+      String existingComment = program.getListing().getComment(CommentType.EOL, address);
+      String fullComment = "Offset model; not runtime memory. " + description;
+      if (existingComment == null
+          || (source == SourceType.ANALYSIS
+              && existingComment.startsWith("Offset model; not runtime memory. ")
+              && !existingComment.equals(fullComment))) {
+        program.getListing().setComment(address, CommentType.EOL, fullComment);
       }
     } catch (Exception e) {
       throw new IOException("Cannot describe Dart slot " + address, e);
@@ -182,6 +189,11 @@ public final class DartSlotViews {
     if (block.getName().startsWith("DartSlots_THR_")) {
       return "THR[+0x" + block.getName().substring("DartSlots_THR_".length())
           + "] +0x" + Long.toHexString(model.getOffset()) + " (" + name + "): runtime value";
+    }
+    var resolved = ghidart.snapshot.DartPoolValues.resolve(program, model);
+    if (resolved != null) {
+      return "PP+0x" + Long.toHexString(model.getOffset()) + " [pool " + resolved.poolRef()
+          + ", slot " + resolved.index() + "] initial: " + resolved.summary();
     }
     Address record = forRecord(program, model);
     if (record != null) {
@@ -551,8 +563,10 @@ public final class DartSlotViews {
     var objects = snapshot.objects();
     Integer global = objects.roots.references().get("object_store.global_object_pool");
     var sizes = new HashMap<Integer, Long>();
+    var maxIndices = new HashMap<Integer, Integer>();
     for (var entry : objects.imagePoolEntries()) {
       sizes.merge(entry.poolRef, entry.byteOffsetFromUntaggedPool() + 8, Math::max);
+      maxIndices.merge(entry.poolRef, entry.index, Math::max);
     }
     var bases = new HashMap<Integer, Address>();
     var owners = new HashMap<Integer, Namespace>();
@@ -597,12 +611,29 @@ public final class DartSlotViews {
         Address record = anchor.add(position++ * 8);
         long offset = entry.byteOffsetFromUntaggedPool();
         Address target = bases.get(entry.poolRef).add(offset);
-        String description = program.getListing().getComment(CommentType.EOL, record);
-        slot(program, target, owners.get(entry.poolRef), "slot_" + entry.index + "_pp_" + Long.toHexString(offset),
-            description == null ? entry.kind.toString() : description, SourceType.ANALYSIS);
         map.add(record, target.toString());
         map.add(target, record.toString());
         DartObjectGraph.link(program, target, record, RefType.DATA);
+        var info = ghidart.snapshot.DartPoolValues.describeSlotRecord(program, record);
+        int digits = Math.max(4, String.valueOf(maxIndices.getOrDefault(entry.poolRef, 0)).length());
+        String paddedIndex = String.format("%0" + digits + "d", entry.index);
+        String suffix = info != null && info.slotTag() != null && !info.slotTag().isEmpty()
+            ? "_" + info.slotTag() : "";
+        String slotName = "slot_" + paddedIndex + "_pp_" + Long.toHexString(offset) + suffix;
+        String description = info != null
+            ? "PP+0x" + Long.toHexString(offset) + " [" + entry.index + "] " + info.summary()
+            : program.getListing().getComment(CommentType.EOL, record);
+        if (info != null) {
+          String existingRecord = program.getListing().getComment(CommentType.EOL, record);
+          if (existingRecord == null || existingRecord.startsWith("PP+0x")) {
+            program.getListing().setComment(record, CommentType.EOL, description);
+          }
+        }
+        slot(program, target, owners.get(entry.poolRef), slotName,
+            description == null ? entry.kind.toString() : description, SourceType.ANALYSIS);
+        if (info != null && info.stable() && info.fileTarget() != null) {
+          dataReference(program, target, info.fileTarget());
+        }
         monitor.increment();
       }
       pruneExport(program);

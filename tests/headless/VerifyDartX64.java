@@ -106,6 +106,7 @@ public class VerifyDartX64 extends GhidraScript {
     helperRoles();
     autoStubPrototypes();
     namespaceMigration();
+    poolConstantLifting();
     println("X64_PASS managed ABI, bounded CFG, PP literals, stack checks and SDK helper roles");
   }
 
@@ -137,7 +138,7 @@ public class VerifyDartX64 extends GhidraScript {
   private void helperRoles() throws Exception {
     var p = currentProgram;
     var record = p.getAddressFactory().getAddressSpace("OTHER").getAddress(0x200000000L);
-    p.getMemory().createInitializedBlock("DartObjects_isolate", record, 0x40, (byte) 0,
+    p.getMemory().createInitializedBlock("DartObjects_isolate", record, 0x100, (byte) 0,
         monitor, false).setArtificial(true);
     var facts = p.getUsrPropertyManager().createStringPropertyMap(DartObjectGraph.FACTS);
     // Two otherwise identical anonymous callees. Only their Code roots tell
@@ -444,6 +445,63 @@ public class VerifyDartX64 extends GhidraScript {
     ghidart.listing.DartNamespaces.prune(p, userLib, monitor);
     require(symTab.getNamespace("Library", global) == null,
         "Manual prune after removing user symbol must clean up Library");
+  }
+
+  private void poolConstantLifting() throws Exception {
+    var p = currentProgram;
+    var anchor = p.getAddressFactory().getAddressSpace("OTHER").getAddress(0x200000000L);
+    var facts = p.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    p.getOptions("ghidart.L2").setString("ghidart.L2.isolate.cids", "{\"instance\":45}");
+
+    // Target records inside DartObjects_isolate (indices 8..15 -> offsets 0x40..0x78)
+    Address constObjRec = anchor.add(8 * 8L);
+    Address ownerClsRec = anchor.add(9 * 8L);
+    Address fieldRec = anchor.add(10 * 8L);
+    Address nullRec = anchor.add(11 * 8L);
+    facts.add(constObjRec, "{\"serialized\":{\"refId\":8,\"cid\":45,\"references\":[],\"scalars\":[]}}");
+    DartObjectGraph.name(p, ownerClsRec, "Class Packages::demo::demo.dart::MyClass");
+    facts.add(fieldRec, "{\"kind\":\"Field\",\"object\":{\"refId\":10,\"ownerRefId\":9},"
+        + "\"storage\":{\"isStatic\":true,\"offsetOrId\":7}}");
+    DartObjectGraph.name(p, fieldRec, "Field _token@123456");
+    DartObjectGraph.name(p, nullRec, "BaseObjects::null");
+
+    // Pool slot records (indices 12..15 -> offsets 0x60..0x78)
+    Address immSlot = anchor.add(12 * 8L);
+    Address constObjSlot = anchor.add(13 * 8L);
+    Address fieldSlot = anchor.add(14 * 8L);
+    Address patchableSlot = anchor.add(15 * 8L);
+    long piBits = Double.doubleToRawLongBits(3.141592653589793);
+    facts.add(immSlot, "{\"poolRef\":1,\"index\":0,\"bits\":16,\"kind\":\"IMMEDIATE\","
+        + "\"refId\":0,\"imm\":" + piBits + ",\"stableTaggedBits\":17}");
+    facts.add(constObjSlot, "{\"poolRef\":1,\"index\":1,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":8,\"imm\":0,\"stableTaggedBits\":17}");
+    facts.add(fieldSlot, "{\"poolRef\":1,\"index\":2,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":10,\"imm\":0,\"stableTaggedBits\":17}");
+    facts.add(patchableSlot, "{\"poolRef\":1,\"index\":3,\"bits\":1,\"kind\":\"TAGGED\","
+        + "\"refId\":11,\"imm\":0,\"stableTaggedBits\":17}");
+    DartObjectGraph.link(p, constObjSlot, constObjRec, RefType.DATA);
+    DartObjectGraph.link(p, fieldSlot, fieldRec, RefType.DATA);
+    DartObjectGraph.link(p, patchableSlot, nullRec, RefType.DATA);
+
+    // 1. MOVSD XMM0, [PP + 0xf]; MOVSD [RDI], XMM0 -> folds double constant 3.14159...
+    var dblFn = discover(0x1900, "554889e5f2410f10470ff20f11075dc3");
+    DartObjectGraph.link(p, toAddr(0x1904), immSlot, RefType.READ);
+    String dblC = decompile(dblFn);
+    require(dblC.contains("3.14159") && !dblC.contains("PP + 0xf"),
+        "MOVSD PP immediate did not fold as double constant: " + dblC);
+
+    // 2. CMP RDI, [PP + 0x17] (const_Object); MOV RAX, [PP + 0x1f] (Field);
+    //    MOV RAX, [PP + 0x27] (patchable null -> MUST stay live memory load).
+    var cmpFn = discover(0x1940, "554889e5493b7f177406498b471f5dc3498b47275dc3");
+    DartObjectGraph.link(p, toAddr(0x1944), constObjSlot, RefType.READ);
+    DartObjectGraph.link(p, toAddr(0x194a), fieldSlot, RefType.READ);
+    DartObjectGraph.link(p, toAddr(0x1950), patchableSlot, RefType.READ);
+    String cmpC = decompile(cmpFn);
+    require(cmpC.contains("const_Object"), "CMP PP const Object did not lift: " + cmpC);
+    require(cmpC.contains("MyClass") && cmpC.contains("_token"),
+        "MOV PP Field did not lift: " + cmpC);
+    require(cmpC.contains("PP + 0x27"),
+        "Patchable PP slot must NOT be lifted via CPOOLREF: " + cmpC);
   }
 
   private String overrideName(long site) {

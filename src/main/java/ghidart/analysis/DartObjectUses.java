@@ -250,7 +250,7 @@ final class DartObjectUses {
       PcodeOp call, HighFunction high, Values cache, int depth,
       TaskMonitor monitor) throws CancelledException {
     if (tree == null || tree.width() != 8 || depth >= 64) return null;
-    if (tree.kind().equals("load")) {
+    if (tree.kind().equals("load") || tree.kind().equals("cpool")) {
       Address site = program.getAddressFactory().getAddress(tree.site());
       if (site == null || !callee.getBody().contains(site)) return null;
       var instruction = program.getListing().getInstructionAt(site);
@@ -611,6 +611,11 @@ final class DartObjectUses {
         var op = node.getDef();
         if (op != null) {
           switch (op.getOpcode()) {
+            case PcodeOp.CPOOLREF -> {
+              if (node.getSize() == 8) {
+                result = poolObject(op.getSeqnum().getTarget());
+              }
+            }
             case PcodeOp.LOAD -> {
               var stored = cache.loads.storedValue(op);
               if (stored != null) {

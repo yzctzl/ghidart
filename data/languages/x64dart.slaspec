@@ -1,14 +1,33 @@
 @include "$(x86)/data/languages/x86-64.slaspec"
 
-# Preserve ia.sinc's MOV load and address calculation. REX.B with r/m=7
+# Preserve ia.sinc's MOV/CMP/MOVSD loads and address calculations. REX.B with r/m=7
 # selects R15 (tagged PP). The marker is an identity unless the decompiler
-# can prove a stable string at this site via DartConstantPool.
+# can prove a stable pool value at this site via DartConstantPool.
 define pcodeop dart_pool_value;
 :MOV Reg64,rm64 is longMode=1 & lockprefx=0 & vexMode=0 & opsize=2 & addrsize=2
  & rexBprefix=1 & byte=0x8b; rm64 & Reg64 ... & mod!=3 ... & r_m=7 ...
 {
  Reg64 = rm64;
  Reg64 = dart_pool_value(Reg64);
+}
+
+:CMP Reg64,rm64 is longMode=1 & lockprefx=0 & vexMode=0 & opsize=2 & addrsize=2
+ & rexBprefix=1 & byte=0x3b; rm64 & Reg64 ... & mod!=3 ... & r_m=7 ...
+{
+ local temp:8 = rm64;
+ temp = dart_pool_value(temp);
+ subflags(Reg64,temp);
+ local diff = Reg64 - temp;
+ resultflags(diff);
+}
+
+:MOVSD XmmReg,m64 is longMode=1 & lockprefx=0 & vexMode=0 & addrsize=2
+ & $(PRE_F2) & rexBprefix=1 & byte=0x0F; byte=0x10; m64 & XmmReg ... & mod!=3 ... & r_m=7 ...
+{
+ local val:8 = m64;
+ val = dart_pool_value(val);
+ XmmReg[0,64] = val;
+ XmmReg[64,64] = 0;
 }
 
 # Dart x64 StoreBarrier loads [object - 1] into R11B, shifts R11D >> 2, and

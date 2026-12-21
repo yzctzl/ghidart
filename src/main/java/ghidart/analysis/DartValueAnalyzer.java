@@ -630,7 +630,10 @@ public final class DartValueAnalyzer {
         }
         case PcodeOp.CPOOLREF -> {
           var evidence = DartConstantPool.evidence(program, op.getSeqnum().getTarget());
-          if (evidence.liftable()) return Set.of(new ValueSource("string", site, evidence.value()));
+          if (evidence.liftable()) {
+            String kind = evidence.sourceKind() != null ? evidence.sourceKind() : "pool";
+            return Set.of(new ValueSource(kind, site, evidence.value()));
+          }
         }
         case PcodeOp.CALL, PcodeOp.CALLIND -> {
           var detail = new StringBuilder(op.getInput(0).toString());
@@ -690,6 +693,8 @@ public final class DartValueAnalyzer {
     String site = op.getSeqnum().getTarget().toString();
     if (op.getOpcode() == PcodeOp.CALL || op.getOpcode() == PcodeOp.CALLIND)
       return new ValueExpression("call", width, "result", site, List.of());
+    if (op.getOpcode() == PcodeOp.CPOOLREF)
+      return new ValueExpression("cpool", width, "CPOOLREF", site, List.of());
     if (op.getOpcode() == PcodeOp.COPY || op.getOpcode() == PcodeOp.CAST)
       return tree(loads, op.getInput(0), depth + 1, budget);
     if (op.getOpcode() == PcodeOp.LOAD) {
@@ -725,8 +730,9 @@ public final class DartValueAnalyzer {
     if (op.getOpcode() == PcodeOp.CALL || op.getOpcode() == PcodeOp.CALLIND)
       return "result@" + op.getSeqnum().getTarget();
     if (op.getOpcode() == PcodeOp.CPOOLREF) {
-      var literal = literal(program, node);
-      if (literal != null) return JSON.toJson(literal);
+      var evidence = DartConstantPool.evidence(program, op.getSeqnum().getTarget());
+      if (evidence.isStringLiteral()) return JSON.toJson(evidence.value());
+      if (evidence.liftable()) return evidence.value();
     }
     if (op.getOpcode() == PcodeOp.COPY || op.getOpcode() == PcodeOp.CAST)
       return expression(program, op.getInput(0), depth + 1);
@@ -744,7 +750,7 @@ public final class DartValueAnalyzer {
       var op = node.getDef();
       if (op.getOpcode() == PcodeOp.CPOOLREF) {
         var evidence = DartConstantPool.evidence(program, op.getSeqnum().getTarget());
-        return evidence.liftable() ? evidence.value() : null;
+        return evidence.isStringLiteral() ? evidence.value() : null;
       }
       if (op.getOpcode() != PcodeOp.COPY && op.getOpcode() != PcodeOp.CAST) break;
       node = op.getInput(0);

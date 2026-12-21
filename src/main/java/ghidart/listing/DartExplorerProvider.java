@@ -604,7 +604,7 @@ final class DartExplorerProvider extends ComponentProviderAdapter {
       var functions = toLeafNodes(rawFunctions, true);
       var labels = toLeafNodes(rawLabels, false);
 
-      Comparator<GTreeNode> byName = Comparator.comparing(GTreeNode::getName, String.CASE_INSENSITIVE_ORDER);
+      Comparator<GTreeNode> byName = Comparator.comparing(GTreeNode::getName, NATURAL_ORDER);
       folders.sort(byName);
       classes.sort(byName);
       functions.sort(byName);
@@ -625,7 +625,7 @@ final class DartExplorerProvider extends ComponentProviderAdapter {
       for (Symbol sym : symbols) {
         String rawName = sym.getName();
         String display = counts.get(rawName) > 1 ? rawName + " @ " + sym.getAddress() : rawName;
-        nodes.add(new SymbolLeafNode(sym.getID(), display, qualifiedName + "::" + rawName,
+        nodes.add(new SymbolLeafNode(program, sym.getID(), display, qualifiedName + "::" + rawName,
             sym.getAddress(), isFunction));
       }
       return nodes;
@@ -647,14 +647,50 @@ final class DartExplorerProvider extends ComponentProviderAdapter {
     }
   }
 
+  private static final Comparator<String> NATURAL_ORDER = (a, b) -> {
+    int ia = 0, ib = 0, la = a.length(), lb = b.length();
+    while (ia < la && ib < lb) {
+      char ca = a.charAt(ia), cb = b.charAt(ib);
+      if (Character.isDigit(ca) && Character.isDigit(cb)) {
+        int za = ia;
+        while (za < la && a.charAt(za) == '0') za++;
+        int ea = za;
+        while (ea < la && Character.isDigit(a.charAt(ea))) ea++;
+        int zb = ib;
+        while (zb < lb && b.charAt(zb) == '0') zb++;
+        int eb = zb;
+        while (eb < lb && Character.isDigit(b.charAt(eb))) eb++;
+        int lenDiff = Integer.compare(ea - za, eb - zb);
+        if (lenDiff != 0) return lenDiff;
+        for (int k = 0; k < ea - za; k++) {
+          int d = Character.compare(a.charAt(za + k), b.charAt(zb + k));
+          if (d != 0) return d;
+        }
+        int rawDiff = Integer.compare(ea - ia, eb - ib);
+        if (rawDiff != 0) return rawDiff;
+        ia = ea;
+        ib = eb;
+      } else {
+        int d = Character.compare(Character.toLowerCase(ca), Character.toLowerCase(cb));
+        if (d != 0) return d;
+        ia++;
+        ib++;
+      }
+    }
+    return Integer.compare(la - ia, lb - ib);
+  };
+
   private static final class SymbolLeafNode extends GTreeNode {
+    private final Program program;
     private final long symbolId;
     private final String name;
     private final String qualifiedName;
     private final Address address;
     private final boolean isFunction;
 
-    SymbolLeafNode(long symbolId, String name, String qualifiedName, Address address, boolean isFunction) {
+    SymbolLeafNode(Program program, long symbolId, String name, String qualifiedName,
+        Address address, boolean isFunction) {
+      this.program = program;
       this.symbolId = symbolId;
       this.name = name;
       this.qualifiedName = qualifiedName;
@@ -665,6 +701,10 @@ final class DartExplorerProvider extends ComponentProviderAdapter {
     @Override public String getName() { return name; }
     @Override public Icon getIcon(boolean expanded) { return isFunction ? FUNCTION_ICON : LABEL_ICON; }
     @Override public String getToolTip() {
+      if (!isFunction && program != null && !program.isClosed()) {
+        String slotSummary = DartSlotViews.summary(program, address);
+        if (!slotSummary.isEmpty()) return slotSummary;
+      }
       return (isFunction ? "Function " : "Label ") + qualifiedName + " @ " + address;
     }
     @Override public boolean isLeaf() { return true; }

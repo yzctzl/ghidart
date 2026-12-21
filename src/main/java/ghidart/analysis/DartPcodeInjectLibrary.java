@@ -80,7 +80,8 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
 
     @Override
     public PcodeOp[] getPcode(Program program, InjectContext context) {
-      var slot = DartConstantPool.reference(program, context.baseAddr);
+      boolean floatLoad = isFloatPoolLoad(program, context.baseAddr);
+      var slot = DartConstantPool.reference(program, context.baseAddr, floatLoad);
       var output = context.output.getFirst();
       if (slot == null) return new PcodeOp[] {new PcodeOp(context.baseAddr, 0,
           PcodeOp.COPY, new Varnode[] {context.inputlist.getFirst()}, output)};
@@ -88,6 +89,21 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
       return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.CPOOLREF,
           new Varnode[] {new Varnode(constants.getAddress(0), 8),
               new Varnode(constants.getAddress(slot), 8)}, output)};
+    }
+
+    private static boolean isFloatPoolLoad(Program program, ghidra.program.model.address.Address addr) {
+      var ins = program.getListing().getInstructionAt(addr);
+      if (ins == null) return false;
+      String mnemonic = ins.getMnemonicString();
+      if ("MOVSD".equalsIgnoreCase(mnemonic)) return true;
+      if ("ldr".equalsIgnoreCase(mnemonic) && ins.getNumOperands() > 0) {
+        var objs = ins.getOpObjects(0);
+        if (objs.length == 1 && objs[0] instanceof ghidra.program.model.lang.Register reg) {
+          String rn = reg.getName();
+          return rn.length() >= 2 && rn.charAt(0) == 'd' && Character.isDigit(rn.charAt(1));
+        }
+      }
+      return false;
     }
   }
 

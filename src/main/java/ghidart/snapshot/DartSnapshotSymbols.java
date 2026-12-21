@@ -259,19 +259,29 @@ final class DartSnapshotSymbols {
       Address address = anchor.add((references + position++) * 8);
       DartObjectGraph.name(program, address, "Pool #" + entry.poolRef + " slot " + entry.index
           + " PP+0x" + Long.toHexString(entry.byteOffsetFromUntaggedPool()));
-      String text = "PP+0x" + Long.toHexString(entry.byteOffsetFromUntaggedPool())
-          + " [" + entry.index + "] " + entry.kind + " bits=0x" + Integer.toHexString(entry.bits);
-      if (entry.kind == DartClusterParser.PoolEntryKind.TAGGED) {
-        text += " ref #" + entry.refId;
-        String value = string(entry.refId, null);
-        if (value != null) text += " String " + preview(value);
-        String numeric = objects.numericValue(entry.refId);
-        if (numeric != null) text += " " + numeric;
-      } else if (entry.kind == DartClusterParser.PoolEntryKind.IMMEDIATE) {
-        text += " = 0x" + Long.toHexString(entry.imm);
+      var info = DartPoolValues.describeSlotRecord(program, address);
+      String text;
+      if (info != null) {
+        text = "PP+0x" + Long.toHexString(entry.byteOffsetFromUntaggedPool())
+            + " [" + entry.index + "] " + info.summary();
+      } else {
+        text = "PP+0x" + Long.toHexString(entry.byteOffsetFromUntaggedPool())
+            + " [" + entry.index + "] " + entry.kind + " bits=0x" + Integer.toHexString(entry.bits);
+        if (entry.kind == DartClusterParser.PoolEntryKind.TAGGED) {
+          text += " ref #" + entry.refId;
+          String value = string(entry.refId, null);
+          if (value != null) text += " String " + preview(value);
+          String numeric = objects.numericValue(entry.refId);
+          if (numeric != null) text += " " + numeric;
+        } else if (entry.kind == DartClusterParser.PoolEntryKind.IMMEDIATE) {
+          text += " = 0x" + Long.toHexString(entry.imm);
+        }
+        text += "; snapshot value" + (entry.isPatchable(objects.profile) ? ", patchable slot" : "");
       }
-      text += "; snapshot value" + (entry.isPatchable(objects.profile) ? ", patchable slot" : "");
-      comment(address, text);
+      String existing = program.getListing().getComment(CommentType.EOL, address);
+      if (existing == null || existing.startsWith("PP+0x")) {
+        program.getListing().setComment(address, CommentType.EOL, text);
+      }
     }
     Namespace unresolved = ghidart.listing.DartNamespaces.findNamespace(program, root, "Unresolved");
     ghidart.listing.DartNamespaces.prune(program, unresolved, monitor);

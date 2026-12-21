@@ -104,6 +104,7 @@ public class VerifyDartX64 extends GhidraScript {
         && !guardC.contains("extraout_") && !guardC.contains("unaff_"),
         "DartValueAnalyzer did not preserve DartThread typing: " + guardC);
     helperRoles();
+    autoStubPrototypes();
     namespaceMigration();
     println("X64_PASS managed ABI, bounded CFG, PP literals, stack checks and SDK helper roles");
   }
@@ -366,6 +367,35 @@ public class VerifyDartX64 extends GhidraScript {
     require(ghidart.analysis.DartStubContracts.writeBarrierWrappers(
         p, toAddr(0x17f0), toAddr(0x17f0 + wbBadBytes.length - 1)).isEmpty(),
         "mismatched WriteBarrierWrappers THR offset must be rejected");
+  }
+
+  private void autoStubPrototypes() throws Exception {
+    var p = currentProgram;
+    // Live RDX across BOTH (*THR->stack_overflow_stub)() and AllocateMintWithoutFPURegs,
+    // without ever invoking DartAbiAnalyzer: Auto-Analysis DartThread + stub prototypes
+    // alone must eliminate extraout_RDX and bogus Mint parameters.
+    var autoMint = discover(0x1880, "554889e55dc3");
+    autoMint.setName("allocate_mint_without_fpu_regs_stub", SourceType.ANALYSIS);
+    // PUSH RBP; MOV RBP,RSP; MOV RDX,RDI; CMP RSP,[THR+0x38]; JBE slow;
+    // resume: CALL autoMint; MOV [RAX+7],RDX; POP RBP; RET;
+    // slow: CALL [THR+0x240]; JMP resume
+    // 0x18a0: 55 48 89 e5 48 89 fa 49 3b 66 38 76 0b
+    // 0x18ad: e8 ce ff ff ff 48 89 50 07 5d c3
+    // 0x18b8: 41 ff 96 40 02 00 00 eb ec
+    var caller = discover(0x18a0,
+        "554889e54889fa493b6638760be8ceffffff488950075dc341ff9640020000ebec");
+    ghidart.listing.DartSlotViews.publishThreadAccesses(p, caller.getBody(), monitor);
+    int published = ghidart.analysis.DartStubContracts.publishStubPrototypes(
+        p, "isolate",
+        java.util.Map.of("object_store.allocate_mint_without_fpu_regs_stub", autoMint.getEntryPoint()),
+        java.util.Set.of(), monitor);
+    require(published >= 1 && "__dart_mint".equals(autoMint.getCallingConventionName())
+        && autoMint.getParameterCount() == 0,
+        "Auto-Analysis must publish __dart_mint prototype on AllocateMint stub");
+    String autoC = decompile(caller);
+    require(!autoC.contains("extraout_") && autoC.contains("THR->stack_overflow_stub")
+        && autoC.contains("allocate_mint_without_fpu_regs_stub()"),
+        "Auto-Analysis must eliminate extraout_ across stack_overflow_stub and AllocateMint: " + autoC);
   }
 
   private void namespaceMigration() throws Exception {

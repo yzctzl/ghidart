@@ -1294,6 +1294,19 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
    */
   static List<DartStubContracts.WrapperEntry> writeBarrierWrappers(
       Program program, Address start, Address end) {
+    return writeBarrierWrappers(program, start, end, 2);
+  }
+
+  static String writeBarrierWrapperRegister(Program program, Function function) {
+    if (function == null || function.getBody() == null
+        || function.getBody().getNumAddressRanges() != 1) return null;
+    var entries = writeBarrierWrappers(program,
+        function.getBody().getMinAddress(), function.getBody().getMaxAddress(), 1);
+    return entries.size() == 1 ? entries.getFirst().register() : null;
+  }
+
+  private static List<DartStubContracts.WrapperEntry> writeBarrierWrappers(
+      Program program, Address start, Address end, int minEntries) {
     var block = program.getMemory().getBlock(start);
     if (block == null || !block.isExecute() || !block.isInitialized()
         || !block.contains(end) || end.subtract(start) > 4096) {
@@ -1380,7 +1393,7 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
         | ghidra.program.model.lang.UnknownContextException e) {
       return List.of();
     }
-    return entries.size() >= 2 ? List.copyOf(entries) : List.of();
+    return entries.size() >= minEntries ? List.copyOf(entries) : List.of();
   }
 
   private static Instruction nextArm64(ghidra.app.util.PseudoDisassembler decoder,

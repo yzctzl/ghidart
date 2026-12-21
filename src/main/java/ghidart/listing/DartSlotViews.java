@@ -443,6 +443,17 @@ public final class DartSlotViews {
     var voidFn = new ghidra.program.model.data.FunctionDefinitionDataType(category, "dart_void_fn", dtm);
     voidFn.setReturnType(ghidra.program.model.data.VoidDataType.dataType);
     var resolvedVoidFn = dtm.addDataType(voidFn, ghidra.program.model.data.DataTypeConflictHandler.REPLACE_HANDLER);
+    var guardFn = new ghidra.program.model.data.FunctionDefinitionDataType(category, "dart_stack_check_fn", dtm);
+    guardFn.setReturnType(ghidra.program.model.data.VoidDataType.dataType);
+    String guardCc = ghidart.target.DartTarget.of(program) == ghidart.target.DartTarget.ARM64
+        ? "__dart_arm64_guard" : "__dart_guard";
+    if (program.getCompilerSpec().getCallingConvention(guardCc) != null) {
+      try {
+        guardFn.setCallingConvention(guardCc);
+      } catch (ghidra.util.exception.InvalidInputException ignored) {
+      }
+    }
+    var resolvedGuardFn = dtm.addDataType(guardFn, ghidra.program.model.data.DataTypeConflictHandler.REPLACE_HANDLER);
     var dispatchPtr = dispatchTablePointerType(program);
 
     int size = (int) Math.min(Math.max(0L, observedLength), 0x40000L);
@@ -464,7 +475,9 @@ public final class DartSlotViews {
         case "field_table_values", "shared_field_table_values" ->
             new ghidra.program.model.data.PointerDataType(tagged, dtm);
         case "null_object", "sentinel" -> tagged;
-        case "stack_overflow_stub", "stack_overflow_stub_alt", "write_barrier_entry" ->
+        case "stack_overflow_stub", "stack_overflow_stub_alt" ->
+            new ghidra.program.model.data.PointerDataType(resolvedGuardFn, dtm);
+        case "write_barrier_entry" ->
             new ghidra.program.model.data.PointerDataType(resolvedVoidFn, dtm);
         default -> ghidra.program.model.data.UnsignedLongLongDataType.dataType;
       };

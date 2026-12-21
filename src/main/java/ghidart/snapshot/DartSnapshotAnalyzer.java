@@ -1099,6 +1099,31 @@ public final class DartSnapshotAnalyzer {
     complete &= enhance(program, option, 14, "symbol hierarchy", () -> {
       DartSnapshotSymbols.publish(program, snapshot, anchor, monitor, log);
     }, monitor, log);
+    String stubProtoOption = OWNER + "." + snapshot.scope() + ".stubPrototypes";
+    complete &= enhance(program, stubProtoOption, 1, "stub prototypes", () -> {
+      var destinations = fileTargets(program, snapshot);
+      var objects = snapshot.objects();
+      var rootTargets = new LinkedHashMap<String, Address>();
+      if (objects.roots != null) {
+        for (var role : objects.roots.references().entrySet()) {
+          var record = objects.objects.get(role.getValue());
+          if (record == null || record.cid() != objects.profile.cids.code) continue;
+          Address target = destinations.get(role.getValue());
+          if (target != null) rootTargets.put(role.getKey(), target);
+        }
+      }
+      var typeRefs = new java.util.HashSet<Integer>();
+      for (var t : objects.types) typeRefs.add(t.refId);
+      var typeTests = new java.util.HashSet<Address>();
+      for (var code : objects.codes) {
+        if (typeRefs.contains(code.ownerRef)) {
+          snapshot.codeTarget(code).ifPresent(typeTests::add);
+        }
+      }
+      int count = ghidart.analysis.DartStubContracts.publishStubPrototypes(
+          program, snapshot.scope(), rootTargets, typeTests, monitor);
+      log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + count + " fixed-ABI stub prototypes published.");
+    }, monitor, log);
     String typeOption = OWNER + "." + snapshot.scope() + ".classTypes";
     complete &= enhance(program, typeOption, 6, "class types", () -> {
       DartSnapshotTypes.publish(program, snapshot, monitor, log);
@@ -1112,7 +1137,7 @@ public final class DartSnapshotAnalyzer {
       ghidart.listing.DartSlotViews.publishPools(program, snapshot, anchor, monitor);
     }, monitor, log);
     String threadOption = OWNER + "." + snapshot.scope() + ".threadReferences";
-    complete &= enhance(program, threadOption, 5, "THR references", () -> {
+    complete &= enhance(program, threadOption, 6, "THR references", () -> {
       var ranges = new AddressSet();
       for (var payload : snapshot.table().uniqueRanges) {
         Address start = snapshot.instructions().add(payload.pcOffset);

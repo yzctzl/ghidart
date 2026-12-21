@@ -470,6 +470,7 @@ final class DartSnapshotSymbols {
     }
     comment(first.entry(), "Dart WriteBarrierWrapper for " + first.register()
         + " (calls THR+0x" + Long.toHexString(first.threadOffset()) + ")");
+    ghidart.analysis.DartStubContracts.applyWriteBarrierPrototype(program, outer, first.register());
     for (int i = 1; i < wrappers.size(); i++) {
       var w = wrappers.get(i);
       String name = clean("write_barrier_wrapper_" + w.register());
@@ -493,6 +494,7 @@ final class DartSnapshotSymbols {
       if (sub != null) {
         comment(w.entry(), "Dart WriteBarrierWrapper for " + w.register()
             + " (calls THR+0x" + Long.toHexString(w.threadOffset()) + ")");
+        ghidart.analysis.DartStubContracts.applyWriteBarrierPrototype(program, sub, w.register());
       }
     }
   }

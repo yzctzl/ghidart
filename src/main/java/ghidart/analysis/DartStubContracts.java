@@ -42,6 +42,110 @@ public final class DartStubContracts {
     };
   }
 
+  /** Structurally verify an already-split single WriteBarrierWrapper function
+   * and return its source object register (e.g. "RDX", "x2"), or null if unproved.
+   */
+  public static String writeBarrierWrapperRegister(Program program, Function function) {
+    if (program == null || function == null) return null;
+    return switch (DartTarget.of(program)) {
+      case X64 -> DartX64Helpers.writeBarrierWrapperRegister(program, function);
+      case ARM64 -> DartArm64Helpers.writeBarrierWrapperRegister(program, function);
+    };
+  }
+
+  /** Apply the proved WriteBarrierWrapper calling convention directly onto a
+   * split wrapper function so all callers inherit its save-all GPR semantics
+   * during Auto-Analysis without needing per-callsite ABI overrides.
+   */
+  public static boolean applyWriteBarrierPrototype(Program program, Function function, String register) {
+    if (program == null || function == null || register == null || register.isBlank()) return false;
+    var target = DartTarget.of(program);
+    String ccName = (target == DartTarget.ARM64 ? "__dart_arm64_barrier_" : "__dart_barrier_") + register;
+    boolean singleInput = target == DartTarget.ARM64 ? "x0".equals(register) : "RAX".equals(register);
+    List<String> params = singleInput ? List.of("value") : List.of("value", "object");
+    return applyFixedPrototype(program, function, ccName, params, VoidDataType.dataType, false);
+  }
+
+  /** Publish proved fixed-ABI calling conventions directly onto runtime stub
+   * functions (AllocateMint, ArrayWriteBarrier, WriteBarrierWrappers,
+   * StackOverflow, Error stubs, and TypeTestingStubs) during Auto-Analysis.
+   */
+  public static int publishStubPrototypes(Program program, String scope,
+      Map<String, Address> rootTargets, Set<Address> typeTestTargets, TaskMonitor monitor)
+      throws CancelledException {
+    var target = DartTarget.of(program);
+    var fm = program.getFunctionManager();
+    var resolved = new HashMap<Address, Role>();
+    var conflicted = new HashSet<Address>();
+    if (typeTestTargets != null) {
+      for (Address addr : typeTestTargets) {
+        monitor.checkCancelled();
+        if (addr != null) resolved.put(addr, Role.TYPE_TEST);
+      }
+    }
+    if (rootTargets != null) {
+      for (var entry : rootTargets.entrySet()) {
+        monitor.checkCancelled();
+        Role role = roleForRoot(entry.getKey());
+        if (role == null || role == Role.STATIC_INIT) continue;
+        Address addr = entry.getValue();
+        if (addr == null) continue;
+        Role prev = resolved.get(addr);
+        if (prev != null && prev != role) conflicted.add(addr);
+        else resolved.put(addr, role);
+      }
+    }
+    int updated = 0;
+    for (var entry : resolved.entrySet()) {
+      monitor.checkCancelled();
+      if (conflicted.contains(entry.getKey())) continue;
+      Function fn = fm.getFunctionAt(entry.getKey());
+      if (fn == null) continue;
+      Fixed spec = fixed(target, entry.getValue());
+      if (applyFixedPrototype(program, fn, spec.name(), spec.parameters(), spec.returnType(), spec.noReturn())) {
+        updated++;
+      }
+    }
+    // Also attach proved __dart_barrier_<REG> contracts to split WriteBarrierWrappers.
+    var runtime = ghidart.listing.DartNamespaces.findNamespace(program, program.getGlobalNamespace(), "Runtime");
+    var scopeNs = ghidart.listing.DartNamespaces.findNamespace(program, runtime, scope);
+    if (scopeNs != null) {
+      for (var sym : program.getSymbolTable().getSymbols(scopeNs)) {
+        monitor.checkCancelled();
+        if (sym.getSymbolType() != ghidra.program.model.symbol.SymbolType.FUNCTION) continue;
+        if (!sym.getName().startsWith("write_barrier_wrapper_")) continue;
+        Function fn = fm.getFunctionAt(sym.getAddress());
+        String reg = writeBarrierWrapperRegister(program, fn);
+        if (reg != null && applyWriteBarrierPrototype(program, fn, reg)) {
+          updated++;
+        }
+      }
+    }
+    return updated;
+  }
+
+  private static boolean applyFixedPrototype(Program program, Function function,
+      String callingConvention, List<String> paramNames, DataType returnType, boolean noReturn) {
+    if (function == null || function.isExternal()) return false;
+    if (!function.getSignatureSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)) return false;
+    if (program.getCompilerSpec().getCallingConvention(callingConvention) == null) return false;
+    try {
+      var params = new java.util.ArrayList<ghidra.program.model.listing.Parameter>(paramNames.size());
+      for (String name : paramNames) {
+        params.add(new ghidra.program.model.listing.ParameterImpl(name, Undefined8DataType.dataType, program));
+      }
+      var ret = new ghidra.program.model.listing.ReturnParameterImpl(returnType, program);
+      function.updateFunction(callingConvention, ret, params,
+          Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true, SourceType.ANALYSIS);
+      if (noReturn && !function.hasNoReturn()) {
+        function.setNoReturn(true);
+      }
+      return true;
+    } catch (ghidra.util.exception.InvalidInputException | ghidra.util.exception.DuplicateNameException e) {
+      return false;
+    }
+  }
+
   enum Role {
     TYPE_TEST, STATIC_INIT, GUARD, GUARD_FPU, RANGE_ERROR, RANGE_ERROR_FPU, MINT, MINT_FPU,
     ARRAY_BARRIER, NULL_ERROR, LATE_INITIALIZATION_ERROR
@@ -147,73 +251,7 @@ public final class DartStubContracts {
           raw = facts.getString(root.getFromAddress());
           if (raw == null || !raw.contains("\"kind\":\"RootReference\"")) continue;
           String role = JsonParser.parseString(raw).getAsJsonObject().get("name").getAsString();
-          var identity = switch (role) {
-            case "stub.InitStaticField", "stub.InitLateStaticField",
-                "stub.InitLateFinalStaticField", "stub.InitSharedLateStaticField",
-                "stub.InitSharedLateFinalStaticField",
-                "object_store.init_static_field_stub",
-                "object_store.init_late_static_field_stub",
-                "object_store.init_late_final_static_field_stub",
-                "object_store.init_shared_late_static_field_stub",
-                "object_store.init_shared_late_final_static_field_stub" ->
-                    Role.STATIC_INIT;
-            case "stub.StackOverflowSharedWithFPURegs",
-                "object_store.stack_overflow_stub_with_fpu_regs_stub" ->
-                    Role.GUARD_FPU;
-            case "stub.StackOverflowSharedWithoutFPURegs",
-                "object_store.stack_overflow_stub_without_fpu_regs_stub" ->
-                    Role.GUARD;
-            // GenerateSharedStub calls these runtime entries with zero arguments
-            // and allow_return=false. Saving FPU state cannot change a successor.
-            case "stub.NullErrorSharedWithFPURegs", "stub.NullErrorSharedWithoutFPURegs",
-                "stub.NullArgErrorSharedWithFPURegs", "stub.NullArgErrorSharedWithoutFPURegs",
-                "stub.NullCastErrorSharedWithFPURegs", "stub.NullCastErrorSharedWithoutFPURegs",
-                "stub.WriteErrorSharedWithFPURegs", "stub.WriteErrorSharedWithoutFPURegs",
-                "stub.FieldAccessErrorSharedWithFPURegs", "stub.FieldAccessErrorSharedWithoutFPURegs",
-                "object_store.null_error_stub_with_fpu_regs_stub",
-                "object_store.null_error_stub_without_fpu_regs_stub",
-                "object_store.null_arg_error_stub_with_fpu_regs_stub",
-                "object_store.null_arg_error_stub_without_fpu_regs_stub",
-                "object_store.null_cast_error_stub_with_fpu_regs_stub",
-                "object_store.null_cast_error_stub_without_fpu_regs_stub",
-                "object_store.write_error_stub_with_fpu_regs_stub",
-                "object_store.write_error_stub_without_fpu_regs_stub",
-                "object_store.field_access_error_stub_with_fpu_regs_stub",
-                "object_store.field_access_error_stub_without_fpu_regs_stub" -> Role.NULL_ERROR;
-            // GenerateLateInitializationError passes the Field to the runtime
-            // and never returns, regardless of the FPU save set.
-            case "stub.LateInitializationErrorSharedWithFPURegs",
-                "stub.LateInitializationErrorSharedWithoutFPURegs",
-                "object_store.late_initialization_error_stub_with_fpu_regs_stub",
-                "object_store.late_initialization_error_stub_without_fpu_regs_stub" ->
-                    Role.LATE_INITIALIZATION_ERROR;
-            case "stub.RangeErrorSharedWithFPURegs",
-                "object_store.range_error_shared_with_fpu_regs_stub",
-                "object_store.range_error_stub_with_fpu_regs_stub" ->
-                    Role.RANGE_ERROR_FPU;
-            case "stub.RangeErrorSharedWithoutFPURegs",
-                "object_store.range_error_shared_without_fpu_regs_stub",
-                "object_store.range_error_stub_without_fpu_regs_stub" ->
-                    Role.RANGE_ERROR;
-            case "stub.ArrayWriteBarrier", "object_store.array_write_barrier_stub" ->
-                    Role.ARRAY_BARRIER;
-            case "stub.AllocateMintSharedWithFPURegs",
-                "object_store.allocate_mint_with_fpu_regs_stub" ->
-                    Role.MINT_FPU;
-            case "stub.AllocateMintSharedWithoutFPURegs",
-                "object_store.allocate_mint_without_fpu_regs_stub" ->
-                    Role.MINT;
-            case "stub.DefaultTypeTest", "stub.DefaultNullableTypeTest",
-                "stub.TopTypeTypeTest", "stub.TypeParameterTypeTest",
-                "stub.NullableTypeParameterTypeTest", "stub.SlowTypeTest",
-                "stub.UnreachableTypeTest",
-                "object_store.default_tts_stub", "object_store.default_nullable_tts_stub",
-                "object_store.top_type_tts_stub", "object_store.type_parameter_tts_stub",
-                "object_store.nullable_type_parameter_tts_stub",
-                "object_store.slow_tts_stub", "object_store.unreachable_tts_stub" ->
-                    Role.TYPE_TEST;
-            default -> null;
-          };
+          var identity = roleForRoot(role);
           if (identity == null) continue;
           if (agreed != null && agreed != identity) conflict = true;
           agreed = identity;
@@ -222,6 +260,77 @@ public final class DartStubContracts {
       if (!conflict && agreed != null) result.put(target, agreed);
     }
     return result;
+  }
+
+  private static Role roleForRoot(String role) {
+    if (role == null) return null;
+    return switch (role) {
+      case "stub.InitStaticField", "stub.InitLateStaticField",
+          "stub.InitLateFinalStaticField", "stub.InitSharedLateStaticField",
+          "stub.InitSharedLateFinalStaticField",
+          "object_store.init_static_field_stub",
+          "object_store.init_late_static_field_stub",
+          "object_store.init_late_final_static_field_stub",
+          "object_store.init_shared_late_static_field_stub",
+          "object_store.init_shared_late_final_static_field_stub" ->
+              Role.STATIC_INIT;
+      case "stub.StackOverflowSharedWithFPURegs",
+          "object_store.stack_overflow_stub_with_fpu_regs_stub" ->
+              Role.GUARD_FPU;
+      case "stub.StackOverflowSharedWithoutFPURegs",
+          "object_store.stack_overflow_stub_without_fpu_regs_stub" ->
+              Role.GUARD;
+      // GenerateSharedStub calls these runtime entries with zero arguments
+      // and allow_return=false. Saving FPU state cannot change a successor.
+      case "stub.NullErrorSharedWithFPURegs", "stub.NullErrorSharedWithoutFPURegs",
+          "stub.NullArgErrorSharedWithFPURegs", "stub.NullArgErrorSharedWithoutFPURegs",
+          "stub.NullCastErrorSharedWithFPURegs", "stub.NullCastErrorSharedWithoutFPURegs",
+          "stub.WriteErrorSharedWithFPURegs", "stub.WriteErrorSharedWithoutFPURegs",
+          "stub.FieldAccessErrorSharedWithFPURegs", "stub.FieldAccessErrorSharedWithoutFPURegs",
+          "object_store.null_error_stub_with_fpu_regs_stub",
+          "object_store.null_error_stub_without_fpu_regs_stub",
+          "object_store.null_arg_error_stub_with_fpu_regs_stub",
+          "object_store.null_arg_error_stub_without_fpu_regs_stub",
+          "object_store.null_cast_error_stub_with_fpu_regs_stub",
+          "object_store.null_cast_error_stub_without_fpu_regs_stub",
+          "object_store.write_error_stub_with_fpu_regs_stub",
+          "object_store.write_error_stub_without_fpu_regs_stub",
+          "object_store.field_access_error_stub_with_fpu_regs_stub",
+          "object_store.field_access_error_stub_without_fpu_regs_stub" -> Role.NULL_ERROR;
+      // GenerateLateInitializationError passes the Field to the runtime
+      // and never returns, regardless of the FPU save set.
+      case "stub.LateInitializationErrorSharedWithFPURegs",
+          "stub.LateInitializationErrorSharedWithoutFPURegs",
+          "object_store.late_initialization_error_stub_with_fpu_regs_stub",
+          "object_store.late_initialization_error_stub_without_fpu_regs_stub" ->
+              Role.LATE_INITIALIZATION_ERROR;
+      case "stub.RangeErrorSharedWithFPURegs",
+          "object_store.range_error_shared_with_fpu_regs_stub",
+          "object_store.range_error_stub_with_fpu_regs_stub" ->
+              Role.RANGE_ERROR_FPU;
+      case "stub.RangeErrorSharedWithoutFPURegs",
+          "object_store.range_error_shared_without_fpu_regs_stub",
+          "object_store.range_error_stub_without_fpu_regs_stub" ->
+              Role.RANGE_ERROR;
+      case "stub.ArrayWriteBarrier", "object_store.array_write_barrier_stub" ->
+              Role.ARRAY_BARRIER;
+      case "stub.AllocateMintSharedWithFPURegs",
+          "object_store.allocate_mint_with_fpu_regs_stub" ->
+              Role.MINT_FPU;
+      case "stub.AllocateMintSharedWithoutFPURegs",
+          "object_store.allocate_mint_without_fpu_regs_stub" ->
+              Role.MINT;
+      case "stub.DefaultTypeTest", "stub.DefaultNullableTypeTest",
+          "stub.TopTypeTypeTest", "stub.TypeParameterTypeTest",
+          "stub.NullableTypeParameterTypeTest", "stub.SlowTypeTest",
+          "stub.UnreachableTypeTest",
+          "object_store.default_tts_stub", "object_store.default_nullable_tts_stub",
+          "object_store.top_type_tts_stub", "object_store.type_parameter_tts_stub",
+          "object_store.nullable_type_parameter_tts_stub",
+          "object_store.slow_tts_stub", "object_store.unreachable_tts_stub" ->
+              Role.TYPE_TEST;
+      default -> null;
+    };
   }
 
   // ObjectStore and StubCode can both own these entry points. The SDK

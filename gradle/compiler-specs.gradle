@@ -51,12 +51,13 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
             barrier: ['RAX', 'RDX', 'R13'])
         // GenerateWriteBarrierWrappersStub preserves every GPR (including RDX)
         // and XMM0..14; only TMP (R11) and FpuTMP (XMM15) are scratch.
-        ['RBX', 'RCX', 'RDX', 'RSI', 'RDI', 'R8', 'R9', 'R10', 'R12', 'R13'].each { obj ->
+        ['RAX', 'RBX', 'RCX', 'RDX', 'RSI', 'RDI', 'R8', 'R9', 'R10', 'R12', 'R13'].each { obj ->
             def model = x64.prototype.find { it.@name == '__dart_stack_check' }.clone()
             model.@name = '__dart_barrier_' + obj
             def stack = model.input[0].pentry[0]
             model.input[0].remove(stack)
-            ['RAX', obj].each { r ->
+            def inputs = obj == 'RAX' ? ['RAX'] : ['RAX', obj]
+            inputs.each { r ->
                 model.input[0].appendNode('pentry', [minsize: 1, maxsize: 8]).appendNode('register', [name: r])
             }
             model.input[0].append(stack)
@@ -99,6 +100,25 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
             cpu: (0..30).collect { 'x' + it } + ['sp'], fp: (0..31).collect { 'q' + it },
             scratch: ['x16', 'x17'], field: 'x9', mint: ['x0', 'x1'], range: ['x0', 'x1'],
             barrier: ['x0', 'x1', 'x25'])
+        // ARM64 WriteBarrierWrappersStub preserves all GPRs except TMP/TMP2 (x16, x17)
+        // and q0..q30; only FpuTMP (q31) is scratch.
+        ((0..14).collect { 'x' + it } + (19..25).collect { 'x' + it } + ['x28']).each { obj ->
+            def model = arm.prototype.find { it.@name == '__dart_arm64_stack_check' }.clone()
+            model.@name = '__dart_arm64_barrier_' + obj
+            def stack = model.input[0].pentry[0]
+            model.input[0].remove(stack)
+            def inputs = obj == 'x0' ? ['x0'] : ['x0', obj]
+            inputs.each { r ->
+                model.input[0].appendNode('pentry', [minsize: 1, maxsize: 8]).appendNode('register', [name: r])
+            }
+            model.input[0].append(stack)
+            def q31 = model.unaffected.register.find { it.@name == 'q31' }
+            if (q31 != null) {
+                model.unaffected[0].remove(q31)
+                model.killedbycall[0].append(q31)
+            }
+            arm.append(model)
+        }
         write('AARCH64dart-managed', arm)
         arm.global[0].appendNode('register', [name: 'x23'])
         def managed = arm.default_proto.prototype[0]

@@ -80,6 +80,17 @@ public final class DartSnapshotAnalyzer {
     }
   }
 
+  private static Supplier<List<String>> memoizeEngineStubs(Program program, String snapshotHash) {
+    var cached = new java.util.concurrent.atomic.AtomicReference<List<String>>();
+    return () -> {
+      var existing = cached.get();
+      if (existing != null) return existing;
+      var read = DartEngineStubs.read(program.getExecutablePath(), snapshotHash, DartTarget.of(program));
+      cached.set(read);
+      return read;
+    };
+  }
+
   /** Only complete, unambiguous scopes may survive another scope's rejection. */
   private record Recovery(List<Snapshot> snapshots, String failure) {}
 
@@ -376,8 +387,7 @@ public final class DartSnapshotAnalyzer {
       Address data = symbol(program, "kDartVmSnapshotData");
       if (data == null) throw rejected; // Merged snapshots have no independent prefix.
       var envelope = DartSnapshotHeader.inspect(clusteredBytes(program, data), 0, true);
-      Supplier<List<String>> stubs = () -> DartEngineStubs.read(
-          program.getExecutablePath(), envelope.snapshotHash, DartTarget.of(program));
+      Supplier<List<String>> stubs = memoizeEngineStubs(program, envelope.snapshotHash);
       Snapshot selected = null;
       String meaning = null;
       for (var profile : DartVersionProfile.candidates(envelope)) {
@@ -429,8 +439,7 @@ public final class DartSnapshotAnalyzer {
     if (data == null) data = symbol(program, "kDartSnapshotData");
     if (data == null) return List.of();
     var envelope = DartSnapshotHeader.inspect(clusteredBytes(program, data), 0, false);
-    Supplier<List<String>> stubs = () -> DartEngineStubs.read(
-        program.getExecutablePath(), envelope.snapshotHash, DartTarget.of(program));
+    Supplier<List<String>> stubs = memoizeEngineStubs(program, envelope.snapshotHash);
     List<Snapshot> selected = null;
     String interpretation = null;
     var failures = new ArrayList<String>();
@@ -1087,7 +1096,7 @@ public final class DartSnapshotAnalyzer {
     }, monitor, log);
     complete &= enhance(program, OWNER + "." + snapshot.scope() + ".poolFacts", 1,
         "PP slot facts", () -> publishPoolFacts(program, snapshot, anchor, monitor), monitor, log);
-    complete &= enhance(program, option, 12, "symbol hierarchy", () -> {
+    complete &= enhance(program, option, 13, "symbol hierarchy", () -> {
       DartSnapshotSymbols.publish(program, snapshot, anchor, monitor, log);
     }, monitor, log);
     String typeOption = OWNER + "." + snapshot.scope() + ".classTypes";

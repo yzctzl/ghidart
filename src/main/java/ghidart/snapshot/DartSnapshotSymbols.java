@@ -138,8 +138,11 @@ final class DartSnapshotSymbols {
           : ghidra.program.model.symbol.SymbolUtilities.replaceInvalidChars(pretty, true);
       boolean legacyDropped = "Mint".equals(objects.ownerKindByCodeSlot.get(code.clusterIndex))
           && old.matches(".*_mint_0x[0-9a-f]+");
+      boolean legacyNumberedStub = "Stub".equals(objects.ownerKindByCodeSlot.get(code.clusterIndex))
+          && old.matches("stub\\[[0-9]+\\]");
       if (!old.equals(generated) && !old.equals(clean(pretty)) && !old.equals(legacyPretty)
-          && !legacyDropped && !(old.equals(name) && function.getParentNamespace().equals(parent))) continue;
+          && !legacyDropped && !legacyNumberedStub
+          && !(old.equals(name) && function.getParentNamespace().equals(parent))) continue;
       function.setParentNamespace(parent);
       function.setName(name, SourceType.ANALYSIS);
       scopedFunctions.add(function.getEntryPoint());
@@ -192,6 +195,9 @@ final class DartSnapshotSymbols {
         monitor.checkCancelled();
         splitWriteBarrierWrappers(wbTarget, runtimeScope);
       }
+    }
+    if (!"vm".equals(snapshot.scope())) {
+      matchVmStubCopies();
     }
     // Merged Code clusters serialize these helper identities explicitly. The
     // older VM root tail does not, so no cross-version stub ordinal is guessed.
@@ -486,6 +492,83 @@ final class DartSnapshotSymbols {
         comment(w.entry(), "Dart WriteBarrierWrapper for " + w.register()
             + " (calls THR+0x" + Long.toHexString(w.threadOffset()) + ")");
       }
+    }
+  }
+
+  /** Name unowned, unrooted isolate stubs (such as SuspendState trampolines)
+   * when their exact instruction bytes uniquely match a named Runtime::vm stub
+   * in the same program. Never guesses across ambiguous byte matches.
+   */
+  private void matchVmStubCopies() throws CancelledException, InvalidInputException,
+      DuplicateNameException, CircularDependencyException {
+    Namespace runtime = program.getSymbolTable().getNamespace("Runtime", root);
+    Namespace vmScope = runtime == null ? null : program.getSymbolTable().getNamespace("vm", runtime);
+    if (vmScope == null) return;
+    var vmByBytes = new HashMap<java.nio.ByteBuffer, String>();
+    var symTab = program.getSymbolTable();
+    for (var sym : symTab.getSymbols(vmScope)) {
+      monitor.checkCancelled();
+      if (sym.getSymbolType() != ghidra.program.model.symbol.SymbolType.FUNCTION) continue;
+      if (sym.getSource() != SourceType.ANALYSIS || !sym.getName().startsWith("Stub_")) continue;
+      var fn = program.getFunctionManager().getFunctionAt(sym.getAddress());
+      if (fn == null) continue;
+      // Reject payloads shared by multiple distinct VM stub names.
+      int stubAliases = 0;
+      for (var atAddr : symTab.getSymbols(fn.getEntryPoint())) {
+        if (atAddr.getParentNamespace().equals(vmScope) && atAddr.getName().startsWith("Stub_")) {
+          stubAliases++;
+        }
+      }
+      byte[] bytes = stubSpanBytes(fn);
+      if (bytes == null) continue;
+      var key = java.nio.ByteBuffer.wrap(bytes);
+      if (stubAliases != 1) vmByBytes.put(key, "");
+      else vmByBytes.merge(key, sym.getName(), (a, b) -> "");
+    }
+    if (vmByBytes.isEmpty()) return;
+    Namespace unresolvedScope = namespace(namespace(root, "Unresolved", false), snapshot.scope(), false);
+    var matches = new java.util.LinkedHashMap<ghidra.program.model.listing.Function, String>();
+    var nameCounts = new HashMap<String, Integer>();
+    for (var code : objects.codes) {
+      monitor.checkCancelled();
+      if (code.ownerRef > 1 || !"Null".equals(objects.ownerKindByCodeSlot.get(code.clusterIndex))) continue;
+      var fn = snapshot.codeTarget(code).map(program.getFunctionManager()::getFunctionAt).orElse(null);
+      if (fn == null || fn.getSymbol().getSource() != SourceType.ANALYSIS) continue;
+      if (!fn.getParentNamespace().equals(unresolvedScope)) continue;
+      String generated = "dart_" + Long.toUnsignedString(fn.getEntryPoint().subtract(program.getImageBase()), 16);
+      if (!fn.getName().equals(generated)) continue;
+      byte[] bytes = stubSpanBytes(fn);
+      if (bytes == null) continue;
+      String stubName = vmByBytes.get(java.nio.ByteBuffer.wrap(bytes));
+      if (stubName == null || stubName.isEmpty()) continue;
+      matches.put(fn, stubName);
+      nameCounts.merge(stubName, 1, Integer::sum);
+    }
+    if (matches.isEmpty()) return;
+    Namespace runtimeScope = namespace(namespace(root, "Runtime", false), snapshot.scope(), false);
+    for (var entry : matches.entrySet()) {
+      if (nameCounts.get(entry.getValue()) != 1) continue;
+      var fn = entry.getKey();
+      fn.setParentNamespace(runtimeScope);
+      fn.setName(entry.getValue(), SourceType.ANALYSIS);
+    }
+  }
+
+  private byte[] stubSpanBytes(ghidra.program.model.listing.Function fn) {
+    var body = fn.getBody();
+    if (body == null || body.isEmpty() || !fn.getEntryPoint().equals(body.getMinAddress())) return null;
+    long len = body.getMaxAddress().subtract(body.getMinAddress()) + 1;
+    if (len <= 0 || len > 16384) return null;
+    var span = new ghidra.program.model.address.AddressSet(body.getMinAddress(), body.getMaxAddress());
+    for (var it = program.getFunctionManager().getFunctionsOverlapping(span); it.hasNext();) {
+      if (!it.next().equals(fn)) return null;
+    }
+    byte[] bytes = new byte[(int) len];
+    try {
+      if (program.getMemory().getBytes(body.getMinAddress(), bytes) != bytes.length) return null;
+      return bytes;
+    } catch (ghidra.program.model.mem.MemoryAccessException e) {
+      return null;
     }
   }
 

@@ -46,8 +46,14 @@ public class VerifyDartStartup extends GhidraScript {
           .get("kind").getAsString())) throw new AssertionError("invalid Code for " + role);
       String name = "Stub_" + role.substring(5);
       if (DartObjectGraph.from(currentProgram, code).stream().anyMatch(link -> {
-        var f = currentProgram.getFunctionManager().getFunctionAt(link.getToAddress());
-        return f != null && f.getName().equals(name);
+        var addr = link.getToAddress();
+        var f = currentProgram.getFunctionManager().getFunctionAt(addr);
+        if (f == null) return false;
+        if (f.getName().equals(name)) return true;
+        for (var sym : currentProgram.getSymbolTable().getSymbols(addr)) {
+          if (sym.getName().equals(name)) return true;
+        }
+        return false;
       })) functions++;
       else if (DartObjectGraph.from(currentProgram, code).stream().anyMatch(link -> {
         var f = currentProgram.getFunctionManager().getFunctionAt(link.getToAddress());

@@ -31,7 +31,16 @@ public class EngineRootsTest {
       }
       var profile = DartVersionProfile.forVersion(vm ? "3.11.5" : "3.13.3");
       var original = DartClusterParser.parseSnapshot(data, DartSnapshotHeader.parse(data, 0, profile, vm),
-          profile, null, () -> false, () -> { throw new AssertionError("unnecessary engine read"); });
+          profile, null, () -> false,
+          vm ? List::of : () -> { throw new AssertionError("unnecessary engine read"); });
+      if (vm) {
+        var named = parse(data, true, profile, names).roots.references();
+        var indexed = original.roots.references();
+        for (int i = 0; i < names.size(); i++) {
+          if (!indexed.get("stub[" + i + "]").equals(named.get("stub." + names.get(i))))
+            throw new AssertionError("unshifted VM stub mismatch at " + i);
+        }
+      }
       var refs = original.roots.references();
       // Remove or duplicate a serialized predefined symbol. Preserve the image
       // alignment and every following reference, including the character suffix.

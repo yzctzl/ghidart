@@ -1422,7 +1422,12 @@ public final class DartClusterParser {
         stubs.add(ref);
       }
       if (!seen.equals(codeRefs)) throw new IOException("VM stub roots omit local Code objects");
-      bindStubs(refs, stubs, shiftedStubs);
+      var vmStubs = shiftedStubs;
+      if (vmStubs.isEmpty() && engineStubs != null) {
+        var candidate = engineStubs.get();
+        if (candidate.size() == stubs.size()) vmStubs = candidate;
+      }
+      bindStubs(refs, stubs, vmStubs);
     }
     // These identities are created by Object::InitOnce, not serialized clusters.
     // The SDK prefix is data shared by layout families. Do not infer bool/null

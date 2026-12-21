@@ -54,6 +54,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
       verifyTarget();
       verifyFallback();
       verifySuspendCalls();
+      verifyThrowExit();
       var target = fn(0x1800, "real_target", "mov x0,x1", "ret");
       target.setReturn(ghidra.program.model.data.Undefined8DataType.dataType,
           new ghidra.program.model.listing.VariableStorage(p, p.getRegister("x0")),
@@ -233,6 +234,20 @@ public class VerifyDartTaskFlow extends GhidraScript {
       p.endTransaction(tx, false);
       p.release(this);
     }
+  }
+
+  private void verifyThrowExit() throws Exception {
+    var fail = fn(0x3400, "throw_error", "brk #0");
+    fail.setNoReturn(true);
+    var result = fn(0x3440, "make_object", "mov x0,x1", "ret");
+    result.setReturnType(ghidra.program.model.data.LongLongDataType.dataType, SourceType.USER_DEFINED);
+    var wrapper = fn(0x3480, "forward_or_throw", "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "cbz x1,0x3498", "bl 0x3440", "ldp x29,x30,[x15],#16", "ret", "bl 0x3400");
+    var log = new MessageLog();
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p,
+        new AddressSet(wrapper.getEntryPoint()), monitor, log), log.toString());
+    require(wrapper.getReturn().getVariableStorage().equals(ghidart.target.DartTarget.wordResult(p)),
+        "throw exit erased a forwarded result");
   }
 
   // GenerateAwaitStub and GenerateAwaitWithTypeCheckStub both save the

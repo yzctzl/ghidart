@@ -334,6 +334,9 @@ public final class DartAbiAnalyzer {
           pending.add(target);
         }
       } else if (flow.isTerminal()) {
+        // A throw path has no result to merge with ordinary returns. A tail
+        // call marked CALL_RETURN, however, may still return to our caller.
+        if (flow.isCall() && contracts.noReturn(function, instruction)) continue;
         return null;
       }
       if (instruction.getFallThrough() != null) {
@@ -507,6 +510,14 @@ public final class DartAbiAnalyzer {
       return DartRuntimeCalls.callSignature(program, caller, call.getAddress());
     }
 
+    boolean noReturn(Function caller, Instruction call) {
+      var signature = override(caller, call);
+      if (signature != null) return signature.hasNoReturn();
+      var flows = call.getFlows();
+      var target = flows.length == 1 ? program.getFunctionManager().getFunctionAt(flows[0]) : null;
+      return target != null && target.hasNoReturn();
+    }
+
     AddressSetView body(Function function) throws CancelledException {
       Address entry = function.getEntryPoint();
       AddressSetView body = bodies.get(entry);
@@ -565,6 +576,11 @@ public final class DartAbiAnalyzer {
         for (var it = high.getPcodeOps(); it.hasNext();) {
           var op = it.next();
           if (op.getOpcode() != PcodeOp.RETURN) continue;
+          // Ghidra emits an artificial RETURN after a non-returning call.
+          if (op.getNumInputs() == 1) {
+            var end = program.getListing().getInstructionAt(op.getSeqnum().getTarget());
+            if (end != null && end.getFlowType().isCall() && noReturn(function, end)) continue;
+          }
           returns++;
           if (op.getNumInputs() != 2 || !forwarded(op.getInput(1), high,
               java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()),

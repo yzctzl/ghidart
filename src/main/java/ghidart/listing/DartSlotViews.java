@@ -252,6 +252,20 @@ public final class DartSlotViews {
     }
   }
 
+  /** Attach a DATA reference on operand 0 of a Data anchor (e.g. a PP dart_slot)
+   * so double-clicking its value column in Listing navigates directly to {@code to}.
+   * Migrates any legacy mnemonic (-1) analysis reference to the same target.
+   */
+  public static void operandDataReference(Program program, Address from, Address to) {
+    var references = program.getReferenceManager();
+    if (references.getReference(from, to, 0) != null) return;
+    var legacy = references.getReference(from, to, -1);
+    if (legacy != null && legacy.getSource() == SourceType.ANALYSIS) {
+      references.delete(legacy);
+    }
+    references.addMemoryReference(from, to, RefType.DATA, SourceType.ANALYSIS, 0);
+  }
+
   public static List<String> at(Program program, Address address) {
     var lines = new java.util.LinkedHashSet<String>();
     String own = summary(program, address);
@@ -430,7 +444,14 @@ public final class DartSlotViews {
   private static final List<String> PROVED_THREAD_ROLES = List.of(
       "stack_limit", "write_barrier_mask", "heap_base", "dispatch_table",
       "field_table_values", "shared_field_table_values", "null_object", "sentinel",
-      "top", "end", "stack_overflow_stub", "stack_overflow_stub_alt", "write_barrier_entry");
+      "top", "end", "stack_overflow_stub", "stack_overflow_stub_alt",
+      "write_barrier_entry", "array_write_barrier_entry",
+      "write_barrier_wrapper_RAX", "write_barrier_wrapper_RBX",
+      "write_barrier_wrapper_RCX", "write_barrier_wrapper_RDX",
+      "write_barrier_wrapper_RSI", "write_barrier_wrapper_RDI",
+      "write_barrier_wrapper_R8", "write_barrier_wrapper_R9",
+      "write_barrier_wrapper_R10", "write_barrier_wrapper_R12",
+      "write_barrier_wrapper_R13");
 
   /** Publish a sparse /Dart/DartThread structure containing ONLY uniquely proved
    * THR roles from DartSlots_THR. Unproved offsets remain undefined padding.
@@ -452,12 +473,13 @@ public final class DartSlotViews {
     if (tagged == null || tagged.getLength() != 8) {
       tagged = ghidra.program.model.data.UnsignedLongLongDataType.dataType;
     }
+    var target = ghidart.target.DartTarget.of(program);
     var voidFn = new ghidra.program.model.data.FunctionDefinitionDataType(category, "dart_void_fn", dtm);
     voidFn.setReturnType(ghidra.program.model.data.VoidDataType.dataType);
     var resolvedVoidFn = dtm.addDataType(voidFn, ghidra.program.model.data.DataTypeConflictHandler.REPLACE_HANDLER);
     var guardFn = new ghidra.program.model.data.FunctionDefinitionDataType(category, "dart_stack_check_fn", dtm);
     guardFn.setReturnType(ghidra.program.model.data.VoidDataType.dataType);
-    String guardCc = ghidart.target.DartTarget.of(program) == ghidart.target.DartTarget.ARM64
+    String guardCc = target == ghidart.target.DartTarget.ARM64
         ? "__dart_arm64_guard" : "__dart_guard";
     if (program.getCompilerSpec().getCallingConvention(guardCc) != null) {
       try {
@@ -467,6 +489,7 @@ public final class DartSlotViews {
     }
     var resolvedGuardFn = dtm.addDataType(guardFn, ghidra.program.model.data.DataTypeConflictHandler.REPLACE_HANDLER);
     var dispatchPtr = dispatchTablePointerType(program);
+    var staticTables = publishStaticFieldTables(program, category, tagged);
 
     int size = (int) Math.min(Math.max(0L, observedLength), 0x40000L);
     for (var entry : proved.entrySet()) {
@@ -479,23 +502,207 @@ public final class DartSlotViews {
     for (var entry : proved.entrySet()) {
       String role = entry.getKey();
       int off = entry.getValue().intValue();
-      ghidra.program.model.data.DataType fieldType = switch (role) {
-        case "stack_limit", "top", "end" -> ghidra.program.model.data.PointerDataType.dataType;
-        case "write_barrier_mask" -> ghidra.program.model.data.UnsignedIntegerDataType.dataType;
-        case "heap_base" -> ghidra.program.model.data.UnsignedLongLongDataType.dataType;
-        case "dispatch_table" -> dispatchPtr;
-        case "field_table_values", "shared_field_table_values" ->
-            new ghidra.program.model.data.PointerDataType(tagged, dtm);
-        case "null_object", "sentinel" -> tagged;
-        case "stack_overflow_stub", "stack_overflow_stub_alt" ->
-            new ghidra.program.model.data.PointerDataType(resolvedGuardFn, dtm);
-        case "write_barrier_entry" ->
-            new ghidra.program.model.data.PointerDataType(resolvedVoidFn, dtm);
-        default -> ghidra.program.model.data.UnsignedLongLongDataType.dataType;
-      };
+      ghidra.program.model.data.DataType fieldType;
+      if (role.startsWith("write_barrier_wrapper_")) {
+        String reg = role.substring("write_barrier_wrapper_".length());
+        String cc = (target == ghidart.target.DartTarget.ARM64 ? "__dart_arm64_barrier_" : "__dart_barrier_") + reg;
+        List<String> params = "RAX".equals(reg) || "x0".equals(reg) ? List.of("value") : List.of("value", "object");
+        fieldType = barrierFnPointerType(program, category, dtm, "dart_barrier_" + reg + "_fn", cc, params, resolvedVoidFn);
+      } else {
+        fieldType = switch (role) {
+          case "stack_limit", "top", "end" -> ghidra.program.model.data.PointerDataType.dataType;
+          case "write_barrier_mask" -> ghidra.program.model.data.UnsignedIntegerDataType.dataType;
+          case "heap_base" -> ghidra.program.model.data.UnsignedLongLongDataType.dataType;
+          case "dispatch_table" -> dispatchPtr;
+          case "field_table_values" -> staticTables.normal() != null
+              ? staticTables.normal() : new ghidra.program.model.data.PointerDataType(tagged, dtm);
+          case "shared_field_table_values" -> staticTables.shared() != null
+              ? staticTables.shared() : new ghidra.program.model.data.PointerDataType(tagged, dtm);
+          case "null_object", "sentinel" -> tagged;
+          case "stack_overflow_stub", "stack_overflow_stub_alt" ->
+              new ghidra.program.model.data.PointerDataType(resolvedGuardFn, dtm);
+          case "write_barrier_entry" -> target == ghidart.target.DartTarget.X64
+              ? barrierFnPointerType(program, category, dtm, "dart_write_barrier_fn",
+                  "__dart_barrier_RDX", List.of("value", "object"), resolvedVoidFn)
+              : new ghidra.program.model.data.PointerDataType(resolvedVoidFn, dtm);
+          case "array_write_barrier_entry" -> barrierFnPointerType(program, category, dtm,
+              "dart_array_write_barrier_fn",
+              target == ghidart.target.DartTarget.ARM64 ? "__dart_arm64_array_barrier" : "__dart_array_barrier",
+              List.of("value", "object", "slot"), resolvedVoidFn);
+          default -> ghidra.program.model.data.UnsignedLongLongDataType.dataType;
+        };
+      }
       struct.replaceAtOffset(off, fieldType, fieldType.getLength(), role, "Structurally proved THR role");
     }
     dtm.addDataType(struct, ghidra.program.model.data.DataTypeConflictHandler.REPLACE_HANDLER);
+  }
+
+  private static ghidra.program.model.data.DataType barrierFnPointerType(Program program,
+      ghidra.program.model.data.CategoryPath category, ghidra.program.model.data.DataTypeManager dtm,
+      String typeName, String ccName, List<String> paramNames,
+      ghidra.program.model.data.DataType fallbackVoidFn) {
+    if (program.getCompilerSpec().getCallingConvention(ccName) == null) {
+      return new ghidra.program.model.data.PointerDataType(fallbackVoidFn, dtm);
+    }
+    var fn = new ghidra.program.model.data.FunctionDefinitionDataType(category, typeName, dtm);
+    fn.setReturnType(ghidra.program.model.data.VoidDataType.dataType);
+    var args = new ghidra.program.model.data.ParameterDefinition[paramNames.size()];
+    for (int i = 0; i < paramNames.size(); i++) {
+      args[i] = new ghidra.program.model.data.ParameterDefinitionImpl(
+          paramNames.get(i), ghidra.program.model.data.Undefined8DataType.dataType, null);
+    }
+    fn.setArguments(args);
+    try {
+      fn.setCallingConvention(ccName);
+    } catch (ghidra.util.exception.InvalidInputException ignored) {
+      return new ghidra.program.model.data.PointerDataType(fallbackVoidFn, dtm);
+    }
+    var resolved = dtm.addDataType(fn, ghidra.program.model.data.DataTypeConflictHandler.REPLACE_HANDLER);
+    return new ghidra.program.model.data.PointerDataType(resolved, dtm);
+  }
+
+  private record StaticFieldTables(ghidra.program.model.data.DataType normal,
+      ghidra.program.model.data.DataType shared) {}
+
+  private record StaticFieldEntry(String memberName, String comment) {}
+
+  /** Build /Dart/DartStaticFieldTable and /Dart/DartSharedStaticFieldTable
+   * structures from persisted L2 static Field facts so F5 renders
+   * {@code THR->field_table_values->Owner_fieldName} instead of raw index offsets.
+   */
+  private static StaticFieldTables publishStaticFieldTables(Program program,
+      ghidra.program.model.data.CategoryPath category, ghidra.program.model.data.DataType tagged) {
+    var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    if (facts == null) return new StaticFieldTables(null, null);
+    var names = program.getUsrPropertyManager().getStringPropertyMap("ghidart.objects.names");
+    var normalFields = new java.util.TreeMap<Integer, StaticFieldEntry>();
+    var sharedFields = new java.util.TreeMap<Integer, StaticFieldEntry>();
+    final int maxAllowedId = 65535;
+    var iter = facts.getPropertyIterator();
+    while (iter.hasNext()) {
+      Address addr = iter.next();
+      String raw = facts.getString(addr);
+      if (raw == null || !raw.contains("\"isStatic\":true")) continue;
+      com.google.gson.JsonObject obj;
+      try {
+        obj = com.google.gson.JsonParser.parseString(raw).getAsJsonObject();
+      } catch (RuntimeException e) {
+        continue;
+      }
+      if (!obj.has("storage") || !obj.get("storage").isJsonObject()) continue;
+      var st = obj.getAsJsonObject("storage");
+      if (!st.has("isStatic") || !st.get("isStatic").getAsBoolean()) continue;
+      if (!st.has("offsetOrId") || !st.get("offsetOrId").isJsonPrimitive()) continue;
+      long idLong = st.get("offsetOrId").getAsLong();
+      if (idLong < 0 || idLong > maxAllowedId) continue;
+      int id = (int) idLong;
+      boolean shared = st.has("shared") && st.get("shared").getAsBoolean();
+
+      String rawFieldName = names == null ? null : names.getString(addr);
+      if (rawFieldName != null && rawFieldName.startsWith("Field ")) {
+        rawFieldName = rawFieldName.substring(6);
+      }
+      if (rawFieldName == null || rawFieldName.isBlank()) rawFieldName = "static_" + id;
+      String cleanField = stripPrivateKey(rawFieldName);
+
+      String fullOwner = null;
+      String shortOwner = "";
+      int ownerRef = -1;
+      if (obj.has("object") && obj.get("object").isJsonObject()) {
+        var o = obj.getAsJsonObject("object");
+        if (o.has("ownerRefId")) ownerRef = o.get("ownerRefId").getAsInt();
+      }
+      if (ownerRef <= 0 && obj.has("declaration") && obj.get("declaration").isJsonObject()) {
+        var d = obj.getAsJsonObject("declaration");
+        if (d.has("ownerRefId")) ownerRef = d.get("ownerRefId").getAsInt();
+      }
+      if (ownerRef > 0 && names != null) {
+        var block = program.getMemory().getBlock(addr);
+        if (block != null) {
+          Address ownerAddr = block.getStart().add((long) ownerRef * 8L);
+          String rawOwner = names.getString(ownerAddr);
+          if (rawOwner != null) {
+            if (rawOwner.startsWith("Class ")) {
+              fullOwner = rawOwner.substring(6);
+              shortOwner = stripPrivateKey(trailingSegment(fullOwner));
+            } else if (rawOwner.startsWith("Library ")) {
+              fullOwner = rawOwner.substring(8);
+              String seg = trailingSegment(fullOwner);
+              if (seg.endsWith(".dart")) seg = seg.substring(0, seg.length() - 5);
+              shortOwner = stripPrivateKey(seg);
+            }
+          }
+        }
+      }
+
+      String memberBase = shortOwner.isEmpty() ? cleanField : shortOwner + "_" + cleanField;
+      String member = sanitizeStructMember(memberBase, id);
+      String comment = (fullOwner != null ? fullOwner + "." : "") + rawFieldName
+          + " [" + (shared ? "shared static #" : "static #") + id + "]";
+      var targetMap = shared ? sharedFields : normalFields;
+      // Prefer isolate-scope definitions over earlier vm-scope records if both exist.
+      targetMap.put(id, new StaticFieldEntry(member, comment));
+    }
+    var dtm = program.getDataTypeManager();
+    var normalPtr = buildStaticFieldTableStruct(dtm, category, "DartStaticFieldTable", tagged, normalFields);
+    var sharedPtr = buildStaticFieldTableStruct(dtm, category, "DartSharedStaticFieldTable", tagged, sharedFields);
+    return new StaticFieldTables(normalPtr, sharedPtr);
+  }
+
+  private static ghidra.program.model.data.DataType buildStaticFieldTableStruct(
+      ghidra.program.model.data.DataTypeManager dtm,
+      ghidra.program.model.data.CategoryPath category,
+      String structName,
+      ghidra.program.model.data.DataType tagged,
+      java.util.TreeMap<Integer, StaticFieldEntry> entries) {
+    if (entries.isEmpty()) return null;
+    int maxId = entries.lastKey();
+    int structSize = (maxId + 1) * 8;
+    var struct = new ghidra.program.model.data.StructureDataType(category, structName, structSize, dtm);
+    struct.setDescription("Dart L2 static field table (" + entries.size() + " named static fields; slot offset = id * 8).");
+    var usedNames = new java.util.HashSet<String>();
+    for (var entry : entries.entrySet()) {
+      int id = entry.getKey();
+      String name = entry.getValue().memberName();
+      if (!usedNames.add(name)) {
+        name = name + "_" + id;
+        usedNames.add(name);
+      }
+      struct.replaceAtOffset(id * 8, tagged, 8, name, entry.getValue().comment());
+    }
+    if (maxId <= 8192) {
+      for (int id = 0; id <= maxId; id++) {
+        if (entries.containsKey(id)) continue;
+        String placeholder = "slot_" + id;
+        while (!usedNames.add(placeholder)) placeholder = "_" + placeholder;
+        struct.replaceAtOffset(id * 8, tagged, 8, placeholder, "Unnamed static field slot #" + id);
+      }
+    }
+    var resolved = dtm.addDataType(struct, ghidra.program.model.data.DataTypeConflictHandler.REPLACE_HANDLER);
+    return new ghidra.program.model.data.PointerDataType(resolved, dtm);
+  }
+
+  private static String trailingSegment(String qualified) {
+    if (qualified == null || qualified.isEmpty()) return "";
+    int sep = qualified.lastIndexOf("::");
+    return sep >= 0 ? qualified.substring(sep + 2) : qualified;
+  }
+
+  private static String stripPrivateKey(String name) {
+    return name == null ? "" : name.replaceAll("@[0-9]{4,}", "");
+  }
+
+  private static String sanitizeStructMember(String raw, int id) {
+    if (raw == null || raw.isEmpty()) return "static_" + id;
+    var sb = new StringBuilder(raw.length());
+    for (int i = 0; i < raw.length(); i++) {
+      char c = raw.charAt(i);
+      if (Character.isLetterOrDigit(c) || c == '_') sb.append(c);
+      else sb.append('_');
+    }
+    String clean = sb.toString();
+    if (clean.isEmpty() || Character.isDigit(clean.charAt(0))) clean = "f_" + clean;
+    return clean.length() <= 80 ? clean : clean.substring(0, 80);
   }
 
   /** Return DartThread* when /Dart/DartThread has at least one proved field. */
@@ -632,7 +839,7 @@ public final class DartSlotViews {
         slot(program, target, owners.get(entry.poolRef), slotName,
             description == null ? entry.kind.toString() : description, SourceType.ANALYSIS);
         if (info != null && info.stable() && info.fileTarget() != null) {
-          dataReference(program, target, info.fileTarget());
+          operandDataReference(program, target, info.fileTarget());
         }
         monitor.increment();
       }

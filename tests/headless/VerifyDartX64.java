@@ -107,6 +107,7 @@ public class VerifyDartX64 extends GhidraScript {
     autoStubPrototypes();
     namespaceMigration();
     poolConstantLifting();
+    poolClassNavigationAndStaticFields();
     println("X64_PASS managed ABI, bounded CFG, PP literals, stack checks and SDK helper roles");
   }
 
@@ -502,6 +503,92 @@ public class VerifyDartX64 extends GhidraScript {
         "MOV PP Field did not lift: " + cmpC);
     require(cmpC.contains("PP + 0x27"),
         "Patchable PP slot must NOT be lifted via CPOOLREF: " + cmpC);
+  }
+
+  private void poolClassNavigationAndStaticFields() throws Exception {
+    var p = currentProgram;
+    var anchor = p.getAddressFactory().getAddressSpace("OTHER").getAddress(0x200000000L);
+    var facts = p.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+
+    // 1. operandDataReference migrates legacy opIndex=-1 to opIndex=0 on PP slot.
+    var pp = p.getAddressFactory().getAddressSpace("PP");
+    Address ppSlot = pp.getAddress(0x18);
+    Address codeTarget = toAddr(0x1900);
+    ghidart.listing.DartSlotViews.dataReference(p, ppSlot, codeTarget);
+    require(p.getReferenceManager().getReference(ppSlot, codeTarget, -1) != null, "legacy -1 ref");
+    ghidart.listing.DartSlotViews.operandDataReference(p, ppSlot, codeTarget);
+    require(p.getReferenceManager().getReference(ppSlot, codeTarget, 0) != null
+        && p.getReferenceManager().getReference(ppSlot, codeTarget, -1) == null,
+        "operandDataReference must migrate PP->target ref from -1 to opIndex 0");
+
+    // 2. ClassRef resolution and const Instance field decoding via /Dart/L2 layout.
+    var dtm = p.getDataTypeManager();
+    var l2Path = new ghidra.program.model.data.CategoryPath("/Dart/L2/isolate");
+    var enumStruct = new ghidra.program.model.data.StructureDataType(l2Path, "CID_900_DemoLocale", 0x20, dtm);
+    enumStruct.replaceAtOffset(0, ghidra.program.model.data.QWordDataType.dataType, 8, "tags", null);
+    enumStruct.replaceAtOffset(8, ghidra.program.model.data.QWordDataType.dataType, 8, "index_8", null);
+    enumStruct.replaceAtOffset(0x10, ghidra.program.model.data.QWordDataType.dataType, 8, "_name@1234_10", null);
+    dtm.addDataType(enumStruct, ghidra.program.model.data.DataTypeConflictHandler.REPLACE_HANDLER);
+
+    Address enumClsRec = anchor.add(16 * 8L);
+    Address enumStrRec = anchor.add(17 * 8L);
+    Address enumInstRec = anchor.add(18 * 8L);
+    Address enumSlotRec = anchor.add(19 * 8L);
+    facts.add(enumClsRec, "{\"kind\":\"Class\",\"layout\":{\"typePath\":\"/Dart/L2/isolate/CID_900_DemoLocale\"}}");
+    DartObjectGraph.name(p, enumClsRec, "Class Packages::demo::locale.dart::DemoLocale");
+    facts.add(enumStrRec, "{\"inheritedString\":{\"value\":\"zhCn\"}}");
+    facts.add(enumInstRec, "{\"immutable\":true,\"instanceSlots\":["
+        + "{\"byteOffset\":8,\"targetRef\":0,\"unboxed\":56},"
+        + "{\"byteOffset\":16,\"targetRef\":17}]}");
+    DartObjectGraph.link(p, enumInstRec, enumClsRec, RefType.DATA);
+    facts.add(enumSlotRec, "{\"poolRef\":1,\"index\":4,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":18,\"imm\":0,\"stableTaggedBits\":17}");
+    DartObjectGraph.link(p, enumSlotRec, enumInstRec, RefType.DATA);
+
+    var enumInfo = ghidart.snapshot.DartPoolValues.describeSlotRecord(p, enumSlotRec);
+    require(enumInfo != null && "const DemoLocale.zhCn".equals(enumInfo.summary()),
+        "Expected enum summary const DemoLocale.zhCn, got: " + (enumInfo == null ? "null" : enumInfo.summary()));
+    require(enumInfo.primaryClass() != null
+        && "Packages::demo::locale.dart::DemoLocale".equals(enumInfo.primaryClass().qualifiedName())
+        && "/Dart/L2/isolate/CID_900_DemoLocale".equals(enumInfo.primaryClass().typePath()),
+        "Expected ClassRef with qualifiedName & typePath: " + enumInfo.primaryClass());
+    var decoded = ghidart.snapshot.DartPoolValues.decodedInstanceFields(p, enumSlotRec);
+    require(decoded.size() == 2
+        && "index".equals(decoded.get(0).fieldName()) && decoded.get(0).valueSummary().startsWith("56 ")
+        && "_name".equals(decoded.get(1).fieldName()) && "\"zhCn\"".equals(decoded.get(1).valueSummary()),
+        "Unexpected decoded const fields: " + decoded);
+
+    // 3. Structural THR write_barrier_wrapper_RDI, array_write_barrier_entry,
+    //    and DartStaticFieldTable struct typing (THR->field_table_values->MyClass__token).
+    var wbRdiFn = discover(0x1a00,
+        "554889e5448a5fff41c1eb0245235e50448458ff740741ff96a00500004889f85dc3");
+    var arrWbFn = discover(0x1a40,
+        "554889e549894500448a5aff41c1eb0245235e50448458ff740741ff96000200004889d05dc3");
+    var staticLoadFn = discover(0x1a80, "554889e5498b4670488b40385dc3");
+
+    var thr = p.getAddressFactory().getAddressSpace("THR");
+    var thrOwner = ghidart.listing.DartSlotViews.exportedOwner(p, "DartThread");
+    ghidart.listing.DartSlotViews.slot(p, thr.getAddress(0x70), thrOwner,
+        "field_table_values", "Synthetic field_table_values for static table test", SourceType.ANALYSIS);
+    var barrierRegion = new AddressSet(toAddr(0x1a00), toAddr(0x1a90));
+    ghidart.listing.DartSlotViews.publishThreadAccesses(p, barrierRegion, monitor);
+
+    require(ghidart.listing.DartSlotViews.provedThreadOffset(p, "write_barrier_mask") == 0x50,
+        "write_barrier_mask not proved");
+    require(ghidart.listing.DartSlotViews.provedThreadOffset(p, "write_barrier_wrapper_RDI") == 0x5a0,
+        "write_barrier_wrapper_RDI not proved");
+    require(ghidart.listing.DartSlotViews.provedThreadOffset(p, "array_write_barrier_entry") == 0x200,
+        "array_write_barrier_entry not proved");
+
+    String wbRdiC = decompile(wbRdiFn);
+    require(wbRdiC.contains("THR->write_barrier_wrapper_RDI") && !wbRdiC.contains("extraout_"),
+        "Expected typed THR->write_barrier_wrapper_RDI without extraout: " + wbRdiC);
+    String arrWbC = decompile(arrWbFn);
+    require(arrWbC.contains("THR->array_write_barrier_entry") && !arrWbC.contains("extraout_"),
+        "Expected typed THR->array_write_barrier_entry without extraout: " + arrWbC);
+    String staticC = decompile(staticLoadFn);
+    require(staticC.contains("THR->field_table_values->MyClass__token"),
+        "Expected typed DartStaticFieldTable field MyClass__token: " + staticC);
   }
 
   private String overrideName(long site) {

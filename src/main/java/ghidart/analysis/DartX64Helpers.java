@@ -237,19 +237,25 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
   }
 
   private static boolean isArrayStoreBefore(Function caller, Instruction mov, Address done) {
-    var program = caller.getProgram();
+    var program = mov.getProgram();
     var r13 = program.getRegister("R13");
-    var cursor = mov.getPrevious();
-    // Skip optional Smi check: TEST AL,1; JZ done
+    var cursor = skipOptionalSmiCheck(mov, done);
+    if (!is(cursor, "MOV") || (caller != null && !caller.getBody().contains(cursor.getAddress()))) {
+      return false;
+    }
+    var op0 = cursor.getOpObjects(0);
+    return op0.length == 1 && r13.equals(op0[0]);
+  }
+
+  private static Instruction skipOptionalSmiCheck(Instruction mov, Address done) {
+    var cursor = mov == null ? null : mov.getPrevious();
     if (is(cursor, "JZ") && cursor.getFlows().length == 1 && done.equals(cursor.getFlows()[0])) {
       var smiTest = cursor.getPrevious();
       if (is(smiTest, "TEST") && cursor.getAddress().equals(smiTest.getFallThrough())) {
         cursor = smiTest.getPrevious();
       }
     }
-    if (!is(cursor, "MOV") || !caller.getBody().contains(cursor.getAddress())) return false;
-    var op0 = cursor.getOpObjects(0);
-    return op0.length == 1 && r13.equals(op0[0]);
+    return cursor;
   }
 
   static FrameEffect frameEffect(Program program, Function function) {
@@ -539,7 +545,7 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
     if (is(ins, "CALL") && ins.getFlowType().isComputed() && threadOffset(ins, 0) == offset) {
       if (isStackOverflowCall(ins)) return "stack_overflow_stub";
       if (isWriteBarrierWrapperCall(ins)) return "write_barrier_entry";
-      return null;
+      return proveBarrierThreadCallRole(ins);
     }
     if (is(ins, "AND") && threadOffset(ins, 1) == offset && barrierCheck(ins) != null) {
       return "write_barrier_mask";
@@ -663,6 +669,67 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
         && mov.getRegister(1) != null && mov.getRegister(1).getMinimumByteSize() == 8
         && is(pop, "POP") && obj.equals(pop.getRegister(0))
         && is(ret, "RET");
+  }
+
+  /** Structurally prove indirect THR write-barrier calls guarded by StoreBarrier
+   * or ArrayStoreBarrier: array_write_barrier_entry, write_barrier_entry, or
+   * per-register write_barrier_wrapper_<REG>. Zero hardcoded THR offsets.
+   */
+  private static String proveBarrierThreadCallRole(Instruction call) {
+    var program = call.getProgram();
+    var rax = program.getRegister("RAX");
+    int pushes = 0;
+    Register movedObject = null;
+    var cursor = call.getPrevious();
+    for (int i = 0; i < 4 && cursor != null; i++) {
+      if (is(cursor, "JZ")) break;
+      var next = cursor.getFallThrough();
+      if (next == null || (i == 0 && !call.getAddress().equals(next))) return null;
+      if (is(cursor, "PUSH") && cursor.getRegister(0) != null) {
+        pushes++;
+      } else if (is(cursor, "MOV") && cursor.getRegister(0) != null && cursor.getRegister(1) != null) {
+        if (rax.equals(cursor.getRegister(1)) && !rax.equals(cursor.getRegister(0))) {
+          movedObject = cursor.getRegister(0);
+        } else if (!rax.equals(cursor.getRegister(0))) {
+          return null;
+        }
+      } else {
+        return null;
+      }
+      var prev = cursor.getPrevious();
+      if (prev == null || !cursor.getAddress().equals(prev.getFallThrough())) return null;
+      cursor = prev;
+    }
+    if (!is(cursor, "JZ") || cursor.getFlows().length != 1) return null;
+    var test = cursor.getPrevious();
+    if (test == null || !cursor.getAddress().equals(test.getFallThrough())) return null;
+    var and = test.getPrevious();
+    var check = and == null ? null : barrierCheck(and);
+    if (check == null || !check.jz().getAddress().equals(cursor.getAddress())) return null;
+    Address after = call.getFallThrough();
+    for (int i = 0; i < pushes; i++) {
+      if (after == null) return null;
+      var pop = program.getListing().getInstructionAt(after);
+      if (!is(pop, "POP")) return null;
+      after = pop.getFallThrough();
+    }
+    if (after == null || !after.equals(cursor.getFlows()[0])) return null;
+    Register object = rax.equals(check.object()) && movedObject != null ? movedObject : check.object();
+    if (!BARRIER_REGS.contains(object.getName())) return null;
+    if (program.getRegister("RDX").equals(object)) {
+      if (isArrayStoreBefore(null, check.mov(), after)) {
+        return "array_write_barrier_entry";
+      }
+      var store = skipOptionalSmiCheck(check.mov(), after);
+      if (is(store, "MOV") && baseDisp(store, 0, object) != null) {
+        return "write_barrier_entry";
+      }
+      return null;
+    }
+    if (pushes == 0 && movedObject == null) {
+      return "write_barrier_wrapper_" + object.getName();
+    }
+    return null;
   }
 
   /** TryAllocate bump-pointer fast path:

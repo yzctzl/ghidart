@@ -4,6 +4,7 @@ import com.google.gson.GsonBuilder;
 import ghidra.framework.plugintool.ComponentProviderAdapter;
 import ghidart.importer.B4aFacts;
 import ghidart.snapshot.DartObjectGraph;
+import ghidart.snapshot.DartPoolValues;
 import ghidart.snapshot.DartProgramFacts;
 import ghidra.app.services.GoToService;
 import ghidra.framework.plugintool.PluginTool;
@@ -242,6 +243,27 @@ final class DartObjectProvider extends ComponentProviderAdapter {
           .append(DartObjectGraph.describe(program, evidence.slot())).append('\n');
     }
     for (String slot : DartSlotViews.at(program, selected)) text.append(slot).append('\n');
+    var poolInfo = DartPoolValues.resolve(program, selected);
+    if (poolInfo != null && !poolInfo.classesWithLayout().isEmpty()) {
+      var type = program.getDataTypeManager().getDataType(poolInfo.classesWithLayout().getFirst().typePath());
+      if (type instanceof ghidra.program.model.data.Structure) selectedLayout = type;
+    }
+    if (selectedLayout == null) {
+      var instCls = DartPoolValues.instanceClass(program, selected);
+      if (instCls != null && instCls.typePath() != null) {
+        var type = program.getDataTypeManager().getDataType(instCls.typePath());
+        if (type instanceof ghidra.program.model.data.Structure) selectedLayout = type;
+      }
+    }
+    var decodedFields = DartPoolValues.decodedInstanceFields(program, selected);
+    if (!decodedFields.isEmpty()) {
+      text.append("Decoded const fields:\n");
+      for (var field : decodedFields) {
+        text.append("  +0x").append(Integer.toHexString(field.offset()))
+            .append("  ").append(field.fieldName())
+            .append(" = ").append(field.valueSummary()).append('\n');
+      }
+    }
     var function = program.getFunctionManager().getFunctionContaining(selected);
     analyzeFunction.setEnabled(function != null && analyze != null);
     if (function != null) {

@@ -13,18 +13,26 @@ import ghidart.analysis.DartValueAnalyzer;
 import ghidart.datatype.DartLatin1DataType;
 import ghidart.datatype.DartUtf16DataType;
 import ghidart.importer.B4aFacts;
+import ghidart.snapshot.DartPoolValues;
 import ghidra.app.CorePluginPackage;
+import ghidra.app.context.NavigatableActionContext;
+import ghidra.app.decompiler.ClangToken;
 import ghidra.app.plugin.ProgramPlugin;
 import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
+import ghidra.app.plugin.core.decompile.DecompilerActionContext;
 import ghidra.app.services.ConsoleService;
+import ghidra.app.services.DataTypeManagerService;
+import ghidra.app.services.GoToService;
 import ghidra.framework.plugintool.PluginInfo;
 import ghidra.framework.plugintool.PluginTool;
 import ghidra.framework.plugintool.util.PluginStatus;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.data.Structure;
 import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.Program;
 import ghidra.util.Msg;
 import java.util.LinkedHashSet;
+import java.util.List;
 
 @PluginInfo(status = PluginStatus.RELEASED, packageName = CorePluginPackage.NAME, category = "Analysis",
     shortDescription = "Dart analysis and records", description = "Run scoped program/function tasks and browse saved Dart evidence.")
@@ -40,11 +48,16 @@ public final class DartViewsPlugin extends ProgramPlugin {
     explorer.setInspectRecordsAction((program, address) -> objects.show(program, address));
     taskAction("Analyze Program...", Task.PROGRAM);
     taskAction("Analyze Functions...", Task.FUNCTIONS);
+    addPoolNavigationActions();
     action("Dart Explorer", false, () -> explorer.show(currentProgram));
-    action("Browse Dart Records", false, () -> {
-      Address address = currentLocation == null ? currentProgram.getImageBase() : currentLocation.getAddress();
-      objects.show(currentProgram, address);
-    });
+    addContextAction("Browse Dart Records", new String[] {"Dart", "Browse Dart Records"},
+        "20Results", "20", true, true,
+        ctx -> currentProgram != null && DartTarget.supports(currentProgram),
+        ctx -> {
+          Address address = contextAddress(ctx);
+          if (address == null) address = currentProgram.getImageBase();
+          objects.show(currentProgram, address);
+        });
     action("Analysis Status", false, this::showStatus);
     action("Settings...", false, () -> openTask(Task.SETTINGS));
     advanced("Import b4a Boundaries Only...", false, () -> openTask(Task.BOUNDARIES));
@@ -112,24 +125,174 @@ public final class DartViewsPlugin extends ProgramPlugin {
 
   private void addAction(String name, String[] path, boolean needsLocation, boolean popup,
       Runnable run) {
-    var action = new DockingAction(actionName(name), getName()) {
-      @Override public boolean isEnabledForContext(ActionContext context) {
-        return currentProgram != null
-            && DartTarget.supports(currentProgram)
-            && (!needsLocation || currentLocation != null);
-      }
-      @Override public void actionPerformed(ActionContext context) { run.run(); }
-    };
-    action.setDescription(String.join(" > ", path));
     String group = path.length > 2 ? "40Advanced"
         : name.startsWith("Analyze") ? "10Analysis"
         : name.equals("Settings...") ? "30Settings" : "20Results";
+    String subGroup = name.contains("Program") ? "10" : "20";
+    addContextAction(name, path, group, subGroup, true, popup,
+        ctx -> currentProgram != null
+            && DartTarget.supports(currentProgram)
+            && (!needsLocation || currentLocation != null),
+        ctx -> run.run());
+  }
+
+  private void addContextAction(String name, String[] path, String group, String subGroup,
+      boolean menuBar, boolean popup,
+      java.util.function.Predicate<ActionContext> enabled,
+      java.util.function.Consumer<ActionContext> run) {
+    var action = new DockingAction(actionName(name), getName()) {
+      @Override public boolean isEnabledForContext(ActionContext context) {
+        return enabled.test(context);
+      }
+      @Override public void actionPerformed(ActionContext context) { run.accept(context); }
+    };
+    action.setDescription(String.join(" > ", path));
     var menu = new MenuData(path, group);
-    menu.setMenuSubGroup(name.contains("Program") ? "10" : "20");
-    action.setMenuBarData(menu);
+    menu.setMenuSubGroup(subGroup);
+    if (menuBar) action.setMenuBarData(menu);
     if (popup) action.setPopupMenuData(new MenuData(menu));
     action.markHelpUnnecessary();
     tool.addAction(action);
+  }
+
+  /** Context-aware PP navigation for both Decompiler (F5 CPOOLREF tokens) and Listing. */
+  private void addPoolNavigationActions() {
+    addContextAction("Go to Pool Target", new String[] {"Dart", "Go to Pool Target"},
+        "15Navigate", "10", false, true,
+        ctx -> {
+          var info = resolvePoolContext(ctx);
+          return info != null && (info.fileTarget() != null
+              || !info.classesWithNamespace().isEmpty()
+              || !info.classesWithLayout().isEmpty());
+        },
+        ctx -> {
+          var info = resolvePoolContext(ctx);
+          if (info == null) return;
+          if (info.fileTarget() != null) {
+            navigateTo(info.fileTarget());
+            return;
+          }
+          var withNs = info.classesWithNamespace();
+          if (!withNs.isEmpty()) {
+            var chosen = chooseClass(withNs, "Locate Class in Dart Explorer");
+            if (chosen != null) explorer.selectNamespace(currentProgram, chosen.qualifiedName());
+            return;
+          }
+          var withLayout = info.classesWithLayout();
+          if (!withLayout.isEmpty()) {
+            var chosen = chooseClass(withLayout, "Open Class Data Type");
+            if (chosen != null) selectClassLayout(chosen);
+          }
+        });
+
+    addContextAction("Open Class Data Type", new String[] {"Dart", "Open Class Data Type"},
+        "15Navigate", "20", false, true,
+        ctx -> {
+          if (tool.getService(DataTypeManagerService.class) == null) return false;
+          var info = resolvePoolContext(ctx);
+          return info != null && !info.classesWithLayout().isEmpty();
+        },
+        ctx -> {
+          var info = resolvePoolContext(ctx);
+          if (info == null) return;
+          var chosen = chooseClass(info.classesWithLayout(), "Open Class Data Type");
+          if (chosen != null) selectClassLayout(chosen);
+        });
+
+    addContextAction("Locate Class in Dart Explorer", new String[] {"Dart", "Locate Class in Dart Explorer"},
+        "15Navigate", "30", false, true,
+        ctx -> {
+          var info = resolvePoolContext(ctx);
+          return info != null && !info.classesWithNamespace().isEmpty();
+        },
+        ctx -> {
+          var info = resolvePoolContext(ctx);
+          if (info == null) return;
+          var chosen = chooseClass(info.classesWithNamespace(), "Locate Class in Dart Explorer");
+          if (chosen != null) explorer.selectNamespace(currentProgram, chosen.qualifiedName());
+        });
+
+    addContextAction("Go to PP Slot", new String[] {"Dart", "Go to PP Slot"},
+        "15Navigate", "40", false, true,
+        ctx -> {
+          var info = resolvePoolContext(ctx);
+          if (info == null || info.model() == null) return false;
+          Address here = contextAddress(ctx);
+          return here == null || !info.model().equals(here);
+        },
+        ctx -> {
+          var info = resolvePoolContext(ctx);
+          if (info != null && info.model() != null) navigateTo(info.model());
+        });
+  }
+
+  private Address contextAddress(ActionContext context) {
+    if (context instanceof DecompilerActionContext dctx) {
+      ClangToken token = dctx.getTokenAtCursor();
+      if (token != null) {
+        var op = token.getPcodeOp();
+        if (op != null && op.getSeqnum() != null && op.getSeqnum().getTarget() != null) {
+          return op.getSeqnum().getTarget();
+        }
+        if (token.getMinAddress() != null) return token.getMinAddress();
+      }
+      if (dctx.getAddress() != null) return dctx.getAddress();
+    } else if (context instanceof NavigatableActionContext nctx && nctx.getAddress() != null) {
+      return nctx.getAddress();
+    }
+    return currentLocation == null ? null : currentLocation.getAddress();
+  }
+
+  private DartPoolValues.SlotInfo resolvePoolContext(ActionContext context) {
+    if (currentProgram == null || !DartTarget.supports(currentProgram)) return null;
+    if (context instanceof DecompilerActionContext dctx) {
+      ClangToken token = dctx.getTokenAtCursor();
+      if (token != null) {
+        var op = token.getPcodeOp();
+        if (op != null && op.getSeqnum() != null && op.getSeqnum().getTarget() != null) {
+          var info = DartPoolValues.resolve(currentProgram, op.getSeqnum().getTarget());
+          if (info != null) return info;
+        }
+        if (token.getMinAddress() != null) {
+          var info = DartPoolValues.resolve(currentProgram, token.getMinAddress());
+          if (info != null) return info;
+        }
+      }
+      return dctx.getAddress() == null ? null : DartPoolValues.resolve(currentProgram, dctx.getAddress());
+    }
+    Address addr = contextAddress(context);
+    return addr == null ? null : DartPoolValues.resolve(currentProgram, addr);
+  }
+
+  private DartPoolValues.ClassRef chooseClass(List<DartPoolValues.ClassRef> classes, String title) {
+    if (classes == null || classes.isEmpty()) return null;
+    if (classes.size() == 1) return classes.getFirst();
+    var labels = new java.util.LinkedHashMap<String, DartPoolValues.ClassRef>();
+    for (var cls : classes) {
+      String label = cls.qualifiedName() != null ? cls.qualifiedName() : cls.shortName();
+      if (labels.containsKey(label) && cls.typePath() != null) {
+        label = label + " (" + cls.typePath() + ")";
+      }
+      labels.putIfAbsent(label, cls);
+    }
+    String[] choices = labels.keySet().toArray(String[]::new);
+    String selected = docking.widgets.OptionDialog.showInputChoiceDialog(tool.getToolFrame(),
+        title, "Select Dart class:", choices, choices[0], javax.swing.JOptionPane.PLAIN_MESSAGE);
+    return selected == null ? null : labels.get(selected);
+  }
+
+  private void selectClassLayout(DartPoolValues.ClassRef cls) {
+    if (cls == null || cls.typePath() == null || currentProgram == null) return;
+    var service = tool.getService(DataTypeManagerService.class);
+    if (service == null) return;
+    var dt = currentProgram.getDataTypeManager().getDataType(cls.typePath());
+    if (dt instanceof Structure s) service.setDataTypeSelected(s);
+  }
+
+  private void navigateTo(Address target) {
+    if (target == null || currentProgram == null) return;
+    var go = tool.getService(GoToService.class);
+    if (go != null) go.goTo(target, currentProgram);
   }
 
   private void openTask(Task task) {

@@ -1133,11 +1133,11 @@ public final class DartSnapshotAnalyzer {
       publishFunctionCodes(program, snapshot, anchor, monitor);
     }, monitor, log);
     String views = OWNER + "." + snapshot.scope() + ".slotViews";
-    complete &= enhance(program, views, 3, "PP views", () -> {
+    complete &= enhance(program, views, 4, "PP views", () -> {
       ghidart.listing.DartSlotViews.publishPools(program, snapshot, anchor, monitor);
     }, monitor, log);
     String threadOption = OWNER + "." + snapshot.scope() + ".threadReferences";
-    complete &= enhance(program, threadOption, 6, "THR references", () -> {
+    complete &= enhance(program, threadOption, 7, "THR references", () -> {
       var ranges = new AddressSet();
       for (var payload : snapshot.table().uniqueRanges) {
         Address start = snapshot.instructions().add(payload.pcOffset);

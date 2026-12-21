@@ -239,6 +239,52 @@ final class DartExplorerProvider extends ComponentProviderAdapter {
     if (dirty) rebuild();
   }
 
+  /** Reveal, expand, and select a Dart class or namespace by qualified name
+   * (e.g. {@code Packages::localsend_app::gen::strings.g.dart::AppLocale}).
+   * Automatically relaxes filters that would otherwise hide the target scope.
+   */
+  boolean selectNamespace(Program active, String qualifiedName) {
+    if (active == null || qualifiedName == null || qualifiedName.isBlank()) return false;
+    show(active);
+    if (program == null || program.isClosed()) return false;
+    String[] parts = qualifiedName.split("::");
+    var resolvedNames = new ArrayList<String>(parts.length + 1);
+    resolvedNames.add("Dart");
+    Namespace cursor = program.getGlobalNamespace();
+    for (String part : parts) {
+      if (part.isBlank()) continue;
+      cursor = DartNamespaces.findNamespace(program, cursor, part);
+      if (cursor == null) return false;
+      resolvedNames.add(cursor.getName());
+    }
+    if (resolvedNames.size() <= 1) return false;
+
+    boolean needRebuild = false;
+    String top = resolvedNames.get(1);
+    if ("SDK".equals(top) && !showSdk.isSelected()) {
+      showSdk.setSelected(true);
+      needRebuild = true;
+    } else if ("Packages".equals(top) && resolvedNames.size() > 2
+        && FRAMEWORK_PACKAGES.contains(resolvedNames.get(2)) && !showSdk.isSelected()) {
+      showSdk.setSelected(true);
+      needRebuild = true;
+    } else if ("Runtime".equals(top) && resolvedNames.size() > 2
+        && ("PP".equals(resolvedNames.get(2)) || "THR".equals(resolvedNames.get(2)))
+        && !showSlots.isSelected()) {
+      showSlots.setSelected(true);
+      needRebuild = true;
+    }
+    if (!showEmpty.isSelected()
+        && !ScopeNode.hasNavigableSymbols(program.getSymbolTable(), cursor, 0)) {
+      showEmpty.setSelected(true);
+      needRebuild = true;
+    }
+    if (needRebuild) rebuild();
+    toFront();
+    tree.setSelectedNodeByNamePath(resolvedNames.toArray(String[]::new));
+    return true;
+  }
+
   void setProgram(Program active) {
     Program next = active != null && DartTarget.supports(active) ? active : null;
     if (program == next) return;

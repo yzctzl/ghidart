@@ -394,48 +394,33 @@ public final class DartValueAnalyzer {
         var facts = pass.facts();
         monitor.setMessage(current + ": saving references and names");
         var semantics = objects.collect(function, high, pass.objects(), monitor);
-        var semanticLinks = new ArrayList<>(facts.links());
-        for (var use : semantics.uses()) {
-          semanticLinks.add(new Link(use.site(), use.declaration(), "declaration"));
-        }
-        for (var use : facts.uses()) {
-          if (use.origin() == null || !use.origin().startsWith("THR_TABLE:")) continue;
-          if (!use.kind().equals("read") && !use.kind().equals("write")) continue;
-          long pointer = Long.parseUnsignedLong(use.origin().substring(10), 16);
-          try {
-            Address model = ghidart.listing.DartSlotViews.indirectSlot(
-                program, pointer, use.value(), use.width(), monitor);
-            if (model != null) semanticLinks.add(new Link(use.site(), model.toString(), use.kind()));
-          } catch (java.io.IOException e) {
-            throw new IllegalStateException("Cannot publish indirect THR access", e);
-          }
-        }
+        var overrideLinks = facts.links().stream()
+            .filter(link -> "call-override".equals(link.kind())).toList();
         try (var writer = new DartFunctionFacts(program, function)) {
-          links += writer.link(semanticLinks);
-          if (writer.hasCallOverride()) {
-            decompiler.flushCache();
-            var refreshed = decompiler.decompileFunction(function, timeoutSeconds, monitor);
-            monitor.checkCancelled();
-            if (refreshed.decompileCompleted() && refreshed.getHighFunction() != null) {
-              high = refreshed.getHighFunction();
-              var postSsa = new DartSsaValues(program, function, monitor, tables::dispatchTarget);
-              var postCache = objects.analyze(high, postSsa, dispatch, tables.classIdBits(), monitor);
-              postCache.dispatchResults.putAll(pass.objects().dispatchResults);
-              semantics = objects.collect(function, high, postCache, monitor);
-              facts = collect(program, function, high, monitor, postSsa);
-              var postLinks = new ArrayList<Link>();
-              for (var link : facts.links()) {
-                if (!"call-override".equals(link.kind())) postLinks.add(link);
+          if (!overrideLinks.isEmpty()) {
+            int installed = writer.link(overrideLinks);
+            if (writer.hasCallOverride()) {
+              decompiler.flushCache();
+              var refreshed = decompiler.decompileFunction(function, timeoutSeconds, monitor);
+              monitor.checkCancelled();
+              if (refreshed.decompileCompleted() && refreshed.getHighFunction() != null) {
+                high = refreshed.getHighFunction();
+                var postSsa = new DartSsaValues(program, function, monitor, tables::dispatchTarget);
+                var postCache = objects.analyze(high, postSsa, dispatch, tables.classIdBits(), monitor);
+                postCache.dispatchResults.putAll(pass.objects().dispatchResults);
+                semantics = objects.collect(function, high, postCache, monitor);
+                facts = collect(program, function, high, monitor, postSsa);
+                links += installed;
+              } else {
+                writer.revokeOwnedLinks();
+                log.appendMsg(getName(), function.getEntryPoint()
+                    + ": post-override refresh failed; rolled back call overrides and kept pre-override facts");
               }
-              for (var use : semantics.uses()) {
-                postLinks.add(new Link(use.site(), use.declaration(), "declaration"));
-              }
-              links += writer.link(postLinks);
             } else {
-              log.appendMsg(getName(), function.getEntryPoint()
-                  + ": post-override refresh failed; keeping pre-override facts");
+              links += installed;
             }
           }
+          links += writer.link(collectRegularLinks(program, facts, semantics, monitor));
           semantics.publishNames(writer, high);
           if (thrType != null) {
             writer.typeAmbientRegister(high, thrReg, thrType);
@@ -470,6 +455,30 @@ public final class DartValueAnalyzer {
     monitor.setMessage(getName() + ": " + summary);
     log.appendMsg(getName(), summary + " PP offsets are not pool entries.");
     return true;
+  }
+
+  private static List<Link> collectRegularLinks(Program program, Facts facts,
+      DartObjectUses.Result semantics, TaskMonitor monitor) throws CancelledException {
+    var result = new ArrayList<Link>();
+    for (var link : facts.links()) {
+      if (!"call-override".equals(link.kind())) result.add(link);
+    }
+    for (var use : semantics.uses()) {
+      result.add(new Link(use.site(), use.declaration(), "declaration"));
+    }
+    for (var use : facts.uses()) {
+      if (use.origin() == null || !use.origin().startsWith("THR_TABLE:")) continue;
+      if (!use.kind().equals("read") && !use.kind().equals("write")) continue;
+      long pointer = Long.parseUnsignedLong(use.origin().substring(10), 16);
+      try {
+        Address model = ghidart.listing.DartSlotViews.indirectSlot(
+            program, pointer, use.value(), use.width(), monitor);
+        if (model != null) result.add(new Link(use.site(), model.toString(), use.kind()));
+      } catch (java.io.IOException e) {
+        throw new IllegalStateException("Cannot publish indirect THR access", e);
+      }
+    }
+    return result;
   }
 
   private record Pass(DartSsaValues values, DartObjectUses.Values objects, Facts facts) {}

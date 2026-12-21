@@ -181,21 +181,25 @@ final class DartFunctionFacts implements AutoCloseable {
         }
       }
     }
-    var addresses = program.getAddressFactory();
-    var references = program.getReferenceManager();
     for (var link : facts.links()) {
-      Address from = addresses.getAddress(link.from());
-      Address to = addresses.getAddress(link.to());
-      if (ghidart.snapshot.DartObjectGraph.isIdentity(program, to)) {
-        ghidart.snapshot.DartObjectGraph.unlink(program, from, to, referenceType(link));
-      }
-      var reference = references.getReference(from, to, -1);
-      if (reference != null && reference.getSource() == SourceType.ANALYSIS
-          && reference.getReferenceType().equals(referenceType(link))) {
-        references.delete(reference);
-      }
+      removeLink(program, link);
     }
     program.getUsrPropertyManager().getStringPropertyMap(PROPERTY).remove(function.getEntryPoint());
+  }
+
+  private static void removeLink(Program program, Link link) {
+    var addresses = program.getAddressFactory();
+    var references = program.getReferenceManager();
+    Address from = addresses.getAddress(link.from());
+    Address to = addresses.getAddress(link.to());
+    if (ghidart.snapshot.DartObjectGraph.isIdentity(program, to)) {
+      ghidart.snapshot.DartObjectGraph.unlink(program, from, to, referenceType(link));
+    }
+    var reference = references.getReference(from, to, -1);
+    if (reference != null && reference.getSource() == SourceType.ANALYSIS
+        && reference.getReferenceType().equals(referenceType(link))) {
+      references.delete(reference);
+    }
   }
 
   private static RefType referenceType(Link link) {
@@ -247,6 +251,17 @@ final class DartFunctionFacts implements AutoCloseable {
 
   boolean hasCallOverride() {
     return callOverrideInstalled;
+  }
+
+  /** Roll back all links installed by this writer so far (never touches pre-existing or user refs). */
+  int revokeOwnedLinks() {
+    int count = owned.size();
+    for (var link : owned) {
+      removeLink(program, link);
+    }
+    owned.clear();
+    callOverrideInstalled = false;
+    return count;
   }
 
   // A register local with firstUse at its defining op splits a merged

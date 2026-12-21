@@ -137,7 +137,8 @@ public final class B4aImporter {
       for (var unit : index.codeUnits()) {
         managed.add(base.add(unit.start()), base.add(unit.end() - 1));
       }
-      int threadAccesses = ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(program, managed, monitor);
+      int threadAccesses = ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(
+          program, "b4a:scan", managed, monitor);
       log.appendMsg("Dart b4a Import", threadAccesses + " observed THR accesses in imported Code.");
       importer.publishPool(index);
       importer.scan(path, true);

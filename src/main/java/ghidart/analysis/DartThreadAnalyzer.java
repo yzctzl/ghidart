@@ -23,6 +23,7 @@ import ghidra.program.model.data.UnsignedIntegerDataType;
 import ghidra.program.model.data.UnsignedLongLongDataType;
 import ghidra.program.model.data.VoidDataType;
 import ghidra.program.model.lang.Register;
+import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.LocalVariableImpl;
@@ -34,6 +35,7 @@ import ghidra.program.model.pcode.Varnode;
 import ghidra.program.model.symbol.Namespace;
 import ghidra.program.model.symbol.RefType;
 import ghidra.program.model.symbol.SourceType;
+import ghidra.util.Msg;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.exception.DuplicateNameException;
 import ghidra.util.exception.InvalidInputException;
@@ -72,18 +74,94 @@ public final class DartThreadAnalyzer {
       "write_barrier_wrapper_R10", "write_barrier_wrapper_R12",
       "write_barrier_wrapper_R13");
 
-  private record StoredThreadRoles(Map<String, Long> roles, Set<String> conflicted) {}
+  /** Per-source structural THR role evidence (e.g. snapshot:vm, snapshot:isolate, region:...). */
+  public record RoleEvidence(Map<String, Long> proved, Set<String> conflicted) {}
+
+  /** Effective THR roles merged across all active evidence sources. */
+  public record ResolvedThreadRoles(Map<String, Long> roles, Set<String> conflicted) {}
+
   private record ThreadAccess(Address site, RefType type, int width) {}
   private record StaticFieldTables(DataType normal, DataType shared) {}
   private record StaticFieldEntry(String memberName, String comment) {}
 
   private DartThreadAnalyzer() {}
 
-  private static StoredThreadRoles loadThreadRoles(Program program) {
+  /** Merge per-source THR role evidence into current uniquely proved and conflicted roles.
+   * Replacing or removing a source naturally revokes disappeared evidence and resolves
+   * past conflicts when the conflicting source is updated or fixed.
+   */
+  public static ResolvedThreadRoles resolveThreadRoles(Map<String, RoleEvidence> sources) {
+    var conflicted = new LinkedHashSet<String>();
+    var roleOffsets = new LinkedHashMap<String, Set<Long>>();
+    if (sources != null) {
+      for (var evidence : sources.values()) {
+        if (evidence == null) continue;
+        if (evidence.conflicted() != null) conflicted.addAll(evidence.conflicted());
+        if (evidence.proved() != null) {
+          for (var entry : evidence.proved().entrySet()) {
+            if (entry.getKey() == null || entry.getValue() == null || entry.getValue() < 0) continue;
+            roleOffsets.computeIfAbsent(entry.getKey(), unused -> new LinkedHashSet<>())
+                .add(entry.getValue());
+          }
+        }
+      }
+    }
+    var roles = new LinkedHashMap<String, Long>();
+    var offsetOwners = new LinkedHashMap<Long, List<String>>();
+    for (var entry : roleOffsets.entrySet()) {
+      String role = entry.getKey();
+      if (conflicted.contains(role)) continue;
+      var offsets = entry.getValue();
+      if (offsets.size() > 1) {
+        conflicted.add(role);
+        continue;
+      }
+      if (offsets.size() == 1) {
+        long offset = offsets.iterator().next();
+        roles.put(role, offset);
+        offsetOwners.computeIfAbsent(offset, unused -> new ArrayList<>()).add(role);
+      }
+    }
+    for (var entry : offsetOwners.entrySet()) {
+      if (entry.getValue().size() > 1) {
+        for (String role : entry.getValue()) {
+          roles.remove(role);
+          conflicted.add(role);
+        }
+      }
+    }
+    return new ResolvedThreadRoles(roles, conflicted);
+  }
+
+  private static Map<String, RoleEvidence> loadThreadRoleSources(Program program) {
     String raw = program.getOptions("ghidart").getString(THREAD_ROLES_OPTION, null);
     if (raw == null || raw.isEmpty()) return null;
     try {
       var obj = JsonParser.parseString(raw).getAsJsonObject();
+      var sources = new LinkedHashMap<String, RoleEvidence>();
+      if (obj.has("sources") && obj.get("sources").isJsonObject()) {
+        for (var sourceEntry : obj.getAsJsonObject("sources").entrySet()) {
+          if (!sourceEntry.getValue().isJsonObject()) continue;
+          var srcObj = sourceEntry.getValue().getAsJsonObject();
+          var proved = new LinkedHashMap<String, Long>();
+          if (srcObj.has("proved") && srcObj.get("proved").isJsonObject()) {
+            for (var e : srcObj.getAsJsonObject("proved").entrySet()) {
+              if (e.getValue().isJsonPrimitive() && e.getValue().getAsJsonPrimitive().isNumber()) {
+                proved.put(e.getKey(), e.getValue().getAsLong());
+              }
+            }
+          }
+          var conflicted = new LinkedHashSet<String>();
+          if (srcObj.has("conflicted") && srcObj.get("conflicted").isJsonArray()) {
+            for (var elem : srcObj.getAsJsonArray("conflicted")) {
+              if (elem.isJsonPrimitive()) conflicted.add(elem.getAsString());
+            }
+          }
+          sources.put(sourceEntry.getKey(), new RoleEvidence(proved, conflicted));
+        }
+        return sources;
+      }
+      // Legacy v1 format {"roles": {...}, "conflicted": [...]}: keep readable until replaced.
       var roles = new LinkedHashMap<String, Long>();
       if (obj.has("roles") && obj.get("roles").isJsonObject()) {
         for (var e : obj.getAsJsonObject("roles").entrySet()) {
@@ -98,54 +176,78 @@ public final class DartThreadAnalyzer {
           if (elem.isJsonPrimitive()) conflicted.add(elem.getAsString());
         }
       }
-      return new StoredThreadRoles(roles, conflicted);
+      sources.put("legacy", new RoleEvidence(roles, conflicted));
+      return sources;
     } catch (RuntimeException e) {
-      return new StoredThreadRoles(new LinkedHashMap<>(), new LinkedHashSet<>());
+      Msg.warn(DartThreadAnalyzer.class,
+          "Ignoring corrupt ghidart.threadRoles option: " + e.getMessage());
+      return null;
     }
   }
 
-  private static void saveThreadRoles(Program program, StoredThreadRoles state) {
+  private static void saveThreadRoleSources(Program program, Map<String, RoleEvidence> sources) {
     var root = new LinkedHashMap<String, Object>();
-    root.put("roles", state.roles());
-    root.put("conflicted", List.copyOf(state.conflicted()));
+    root.put("version", 2);
+    var encodedSources = new LinkedHashMap<String, Object>();
+    for (var entry : sources.entrySet()) {
+      var src = new LinkedHashMap<String, Object>();
+      src.put("proved", entry.getValue().proved());
+      src.put("conflicted", List.copyOf(entry.getValue().conflicted()));
+      encodedSources.put(entry.getKey(), src);
+    }
+    root.put("sources", encodedSources);
     program.getOptions("ghidart").setString(THREAD_ROLES_OPTION, JSON.toJson(root));
+  }
+
+  private static String regionSourceKey(AddressSetView region) {
+    if (region == null || region.isEmpty()) return "region:empty";
+    return "region:" + region.getMinAddress() + "-" + region.getMaxAddress();
   }
 
   /** Record a validated THR role offset in structured program storage (independent of symbol names). */
   public static void recordProvedThreadRole(Program program, String role, long offset) {
-    if (program == null || role == null || role.isBlank() || offset < 0) return;
-    var state = loadThreadRoles(program);
-    if (state == null) {
-      state = new StoredThreadRoles(new LinkedHashMap<>(), new LinkedHashSet<>());
-    }
-    state.conflicted().remove(role);
-    state.roles().put(role, offset);
-    saveThreadRoles(program, state);
+    recordProvedThreadRole(program, "explicit", role, offset);
+  }
+
+  /** Record a validated THR role offset under an explicit evidence source key. */
+  public static void recordProvedThreadRole(Program program, String sourceKey, String role, long offset) {
+    if (program == null || sourceKey == null || sourceKey.isBlank()
+        || role == null || role.isBlank() || offset < 0) return;
+    var sources = loadThreadRoleSources(program);
+    if (sources == null) sources = new LinkedHashMap<>();
+    var existing = sources.get(sourceKey);
+    var proved = existing == null ? new LinkedHashMap<String, Long>() : new LinkedHashMap<>(existing.proved());
+    var conflicted = existing == null ? new LinkedHashSet<String>() : new LinkedHashSet<>(existing.conflicted());
+    conflicted.remove(role);
+    proved.put(role, offset);
+    sources.put(sourceKey, new RoleEvidence(proved, conflicted));
+    saveThreadRoleSources(program, sources);
   }
 
   /** Return the byte offset of a uniquely proved or imported THR slot role, or -1.
-   * Reads structured threadRoles first so user symbol renames never break analysis.
+   * Reads structured per-source threadRoles first so user symbol renames never break analysis.
+   * Falls back ONLY to IMPORTED (e.g. b4a) symbols, never arbitrary ANALYSIS/USER symbol names.
    */
   public static long provedThreadOffset(Program program, String role) {
     if (program == null || role == null) return -1;
-    var stored = loadThreadRoles(program);
-    if (stored != null) {
-      if (stored.conflicted().contains(role)) return -1;
-      Long offset = stored.roles().get(role);
+    var sources = loadThreadRoleSources(program);
+    if (sources != null) {
+      var resolved = resolveThreadRoles(sources);
+      if (resolved.conflicted().contains(role)) return -1;
+      Long offset = resolved.roles().get(role);
       if (offset != null && offset >= 0) return offset;
-      return importedThreadSymbolOffset(program, role, true);
     }
-    return importedThreadSymbolOffset(program, role, false);
+    return importedThreadSymbolOffset(program, role);
   }
 
-  private static long importedThreadSymbolOffset(Program program, String role, boolean importedOnly) {
+  private static long importedThreadSymbolOffset(Program program, String role) {
     var block = program.getMemory().getBlock("DartSlots_THR");
     if (block == null) return -1;
     var table = program.getSymbolTable();
     long found = -1;
     for (var symbol : table.getSymbols(role)) {
       if (!block.contains(symbol.getAddress())) continue;
-      if (importedOnly && symbol.getSource() != SourceType.IMPORTED) continue;
+      if (symbol.getSource() != SourceType.IMPORTED) continue;
       long offset = symbol.getAddress().getOffset();
       if (found >= 0 && found != offset) return -1;
       found = offset;
@@ -155,9 +257,18 @@ public final class DartThreadAnalyzer {
 
   /** Observe fixed THR accesses without a snapshot layout or b4a export.
    * Only address arithmetic inside one decoded instruction is followed. Structural
-   * machine-code idioms prove unique Thread roles and revoke stale roles on conflict.
+   * machine-code idioms prove unique Thread roles, revoke stale roles on conflict or
+   * disappearance, and recover roles when conflicts are cleared on rescan.
    */
   public static int publishThreadAccesses(Program program, AddressSetView region,
+      TaskMonitor monitor) throws IOException, CancelledException {
+    return publishThreadAccesses(program, regionSourceKey(region), region, monitor);
+  }
+
+  /** Observe fixed THR accesses and persist evidence under {@code sourceKey} so rescanning
+   * the same source cleanly replaces its prior claims instead of accumulating stale state.
+   */
+  public static int publishThreadAccesses(Program program, String sourceKey, AddressSetView region,
       TaskMonitor monitor) throws IOException, CancelledException {
     var thr = program.getRegister("THR");
     if (thr == null) return 0;
@@ -233,8 +344,6 @@ public final class DartThreadAnalyzer {
         attachAmbientRegister(program, function, gdt, gdtType);
       }
     }
-    if (accesses.isEmpty()) return 0;
-
     var scanProved = new LinkedHashMap<String, Long>();
     var scanConflicted = new LinkedHashSet<String>();
     var claimedOffsets = new HashMap<Long, String>();
@@ -260,28 +369,43 @@ public final class DartThreadAnalyzer {
       }
     }
 
-    var stored = loadThreadRoles(program);
-    if (stored == null) {
-      stored = new StoredThreadRoles(new LinkedHashMap<>(), new LinkedHashSet<>());
+    var sources = loadThreadRoleSources(program);
+    boolean hadStored = sources != null;
+    if (sources == null) sources = new LinkedHashMap<>();
+    var previous = resolveThreadRoles(sources);
+    if (sourceKey != null && sourceKey.startsWith("snapshot:")) {
+      sources.remove("legacy");
     }
-    var revoked = mergeAndRevoke(stored, scanProved, scanConflicted);
-    saveThreadRoles(program, stored);
+    boolean hadSource = sourceKey != null && sources.containsKey(sourceKey);
+    if (scanProved.isEmpty() && scanConflicted.isEmpty()) {
+      if (sourceKey != null) sources.remove(sourceKey);
+    } else if (sourceKey != null) {
+      sources.put(sourceKey, new RoleEvidence(scanProved, scanConflicted));
+    }
+    var current = resolveThreadRoles(sources);
+    if (!sources.isEmpty() || hadStored || hadSource) {
+      saveThreadRoleSources(program, sources);
+    }
 
     var provedByOffset = new HashMap<Long, String>();
-    for (var entry : stored.roles().entrySet()) {
+    for (var entry : current.roles().entrySet()) {
       provedByOffset.put(entry.getValue(), entry.getKey());
     }
-    Address start = DartSlotViews.exportedStructure(program, "DartThread", length, monitor);
+    var previousByOffset = new HashMap<Long, String>();
+    for (var entry : previous.roles().entrySet()) {
+      previousByOffset.put(entry.getValue(), entry.getKey());
+    }
+
     try {
-      for (var rev : revoked.entrySet()) {
-        if (rev.getKey() < 0 || rev.getKey() >= length) continue;
-        Address revAddr = start.add(rev.getKey());
-        var primary = program.getSymbolTable().getPrimarySymbol(revAddr);
-        if (primary != null && primary.getSource() == SourceType.ANALYSIS
-            && primary.getName().equals(DartNamespaces.clean(rev.getValue()))) {
-          primary.setName("offset_" + Long.toHexString(rev.getKey()), SourceType.ANALYSIS);
+      if (accesses.isEmpty()) {
+        if (hadStored || hadSource) {
+          reconcileThreadSymbols(program, previousByOffset, provedByOffset);
+          publishThreadStruct(program, 0);
         }
+        return 0;
       }
+      Address start = DartSlotViews.exportedStructure(program, "DartThread", length, monitor);
+      reconcileThreadSymbols(program, previousByOffset, provedByOffset);
       Namespace owner = DartSlotViews.exportedOwner(program, "DartThread");
       var touchedFunctions = new LinkedHashSet<Function>();
       int references = 0;
@@ -319,6 +443,51 @@ public final class DartThreadAnalyzer {
     }
   }
 
+  private static void reconcileThreadSymbols(Program program,
+      Map<Long, String> previousByOffset, Map<Long, String> currentByOffset)
+      throws DuplicateNameException, InvalidInputException {
+    var block = program.getMemory().getBlock("DartSlots_THR");
+    if (block == null) return;
+    Address start = block.getStart();
+    long blockLen = block.getSize();
+    var table = program.getSymbolTable();
+    var listing = program.getListing();
+    for (var prev : previousByOffset.entrySet()) {
+      long offset = prev.getKey();
+      String oldRole = prev.getValue();
+      if (oldRole.equals(currentByOffset.get(offset))) continue;
+      if (offset < 0 || offset >= blockLen) continue;
+      Address addr = start.add(offset);
+      var primary = table.getPrimarySymbol(addr);
+      if (primary != null && primary.getSource() == SourceType.ANALYSIS
+          && primary.getName().equals(DartNamespaces.clean(oldRole))) {
+        primary.setName("offset_" + Long.toHexString(offset), SourceType.ANALYSIS);
+      }
+      String comment = listing.getComment(CommentType.EOL, addr);
+      if (comment != null && comment.startsWith("Offset model; not runtime memory. Structurally proved THR role")) {
+        listing.setComment(addr, CommentType.EOL,
+            "Offset model; not runtime memory. Observed THR byte offset. Field layout unknown.");
+      }
+    }
+    for (var cur : currentByOffset.entrySet()) {
+      long offset = cur.getKey();
+      String newRole = cur.getValue();
+      if (newRole.equals(previousByOffset.get(offset))) continue;
+      if (offset < 0 || offset >= blockLen) continue;
+      Address addr = start.add(offset);
+      var primary = table.getPrimarySymbol(addr);
+      if (primary != null && primary.getSource() == SourceType.ANALYSIS
+          && primary.getName().equals("offset_" + Long.toHexString(offset))) {
+        primary.setName(DartNamespaces.clean(newRole), SourceType.ANALYSIS);
+      }
+      String comment = listing.getComment(CommentType.EOL, addr);
+      if (comment != null && comment.startsWith("Offset model; not runtime memory. Observed THR byte offset")) {
+        listing.setComment(addr, CommentType.EOL,
+            "Offset model; not runtime memory. Structurally proved THR role (" + newRole + ").");
+      }
+    }
+  }
+
   private static void claimRole(String role, long offset, Map<Long, String> claimedOffsets,
       Map<String, Long> scanProved, Set<String> scanConflicted) {
     String prior = claimedOffsets.putIfAbsent(offset, role);
@@ -329,44 +498,6 @@ public final class DartThreadAnalyzer {
     } else {
       scanProved.put(role, offset);
     }
-  }
-
-  private static Map<Long, String> mergeAndRevoke(StoredThreadRoles stored,
-      Map<String, Long> scanProved, Set<String> scanConflicted) {
-    var revoked = new LinkedHashMap<Long, String>();
-    for (String conflictedRole : scanConflicted) {
-      stored.conflicted().add(conflictedRole);
-      Long previousOffset = stored.roles().remove(conflictedRole);
-      if (previousOffset != null) revoked.put(previousOffset, conflictedRole);
-    }
-    for (var entry : scanProved.entrySet()) {
-      String role = entry.getKey();
-      long offset = entry.getValue();
-      if (stored.conflicted().contains(role)) continue;
-      Long existingOffset = stored.roles().get(role);
-      if (existingOffset != null && existingOffset != offset) {
-        stored.roles().remove(role);
-        stored.conflicted().add(role);
-        revoked.put(existingOffset, role);
-        continue;
-      }
-      String collidingRole = null;
-      for (var existing : stored.roles().entrySet()) {
-        if (existing.getValue() == offset && !existing.getKey().equals(role)) {
-          collidingRole = existing.getKey();
-          break;
-        }
-      }
-      if (collidingRole != null) {
-        stored.roles().remove(collidingRole);
-        stored.conflicted().add(collidingRole);
-        stored.conflicted().add(role);
-        revoked.put(offset, collidingRole);
-        continue;
-      }
-      stored.roles().put(role, offset);
-    }
-    return revoked;
   }
 
   /** Publish a sparse /Dart/DartThread structure containing ONLY uniquely proved THR roles. */
@@ -380,8 +511,15 @@ public final class DartThreadAnalyzer {
       long offset = provedThreadOffset(program, role);
       if (offset >= 0 && offset <= 0x40000) proved.put(role, offset);
     }
-    if (proved.isEmpty()) return;
     var dtm = program.getDataTypeManager();
+    if (proved.isEmpty()) {
+      if (dtm.getDataType(DART_CATEGORY, "DartThread") != null) {
+        var empty = new StructureDataType(DART_CATEGORY, "DartThread", 0, dtm);
+        empty.setDescription("No structurally proved Dart Thread fields.");
+        dtm.addDataType(empty, DataTypeConflictHandler.REPLACE_HANDLER);
+      }
+      return;
+    }
     var tagged = dtm.getDataType(DART_CATEGORY, "DartTagged64");
     if (tagged == null || tagged.getLength() != 8) {
       tagged = UnsignedLongLongDataType.dataType;

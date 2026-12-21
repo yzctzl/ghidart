@@ -1141,7 +1141,8 @@ public final class DartSnapshotAnalyzer {
         Address start = snapshot.instructions().add(payload.pcOffset);
         ranges.add(start, start.add(payload.size - 1));
       }
-      int links = ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(program, ranges, monitor);
+      int links = ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(
+          program, "snapshot:" + scope, ranges, monitor);
       log.appendMsg("Dart AOT Objects", scope + ": " + links + " observed THR accesses (no layout required).");
     }, monitor, log) != StepOutcome.FAILED;
     complete &= enhance(program, scope, PublishStep.POOL_REFERENCES, false, () -> {

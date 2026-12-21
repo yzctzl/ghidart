@@ -55,6 +55,9 @@ public final class DartPoolValues {
     IMMUTABLE_LIST,
     CONST_MAP,
     CONST_SET,
+    TYPED_DATA,
+    RECORD,
+    LIBRARY_PREFIX,
     SYMBOL,
     CONST_INSTANCE,
     BASE_OBJECT,
@@ -159,6 +162,11 @@ public final class DartPoolValues {
     map.put("code", cids.code);
     map.put("clazz", cids.clazz);
     map.put("instance", cids.instance);
+    map.put("libraryPrefix", cids.libraryPrefix);
+    map.put("record", cids.record);
+    map.put("typedDataInt8ArrayCid", cids.typedDataInt8ArrayCid);
+    map.put("byteDataViewCid", cids.byteDataViewCid);
+    map.put("typedDataCidStride", cids.typedDataCidStride);
     return map;
   }
 
@@ -320,13 +328,17 @@ public final class DartPoolValues {
           0L, refId, target, null, Kind.BASE_OBJECT, summary, token, null, null, tag, "base", List.of());
     }
 
-    // 2b. String record (file-backed or inherited)
+    // 2b. String record (file-backed, empty "", or inherited)
     if (obj != null && ("String".equals(str(obj, "kind")) || obj.has("inheritedString"))) {
       Address payload = null;
       String text = null;
       if (obj.has("payload")) {
         payload = program.getAddressFactory().getAddress(str(obj, "payload"));
         if (payload != null) text = readFileString(program, payload);
+      }
+      if (text == null && obj.has("length") && obj.get("length").isJsonPrimitive()
+          && obj.get("length").getAsInt() == 0) {
+        text = "";
       }
       if (text == null && obj.has("inheritedString") && obj.get("inheritedString").isJsonObject()) {
         text = str(obj.getAsJsonObject("inheritedString"), "value");
@@ -529,6 +541,47 @@ public final class DartPoolValues {
           0L, refId, target, null, Kind.IMMUTABLE_LIST, summary, token, null, null, "List", "collection", classes);
     }
 
+    // 2r-bis. TypedData (Int32List, Uint8List, Float32List, etc.)
+    if (isTypedData(cids, obj, cid)) {
+      var scalars = serializedScalars(obj);
+      long len = scalars != null && !scalars.isEmpty() ? scalars.get(0).getAsLong() : -1;
+      long elemSize = scalars != null && scalars.size() > 1 ? scalars.get(1).getAsLong() : -1;
+      Address dataTarget = findFileDataEdge(program, target);
+      String dims = len >= 0 && elemSize > 0 ? "[" + len + " x " + elemSize + "B]"
+          : (len >= 0 ? "[" + len + "]" : "");
+      String summary = "TypedData" + dims + patchSuffix;
+      String token = stable ? "TypedData" + (len >= 0 && elemSize > 0 ? "_" + len + "x" + elemSize + "B" : "")
+          + "_pp_" + Long.toHexString(ppOffset) : null;
+      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
+          0L, refId, target, dataTarget, Kind.TYPED_DATA, summary, token, null, null, "Bytes", "typed_data", List.of());
+    }
+
+    // 2r-ter. Dart 3 Record constant (e.g. const (a, b))
+    if (isRecord(cids, obj, cid)) {
+      var refs = serializedRefs(obj);
+      int count = refs == null ? 0 : refs.size();
+      String preview = previewRecordFields(program, facts, names, cids, target, refs);
+      String summary = "Record" + (preview.isEmpty() ? "[" + count + "]" : preview) + patchSuffix;
+      String token = stable ? "ConstRecord_" + count + "_pp_" + Long.toHexString(ppOffset) : null;
+      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
+          0L, refId, target, null, Kind.RECORD, summary, token, null, null, "Record", "record", List.of());
+    }
+
+    // 2r-quater. LibraryPrefix (deferred import prefix)
+    if (isLibraryPrefix(cids, obj, cid)) {
+      String prefixName = null;
+      if (obj != null && obj.has("declaration") && obj.get("declaration").isJsonObject()) {
+        var decl = obj.getAsJsonObject("declaration");
+        if (decl.has("nameRefId")) {
+          prefixName = resolveRefString(program, facts, target, decl.get("nameRefId").getAsInt());
+        }
+      }
+      String summary = "LibraryPrefix " + (prefixName != null ? previewString(prefixName, 40) : "#" + refId) + patchSuffix;
+      String token = stable ? boundToken("LibraryPrefix::" + sanitizeId(prefixName != null ? prefixName : "prefix_" + refId), ppOffset) : null;
+      return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
+          0L, refId, target, null, Kind.LIBRARY_PREFIX, summary, token, null, null, "Prefix", "library_prefix", List.of());
+    }
+
     // 2s. Immutable / user Instance (including Symbol, Enum, and const Object)
     Address classRec = findInstanceClass(program, facts, names, target);
     if (classRec != null || (obj != null && obj.has("instanceSlots"))
@@ -559,11 +612,12 @@ public final class DartPoolValues {
       Address targetRecord, Address filePayload, String text) {
     String problem = stringLiteralProblem(text);
     boolean fileBacked = isFileBackedString(filePayload, slotRecord, targetRecord);
-    String liftable = (stable && problem == null && fileBacked) ? text : null;
+    String liftable = (stable && problem == null && (fileBacked || text.isEmpty())) ? text : null;
     String preview = previewString(text, 80);
     String summary = "String " + preview + (patchable ? " (patchable)" : "");
+    Address fileTarget = text.isEmpty() ? null : filePayload;
     return new SlotInfo(slotRecord, model, poolRef, index, ppOffset, entryKind, stable, patchable,
-        0L, refId, targetRecord, filePayload, Kind.STRING, summary, null, liftable, problem,
+        0L, refId, targetRecord, fileTarget, Kind.STRING, summary, null, liftable, problem,
         "String", "string", List.of());
   }
 
@@ -814,6 +868,10 @@ public final class DartPoolValues {
       if (obj.has("payload")) {
         Address payload = program.getAddressFactory().getAddress(str(obj, "payload"));
         if (payload != null) text = readFileString(program, payload);
+      }
+      if (text == null && obj.has("length") && obj.get("length").isJsonPrimitive()
+          && obj.get("length").getAsInt() == 0) {
+        text = "";
       }
       if (text == null && obj.has("inheritedString") && obj.get("inheritedString").isJsonObject()) {
         text = str(obj.getAsJsonObject("inheritedString"), "value");
@@ -1438,6 +1496,78 @@ public final class DartPoolValues {
     return null;
   }
 
+  private static boolean isTypedData(Map<String, Integer> cids, JsonObject obj, int cid) {
+    Integer start = cids.get("typedDataInt8ArrayCid");
+    Integer end = cids.get("byteDataViewCid");
+    if (start != null && end != null && start > 0 && end > start && cid >= start && cid <= end) {
+      return true;
+    }
+    if (obj == null || !obj.has("serialized") || !obj.get("serialized").isJsonObject()
+        || obj.has("kind") || obj.has("instanceSlots") || obj.has("declaration")) return false;
+    var ser = obj.getAsJsonObject("serialized");
+    int dataOffset = ser.has("dataOffset") ? ser.get("dataOffset").getAsInt() : -1;
+    int dataLength = ser.has("dataLength") ? ser.get("dataLength").getAsInt() : 0;
+    var refs = serializedRefs(obj);
+    var scalars = serializedScalars(obj);
+    if (dataOffset < 0 || dataLength <= 0 || (refs != null && !refs.isEmpty())
+        || scalars == null || scalars.size() < 2) return false;
+    long len = scalars.get(0).getAsLong();
+    long elemSize = scalars.get(1).getAsLong();
+    return len > 0 && elemSize > 0 && len * elemSize == dataLength;
+  }
+
+  private static boolean isRecord(Map<String, Integer> cids, JsonObject obj, int cid) {
+    if (matchesCid(cids, "record", cid)) return true;
+    if (obj == null || obj.has("kind") || obj.has("instanceSlots") || obj.has("declaration")
+        || obj.has("type") || obj.has("signature") || obj.has("integer")) return false;
+    var refs = serializedRefs(obj);
+    var scalars = serializedScalars(obj);
+    if (refs == null || refs.isEmpty() || scalars == null || scalars.size() != 1) return false;
+    long shape = scalars.get(0).getAsLong();
+    return shape > 0 && (shape & 0xffffL) == refs.size();
+  }
+
+  private static boolean isLibraryPrefix(Map<String, Integer> cids, JsonObject obj, int cid) {
+    if (matchesCid(cids, "libraryPrefix", cid)) return true;
+    if (obj == null || !obj.has("declaration") || !obj.get("declaration").isJsonObject()
+        || obj.has("kind") || obj.has("functionInfo") || obj.has("callSite")) return false;
+    var decl = obj.getAsJsonObject("declaration");
+    int nameRef = decl.has("nameRefId") ? decl.get("nameRefId").getAsInt() : -1;
+    int ownerRef = decl.has("ownerRefId") ? decl.get("ownerRefId").getAsInt() : -1;
+    int sigRef = decl.has("signatureRefId") ? decl.get("signatureRefId").getAsInt() : -1;
+    var refs = serializedRefs(obj);
+    var scalars = serializedScalars(obj);
+    return nameRef > 0 && ownerRef < 0 && sigRef < 0
+        && refs != null && refs.size() == 2 && scalars != null && scalars.size() == 2;
+  }
+
+  private static Address findFileDataEdge(Program program, Address target) {
+    for (var edge : DartObjectGraph.from(program, target)) {
+      if (edge.getReferenceType() != RefType.DATA) continue;
+      Address to = edge.getToAddress();
+      if (!DartObjectGraph.isIdentity(program, to)) {
+        var block = program.getMemory().getBlock(to);
+        if (block != null && block.isLoaded() && block.isInitialized() && !block.isArtificial()) {
+          return to;
+        }
+      }
+    }
+    return null;
+  }
+
+  private static String previewRecordFields(Program program, StringPropertyMap facts,
+      StringPropertyMap names, Map<String, Integer> cids, Address target, JsonArray refs) {
+    if (refs == null || refs.isEmpty()) return "()";
+    int shown = Math.min(refs.size(), 3);
+    var items = new ArrayList<String>(shown);
+    for (int i = 0; i < shown; i++) {
+      Address a = refAddress(program, target, refs.get(i).getAsInt());
+      items.add(describeValueRef(program, facts, names, cids, a, 1));
+    }
+    if (refs.size() > shown) items.add("…");
+    return "(" + String.join(", ", items) + ")";
+  }
+
   private static String resolveRefString(Program program, StringPropertyMap facts, Address sibling,
       int refId) {
     Address a = refAddress(program, sibling, refId);
@@ -1446,7 +1576,14 @@ public final class DartPoolValues {
     if (obj == null) return null;
     if (obj.has("payload")) {
       Address payload = program.getAddressFactory().getAddress(str(obj, "payload"));
-      if (payload != null) return readFileString(program, payload);
+      if (payload != null) {
+        String s = readFileString(program, payload);
+        if (s != null) return s;
+      }
+    }
+    if (obj.has("length") && obj.get("length").isJsonPrimitive() && obj.get("length").getAsInt() == 0
+        && "String".equals(str(obj, "kind"))) {
+      return "";
     }
     if (obj.has("inheritedString") && obj.get("inheritedString").isJsonObject()) {
       return str(obj.getAsJsonObject("inheritedString"), "value");

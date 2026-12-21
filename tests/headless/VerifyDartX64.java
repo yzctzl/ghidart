@@ -589,6 +589,60 @@ public class VerifyDartX64 extends GhidraScript {
     String staticC = decompile(staticLoadFn);
     require(staticC.contains("THR->field_table_values->MyClass__token"),
         "Expected typed DartStaticFieldTable field MyClass__token: " + staticC);
+
+    // 4. Empty String ("", length=0), TypedData, Record, and LibraryPrefix PP slots.
+    Address emptyStrRec = anchor.add(20 * 8L);
+    Address emptyStrSlot = anchor.add(21 * 8L);
+    Address typedDataRec = anchor.add(22 * 8L);
+    Address typedDataSlot = anchor.add(23 * 8L);
+    Address recordRec = anchor.add(24 * 8L);
+    Address recordSlot = anchor.add(25 * 8L);
+    Address prefixNameRec = anchor.add(26 * 8L);
+    Address prefixRec = anchor.add(27 * 8L);
+    Address prefixSlot = anchor.add(28 * 8L);
+
+    facts.add(emptyStrRec, "{\"kind\":\"String\",\"encoding\":\"latin1\",\"length\":0,\"payload\":\"00001000\","
+        + "\"serialized\":{\"refId\":20,\"cid\":93,\"references\":[],\"scalars\":[0],\"dataOffset\":0,\"dataLength\":0}}");
+    facts.add(emptyStrSlot, "{\"poolRef\":1,\"index\":5,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":20,\"imm\":0,\"stableTaggedBits\":17}");
+    DartObjectGraph.link(p, emptyStrSlot, emptyStrRec, RefType.DATA);
+
+    facts.add(typedDataRec, "{\"serialized\":{\"refId\":22,\"cid\":132,\"references\":[],"
+        + "\"scalars\":[16,4,-1],\"dataOffset\":64,\"dataLength\":64}}");
+    DartObjectGraph.link(p, typedDataRec, toAddr(0x1040), RefType.DATA);
+    facts.add(typedDataSlot, "{\"poolRef\":1,\"index\":6,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":22,\"imm\":0,\"stableTaggedBits\":17}");
+    DartObjectGraph.link(p, typedDataSlot, typedDataRec, RefType.DATA);
+
+    facts.add(recordRec, "{\"serialized\":{\"refId\":24,\"cid\":67,\"references\":[17,11],"
+        + "\"scalars\":[2],\"dataOffset\":-1,\"dataLength\":0}}");
+    facts.add(recordSlot, "{\"poolRef\":1,\"index\":7,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":24,\"imm\":0,\"stableTaggedBits\":17}");
+    DartObjectGraph.link(p, recordSlot, recordRec, RefType.DATA);
+
+    facts.add(prefixNameRec, "{\"inheritedString\":{\"value\":\"deferred_pkg\"}}");
+    facts.add(prefixRec, "{\"declaration\":{\"cid\":46,\"refId\":27,\"nameRefId\":26,\"ownerRefId\":-1,\"signatureRefId\":-1},"
+        + "\"serialized\":{\"refId\":27,\"cid\":46,\"references\":[26,11],\"scalars\":[1,1],\"dataOffset\":-1,\"dataLength\":0}}");
+    facts.add(prefixSlot, "{\"poolRef\":1,\"index\":8,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":27,\"imm\":0,\"stableTaggedBits\":17}");
+    DartObjectGraph.link(p, prefixSlot, prefixRec, RefType.DATA);
+
+    var emptyInfo = ghidart.snapshot.DartPoolValues.describeSlotRecord(p, emptyStrSlot);
+    require(emptyInfo != null && emptyInfo.kind() == ghidart.snapshot.DartPoolValues.Kind.STRING
+        && "String \"\"".equals(emptyInfo.summary()) && "".equals(emptyInfo.stringLiteral()),
+        "Expected empty String \"\", got: " + emptyInfo);
+    var tdInfo = ghidart.snapshot.DartPoolValues.describeSlotRecord(p, typedDataSlot);
+    require(tdInfo != null && tdInfo.kind() == ghidart.snapshot.DartPoolValues.Kind.TYPED_DATA
+        && "TypedData[16 x 4B]".equals(tdInfo.summary()) && toAddr(0x1040).equals(tdInfo.fileTarget()),
+        "Expected TypedData[16 x 4B] with fileTarget, got: " + tdInfo);
+    var recInfo = ghidart.snapshot.DartPoolValues.describeSlotRecord(p, recordSlot);
+    require(recInfo != null && recInfo.kind() == ghidart.snapshot.DartPoolValues.Kind.RECORD
+        && recInfo.summary().contains("\"zhCn\"") && recInfo.summary().contains("null"),
+        "Expected Record(\"zhCn\", null), got: " + recInfo);
+    var preInfo = ghidart.snapshot.DartPoolValues.describeSlotRecord(p, prefixSlot);
+    require(preInfo != null && preInfo.kind() == ghidart.snapshot.DartPoolValues.Kind.LIBRARY_PREFIX
+        && preInfo.summary().contains("deferred_pkg"),
+        "Expected LibraryPrefix deferred_pkg, got: " + preInfo);
   }
 
   private String overrideName(long site) {

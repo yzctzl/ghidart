@@ -1,6 +1,7 @@
 import ghidart.analysis.DartConstantPool;
 import ghidart.analysis.DartFunctionAnalyzer;
 import ghidart.analysis.DartPoolReferences;
+import ghidart.analysis.DartThreadAnalyzer;
 import ghidart.analysis.DartValueAnalyzer;
 import ghidart.listing.DartSlotViews;
 import ghidart.snapshot.DartClusterParser;
@@ -291,11 +292,11 @@ public class VerifyDartLifecycle extends GhidraScript {
     var fBarrier1 = discover(0x1140,
         "554889e5448a5fff41c1eb0245235e50448458ff740741ff96a00500004889f85dc3");
     var region1 = fGuard.getBody().union(fBarrier1.getBody());
-    DartSlotViews.publishThreadAccesses(p, region1, monitor);
+    DartThreadAnalyzer.publishThreadAccesses(p, region1, monitor);
 
-    require(DartSlotViews.provedThreadOffset(p, "stack_limit") == 0x38,
+    require(DartThreadAnalyzer.provedThreadOffset(p, "stack_limit") == 0x38,
         "Initial stack_limit offset must be 0x38");
-    require(DartSlotViews.provedThreadOffset(p, "write_barrier_mask") == 0x50,
+    require(DartThreadAnalyzer.provedThreadOffset(p, "write_barrier_mask") == 0x50,
         "Initial write_barrier_mask offset must be 0x50");
 
     // 1. User renames THR:0x38 symbol to a custom name.
@@ -305,16 +306,16 @@ public class VerifyDartLifecycle extends GhidraScript {
     require(limitSym != null, "Expected symbol at THR:0x38");
     limitSym.setName("user_custom_limit", SourceType.USER_DEFINED);
 
-    require(DartSlotViews.provedThreadOffset(p, "stack_limit") == 0x38,
+    require(DartThreadAnalyzer.provedThreadOffset(p, "stack_limit") == 0x38,
         "Renaming THR symbol must NOT break provedThreadOffset(\"stack_limit\")");
-    DartSlotViews.publishThreadStruct(p, 0x600);
+    DartThreadAnalyzer.publishThreadStruct(p, 0x600);
     var dt = p.getDataTypeManager().getDataType(new CategoryPath("/Dart"), "DartThread");
     require(dt instanceof Structure s && s.getComponentAt(0x38) != null
         && "stack_limit".equals(s.getComponentAt(0x38).getFieldName()),
         "DartThread struct must still contain stack_limit after user renames THR symbol");
 
     // Re-running publishThreadAccesses must preserve user's custom symbol name.
-    DartSlotViews.publishThreadAccesses(p, region1, monitor);
+    DartThreadAnalyzer.publishThreadAccesses(p, region1, monitor);
     var limitSymAfter = p.getSymbolTable().getPrimarySymbol(limitAddr);
     require(limitSymAfter != null && "user_custom_limit".equals(limitSymAfter.getName()),
         "Re-running publishThreadAccesses must preserve USER_DEFINED THR symbol");
@@ -323,9 +324,9 @@ public class VerifyDartLifecycle extends GhidraScript {
     var fBarrierConflict = discover(0x1180,
         "554889e5448a5fff41c1eb0245235e58448458ff740741ff96a00500004889f85dc3");
     var region2 = region1.union(fBarrierConflict.getBody());
-    DartSlotViews.publishThreadAccesses(p, region2, monitor);
+    DartThreadAnalyzer.publishThreadAccesses(p, region2, monitor);
 
-    require(DartSlotViews.provedThreadOffset(p, "write_barrier_mask") == -1,
+    require(DartThreadAnalyzer.provedThreadOffset(p, "write_barrier_mask") == -1,
         "Conflicting write_barrier_mask offsets (0x50 vs 0x58) must revoke the proved role");
     var oldMaskSym = p.getSymbolTable().getPrimarySymbol(thrSpace.getAddress(0x50));
     require(oldMaskSym != null && !"write_barrier_mask".equals(oldMaskSym.getName()),

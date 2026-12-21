@@ -371,7 +371,7 @@ final class DartFunctionFacts implements AutoCloseable {
       }
     }
     if (!referenced) return false;
-    var local = ghidart.listing.DartSlotViews.attachAmbientRegister(program, function, register, type);
+    var local = DartThreadAnalyzer.attachAmbientRegister(program, function, register, type);
     if (local == null) return false;
     names.add(new Named(local.getSymbol().getID(), local.getName(),
         program.getDataTypeManager().getID(local.getDataType()), 0, 0,

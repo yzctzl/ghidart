@@ -341,9 +341,9 @@ public final class DartValueAnalyzer {
     monitor.initialize(total);
     monitor.setIndeterminate(false);
     var thrReg = program.getRegister("THR");
-    var thrType = ghidart.listing.DartSlotViews.threadPointerType(program);
+    var thrType = DartThreadAnalyzer.threadPointerType(program);
     var gdtReg = program.getRegister("GDT");
-    var gdtType = gdtReg == null ? null : ghidart.listing.DartSlotViews.dispatchTablePointerType(program);
+    var gdtType = gdtReg == null ? null : DartThreadAnalyzer.dispatchTablePointerType(program);
     long visited = 0;
     while (!selected.isEmpty()) {
       monitor.checkCancelled();

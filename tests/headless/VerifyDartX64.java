@@ -70,19 +70,19 @@ public class VerifyDartX64 extends GhidraScript {
     guard(0x1101, "66", true);
     guard(0x1201, "46", false);
     var region = new AddressSet(toAddr(0x1101), toAddr(0x1218));
-    ghidart.listing.DartSlotViews.publishThreadAccesses(p, region, monitor);
+    ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(p, region, monitor);
     var thr = p.getAddressFactory().getAddressSpace("THR");
     var refs = p.getReferenceManager();
     require(refs.getReference(toAddr(0x1105), thr.getAddress(0x38), 1).getReferenceType().isRead()
         && refs.getReference(toAddr(0x1110), thr.getAddress(0x240), 0).getReferenceType().isRead(),
         "THR stack limit and slow path must bind to their memory operands");
-    require(ghidart.listing.DartSlotViews.publishThreadAccesses(p, region, monitor) == 0,
+    require(ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(p, region, monitor) == 0,
         "duplicate THR references on reanalysis");
-    require(ghidart.listing.DartSlotViews.provedThreadOffset(p, "stack_limit") == 0x38,
+    require(ghidart.analysis.DartThreadAnalyzer.provedThreadOffset(p, "stack_limit") == 0x38,
         "structural THR stack_limit role not proved");
-    require(ghidart.listing.DartSlotViews.provedThreadOffset(p, "stack_overflow_stub") == 0x240,
+    require(ghidart.analysis.DartThreadAnalyzer.provedThreadOffset(p, "stack_overflow_stub") == 0x240,
         "structural THR stack_overflow_stub role not proved");
-    require(ghidart.listing.DartSlotViews.threadPointerType(p) != null,
+    require(ghidart.analysis.DartThreadAnalyzer.threadPointerType(p) != null,
         "/Dart/DartThread structure must be published from proved roles");
     require(ghidart.listing.DartNamespaces.findNamespace(p, p.getGlobalNamespace(), "Library") == null,
         "Fresh THR publication must not create legacy Library namespace");
@@ -257,8 +257,8 @@ public class VerifyDartX64 extends GhidraScript {
         "554889e548894317448a5bff41c1eb0245235e50448458ff7405e8610000004889d05dc3");
     var badBarrier = discover(0x1540,
         "554889e5448a5bff41c1eb0345235e50448458ff7405e8250000004889d05dc3");
-    ghidart.listing.DartSlotViews.publishThreadAccesses(p, storeBarrier.getBody(), monitor);
-    require(ghidart.listing.DartSlotViews.provedThreadOffset(p, "write_barrier_mask") == 0x50,
+    ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(p, storeBarrier.getBody(), monitor);
+    require(ghidart.analysis.DartThreadAnalyzer.provedThreadOffset(p, "write_barrier_mask") == 0x50,
         "structural THR write_barrier_mask role not proved");
     var barrierSet = new AddressSet(storeBarrier.getBody());
     barrierSet.add(badBarrier.getBody());
@@ -386,7 +386,7 @@ public class VerifyDartX64 extends GhidraScript {
     // 0x18b8: 41 ff 96 40 02 00 00 eb ec
     var caller = discover(0x18a0,
         "554889e54889fa493b6638760be8ceffffff488950075dc341ff9640020000ebec");
-    ghidart.listing.DartSlotViews.publishThreadAccesses(p, caller.getBody(), monitor);
+    ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(p, caller.getBody(), monitor);
     int published = ghidart.analysis.DartStubContracts.publishStubPrototypes(
         p, "isolate",
         java.util.Map.of("object_store.allocate_mint_without_fpu_regs_stub", autoMint.getEntryPoint()),
@@ -570,15 +570,15 @@ public class VerifyDartX64 extends GhidraScript {
     var thrOwner = ghidart.listing.DartSlotViews.exportedOwner(p, "DartThread");
     ghidart.listing.DartSlotViews.slot(p, thr.getAddress(0x70), thrOwner,
         "field_table_values", "Synthetic field_table_values for static table test", SourceType.ANALYSIS);
-    ghidart.listing.DartSlotViews.recordProvedThreadRole(p, "field_table_values", 0x70);
+    ghidart.analysis.DartThreadAnalyzer.recordProvedThreadRole(p, "field_table_values", 0x70);
     var barrierRegion = new AddressSet(toAddr(0x1a00), toAddr(0x1a90));
-    ghidart.listing.DartSlotViews.publishThreadAccesses(p, barrierRegion, monitor);
+    ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(p, barrierRegion, monitor);
 
-    require(ghidart.listing.DartSlotViews.provedThreadOffset(p, "write_barrier_mask") == 0x50,
+    require(ghidart.analysis.DartThreadAnalyzer.provedThreadOffset(p, "write_barrier_mask") == 0x50,
         "write_barrier_mask not proved");
-    require(ghidart.listing.DartSlotViews.provedThreadOffset(p, "write_barrier_wrapper_RDI") == 0x5a0,
+    require(ghidart.analysis.DartThreadAnalyzer.provedThreadOffset(p, "write_barrier_wrapper_RDI") == 0x5a0,
         "write_barrier_wrapper_RDI not proved");
-    require(ghidart.listing.DartSlotViews.provedThreadOffset(p, "array_write_barrier_entry") == 0x200,
+    require(ghidart.analysis.DartThreadAnalyzer.provedThreadOffset(p, "array_write_barrier_entry") == 0x200,
         "array_write_barrier_entry not proved");
 
     String wbRdiC = decompile(wbRdiFn);

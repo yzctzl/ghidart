@@ -580,7 +580,7 @@ final class DartObjectUses {
         return "ADD".equals(ins.getMnemonicString())
             && DartX64Helpers.threadOffset(ins, 1) >= 0;
       }
-      long heapBase = ghidart.listing.DartSlotViews.provedThreadOffset(program, "heap_base");
+      long heapBase = DartThreadAnalyzer.provedThreadOffset(program, "heap_base");
       return heapBase >= 0 && "MOV".equals(ins.getMnemonicString())
           && DartX64Helpers.threadOffset(ins, 1) == heapBase;
     }

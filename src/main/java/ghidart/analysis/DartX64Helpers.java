@@ -182,21 +182,22 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
     return new BarrierCheck(object, value, mov, jz);
   }
 
-  /** StoreBarrier and ArrayStoreBarrier in assembler_x64.cc.
-   * Matches both PC-relative WriteBarrierWrappers calls and indirect THR calls.
-   */
-  private static DartThreadCalls.Contract barrierAt(Function caller, Instruction call) {
-    var program = caller.getProgram();
-    if (!caller.getBody().contains(call.getAddress())) return null;
-    if (call.getFlowType().isComputed() && threadOffset(call, 0) < 0) return null;
+  private record BarrierCall(BarrierCheck check, Register object, Address after,
+      int pushes, Register movedObject) {}
+
+  /** Match a StoreBarrier or ArrayStoreBarrier slow-path call (shared by ABI recovery and THR role proving). */
+  private static BarrierCall matchBarrierCall(Function optionalCaller, Instruction call) {
+    var program = call.getProgram();
+    if (optionalCaller != null && !optionalCaller.getBody().contains(call.getAddress())) return null;
     var rax = program.getRegister("RAX");
     int pushes = 0;
     Register movedObject = null;
     var cursor = call.getPrevious();
-    for (int i = 0; i < 4 && cursor != null && caller.getBody().contains(cursor.getAddress()); i++) {
+    for (int i = 0; i < 4 && cursor != null
+        && (optionalCaller == null || optionalCaller.getBody().contains(cursor.getAddress())); i++) {
       if (is(cursor, "JZ")) break;
       var next = cursor.getFallThrough();
-      if (next == null || !(i == 0 ? call.getAddress().equals(next) : true)) return null;
+      if (next == null || (i == 0 && !call.getAddress().equals(next))) return null;
       if (is(cursor, "PUSH") && cursor.getRegister(0) != null) {
         pushes++;
       } else if (is(cursor, "MOV") && cursor.getRegister(0) != null && cursor.getRegister(1) != null) {
@@ -218,7 +219,6 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
     var and = test.getPrevious();
     var check = and == null ? null : barrierCheck(and);
     if (check == null || !check.jz().getAddress().equals(cursor.getAddress())) return null;
-    // Verify the JZ skips exactly over the call and any matching POPs.
     Address after = call.getFallThrough();
     for (int i = 0; i < pushes; i++) {
       if (after == null) return null;
@@ -229,11 +229,24 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
     if (after == null || !after.equals(cursor.getFlows()[0])) return null;
     Register object = rax.equals(check.object()) && movedObject != null ? movedObject : check.object();
     if (!BARRIER_REGS.contains(object.getName())) return null;
-    if (program.getRegister("RDX").equals(object) && isArrayStoreBefore(caller, check.mov(), after)) {
+    return new BarrierCall(check, object, after, pushes, movedObject);
+  }
+
+  /** StoreBarrier and ArrayStoreBarrier in assembler_x64.cc.
+   * Matches both PC-relative WriteBarrierWrappers calls and indirect THR calls.
+   */
+  private static DartThreadCalls.Contract barrierAt(Function caller, Instruction call) {
+    if (call.getFlowType().isComputed() && threadOffset(call, 0) < 0) return null;
+    var match = matchBarrierCall(caller, call);
+    if (match == null) return null;
+    if (caller.getProgram().getRegister("RDX").equals(match.object())
+        && isArrayStoreBefore(caller, match.check().mov(), match.after())) {
       return DartStubContracts.fixed(DartTarget.X64, DartStubContracts.Role.ARRAY_BARRIER);
     }
-    return new Helper("__dart_barrier_" + object.getName(),
-        List.of("value", "object"), VoidDataType.dataType, false);
+    return new Helper(
+        DartStubContracts.writeBarrierConvention(DartTarget.X64, match.object().getName()),
+        DartStubContracts.writeBarrierParams(DartTarget.X64, match.object().getName()),
+        VoidDataType.dataType, false);
   }
 
   private static boolean isArrayStoreBefore(Function caller, Instruction mov, Address done) {
@@ -676,58 +689,21 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
    * per-register write_barrier_wrapper_<REG>. Zero hardcoded THR offsets.
    */
   private static String proveBarrierThreadCallRole(Instruction call) {
+    var match = matchBarrierCall(null, call);
+    if (match == null) return null;
     var program = call.getProgram();
-    var rax = program.getRegister("RAX");
-    int pushes = 0;
-    Register movedObject = null;
-    var cursor = call.getPrevious();
-    for (int i = 0; i < 4 && cursor != null; i++) {
-      if (is(cursor, "JZ")) break;
-      var next = cursor.getFallThrough();
-      if (next == null || (i == 0 && !call.getAddress().equals(next))) return null;
-      if (is(cursor, "PUSH") && cursor.getRegister(0) != null) {
-        pushes++;
-      } else if (is(cursor, "MOV") && cursor.getRegister(0) != null && cursor.getRegister(1) != null) {
-        if (rax.equals(cursor.getRegister(1)) && !rax.equals(cursor.getRegister(0))) {
-          movedObject = cursor.getRegister(0);
-        } else if (!rax.equals(cursor.getRegister(0))) {
-          return null;
-        }
-      } else {
-        return null;
-      }
-      var prev = cursor.getPrevious();
-      if (prev == null || !cursor.getAddress().equals(prev.getFallThrough())) return null;
-      cursor = prev;
-    }
-    if (!is(cursor, "JZ") || cursor.getFlows().length != 1) return null;
-    var test = cursor.getPrevious();
-    if (test == null || !cursor.getAddress().equals(test.getFallThrough())) return null;
-    var and = test.getPrevious();
-    var check = and == null ? null : barrierCheck(and);
-    if (check == null || !check.jz().getAddress().equals(cursor.getAddress())) return null;
-    Address after = call.getFallThrough();
-    for (int i = 0; i < pushes; i++) {
-      if (after == null) return null;
-      var pop = program.getListing().getInstructionAt(after);
-      if (!is(pop, "POP")) return null;
-      after = pop.getFallThrough();
-    }
-    if (after == null || !after.equals(cursor.getFlows()[0])) return null;
-    Register object = rax.equals(check.object()) && movedObject != null ? movedObject : check.object();
-    if (!BARRIER_REGS.contains(object.getName())) return null;
-    if (program.getRegister("RDX").equals(object)) {
-      if (isArrayStoreBefore(null, check.mov(), after)) {
+    if (program.getRegister("RDX").equals(match.object())) {
+      if (isArrayStoreBefore(null, match.check().mov(), match.after())) {
         return "array_write_barrier_entry";
       }
-      var store = skipOptionalSmiCheck(check.mov(), after);
-      if (is(store, "MOV") && baseDisp(store, 0, object) != null) {
+      var store = skipOptionalSmiCheck(match.check().mov(), match.after());
+      if (is(store, "MOV") && baseDisp(store, 0, match.object()) != null) {
         return "write_barrier_entry";
       }
       return null;
     }
-    if (pushes == 0 && movedObject == null) {
-      return "write_barrier_wrapper_" + object.getName();
+    if (match.pushes() == 0 && match.movedObject() == null) {
+      return "write_barrier_wrapper_" + match.object().getName();
     }
     return null;
   }

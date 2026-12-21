@@ -1143,7 +1143,7 @@ public final class DartSnapshotAnalyzer {
         Address start = snapshot.instructions().add(payload.pcOffset);
         ranges.add(start, start.add(payload.size - 1));
       }
-      int links = ghidart.listing.DartSlotViews.publishThreadAccesses(program, ranges, monitor);
+      int links = ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(program, ranges, monitor);
       log.appendMsg("Dart AOT Objects", snapshot.scope() + ": " + links + " observed THR accesses (no layout required).");
     }, monitor, log);
     String poolOption = OWNER + "." + snapshot.scope() + ".poolReferences";

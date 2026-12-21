@@ -53,6 +53,29 @@ public final class DartStubContracts {
     };
   }
 
+  /** Canonical write-barrier wrapper calling convention name for {@code target} and {@code register}. */
+  public static String writeBarrierConvention(DartTarget target, String register) {
+    return (target == DartTarget.ARM64 ? "__dart_arm64_barrier_" : "__dart_barrier_") + register;
+  }
+
+  /** Parameter names for a per-register write-barrier wrapper (value-only when object==value reg). */
+  public static List<String> writeBarrierParams(DartTarget target, String register) {
+    boolean singleInput = target == DartTarget.ARM64 ? "x0".equals(register) : "RAX".equals(register);
+    return singleInput ? List.of("value") : List.of("value", "object");
+  }
+
+  public static String guardConvention(DartTarget target) {
+    return fixed(target, Role.GUARD).name();
+  }
+
+  public static String arrayBarrierConvention(DartTarget target) {
+    return fixed(target, Role.ARRAY_BARRIER).name();
+  }
+
+  public static String writeBarrierEntryConvention(DartTarget target) {
+    return target == DartTarget.X64 ? writeBarrierConvention(DartTarget.X64, "RDX") : null;
+  }
+
   /** Apply the proved WriteBarrierWrapper calling convention directly onto a
    * split wrapper function so all callers inherit its save-all GPR semantics
    * during Auto-Analysis without needing per-callsite ABI overrides.
@@ -60,10 +83,9 @@ public final class DartStubContracts {
   public static boolean applyWriteBarrierPrototype(Program program, Function function, String register) {
     if (program == null || function == null || register == null || register.isBlank()) return false;
     var target = DartTarget.of(program);
-    String ccName = (target == DartTarget.ARM64 ? "__dart_arm64_barrier_" : "__dart_barrier_") + register;
-    boolean singleInput = target == DartTarget.ARM64 ? "x0".equals(register) : "RAX".equals(register);
-    List<String> params = singleInput ? List.of("value") : List.of("value", "object");
-    return applyFixedPrototype(program, function, ccName, params, VoidDataType.dataType, false);
+    return applyFixedPrototype(program, function,
+        writeBarrierConvention(target, register),
+        writeBarrierParams(target, register), VoidDataType.dataType, false);
   }
 
   /** Publish proved fixed-ABI calling conventions directly onto runtime stub
@@ -201,6 +223,7 @@ public final class DartStubContracts {
 
   static boolean preservesSpill(String convention) {
     return convention != null && (convention.startsWith("__dart_barrier_")
+        || convention.startsWith("__dart_arm64_barrier_")
         || SPILL_SAFE.contains(convention));
   }
 

@@ -1,4 +1,5 @@
 import ghidart.analysis.DartValueAnalyzer;
+import ghidart.analysis.DartThreadAnalyzer;
 import ghidart.listing.DartSlotViews;
 import ghidart.target.DartTarget;
 import ghidra.app.decompiler.DecompInterface;
@@ -102,14 +103,14 @@ public class VerifyDartCorpus extends GhidraScript {
     } finally {
       dc.dispose();
     }
-    long stackLimit = DartSlotViews.provedThreadOffset(currentProgram, "stack_limit");
-    long writeBarrierMask = DartSlotViews.provedThreadOffset(currentProgram, "write_barrier_mask");
-    long heapBase = DartSlotViews.provedThreadOffset(currentProgram, "heap_base");
-    long dispatchTable = DartSlotViews.provedThreadOffset(currentProgram, "dispatch_table");
-    long nullObject = DartSlotViews.provedThreadOffset(currentProgram, "null_object");
-    long sentinel = DartSlotViews.provedThreadOffset(currentProgram, "sentinel");
-    long fieldTable = DartSlotViews.provedThreadOffset(currentProgram, "field_table_values");
-    long sharedFieldTable = DartSlotViews.provedThreadOffset(currentProgram, "shared_field_table_values");
+    long stackLimit = DartThreadAnalyzer.provedThreadOffset(currentProgram, "stack_limit");
+    long writeBarrierMask = DartThreadAnalyzer.provedThreadOffset(currentProgram, "write_barrier_mask");
+    long heapBase = DartThreadAnalyzer.provedThreadOffset(currentProgram, "heap_base");
+    long dispatchTable = DartThreadAnalyzer.provedThreadOffset(currentProgram, "dispatch_table");
+    long nullObject = DartThreadAnalyzer.provedThreadOffset(currentProgram, "null_object");
+    long sentinel = DartThreadAnalyzer.provedThreadOffset(currentProgram, "sentinel");
+    long fieldTable = DartThreadAnalyzer.provedThreadOffset(currentProgram, "field_table_values");
+    long sharedFieldTable = DartThreadAnalyzer.provedThreadOffset(currentProgram, "shared_field_table_values");
     println(String.format(
         "CORPUS_THR_ROLES stack_limit=%d write_barrier_mask=%d heap_base=%d dispatch_table=%d null_object=%d sentinel=%d field_table_values=%d shared_field_table_values=%d",
         stackLimit, writeBarrierMask, heapBase, dispatchTable, nullObject, sentinel, fieldTable, sharedFieldTable));

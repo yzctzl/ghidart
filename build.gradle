@@ -264,6 +264,7 @@ def offline = { suite, entry, summary ->
     }
 }
 offline('testSnapshotLayouts', 'ghidart.snapshot.SnapshotLayoutTest', 'Check SDK class IDs and code entry rules.')
+offline('testObjectFacts', 'ghidart.snapshot.ObjectFactsTest', 'Check DartObjectFacts, string safety and ABI convention helpers.')
 offline('testCodeIndex', 'CodeIndexTest', 'Check b4a image identity and code ranges on synthetic inputs.')
 offline('verifySamples', 'VerifyB4a', 'Check local b4a exports against their original binaries.').configure {
     maxHeapSize = '512m'
@@ -293,5 +294,5 @@ offline('engineTest', 'ghidart.snapshot.EngineRootsTest', 'Check paired Flutter 
     }
 }
 
-tasks.named('test') { dependsOn 'testCodeIndex', 'testSnapshotLayouts' }
+tasks.named('test') { dependsOn 'testCodeIndex', 'testSnapshotLayouts', 'testObjectFacts' }
 tasks.named('check') { dependsOn 'integrationTest', 'verifyExtension' }

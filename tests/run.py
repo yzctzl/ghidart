@@ -75,6 +75,7 @@ with tempfile.TemporaryDirectory(dir=work) as temp:
                             ("VerifyDartObjectChain", "DART_OBJECT_CHAIN_PASS")])
         seed.write_bytes(bytes.fromhex("c3"))
         run("x64", seed, [("VerifyDartX64", "X64_PASS")], processor="x86")
+        run("pool-thr", seed, [("VerifyDartPoolAndThr", "POOL_THR_PASS")], processor="x86")
         run("lifecycle", seed, [("VerifyDartLifecycle", "LIFECYCLE_PASS")], processor="x86")
     elif suite == "dispatchTest":
         for i, binary in enumerate(inputs):

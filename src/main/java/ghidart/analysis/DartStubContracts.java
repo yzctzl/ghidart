@@ -65,11 +65,11 @@ public final class DartStubContracts {
   }
 
   public static String guardConvention(DartTarget target) {
-    return fixed(target, Role.GUARD).name();
+    return conventionName(target, Role.GUARD);
   }
 
   public static String arrayBarrierConvention(DartTarget target) {
-    return fixed(target, Role.ARRAY_BARRIER).name();
+    return conventionName(target, Role.ARRAY_BARRIER);
   }
 
   public static String writeBarrierEntryConvention(DartTarget target) {
@@ -180,30 +180,41 @@ public final class DartStubContracts {
     public String prototype(Program program) { return null; }
   }
 
-  static Fixed fixed(DartTarget target, Role role) {
+  static String conventionName(DartTarget target, Role role) {
     String prefix = target == DartTarget.ARM64 ? "__dart_arm64_" : "__dart_";
-    var nothing = VoidDataType.dataType;
     return switch (role) {
-      case GUARD_FPU -> new Fixed(role, prefix + "stack_check", List.of(), nothing, false);
-      case GUARD, NULL_ERROR -> new Fixed(role, prefix + "guard", List.of(), nothing, role == Role.NULL_ERROR);
-      case LATE_INITIALIZATION_ERROR -> new Fixed(role, prefix + "late_error", List.of("field"), nothing, true);
-      case MINT, MINT_FPU -> new Fixed(role, prefix + (role == Role.MINT ? "mint" : "mint_fpu"),
-          List.of(), Undefined8DataType.dataType, false);
-      case ARRAY_BARRIER -> new Fixed(role, prefix + "array_barrier",
-          List.of("value", "object", "slot"), nothing, false);
-      // RangeError never returns, so FPU-saving and non-FPU variants share one model.
-      case RANGE_ERROR, RANGE_ERROR_FPU -> new Fixed(role, prefix + "range_error",
-          List.of("length", "index"), nothing, true);
-      // GenerateTTSCall uses a direct target for an instantiated type.
-      // The instance survives success. Cache and type registers are VM state.
-      case TYPE_TEST -> new Fixed(role, "__dart_type_test", List.of("instance"), nothing, false);
+      case GUARD_FPU -> prefix + "stack_check";
+      case GUARD, NULL_ERROR -> prefix + "guard";
+      case LATE_INITIALIZATION_ERROR -> prefix + "late_error";
+      case MINT -> prefix + "mint";
+      case MINT_FPU -> prefix + "mint_fpu";
+      case ARRAY_BARRIER -> prefix + "array_barrier";
+      case RANGE_ERROR, RANGE_ERROR_FPU -> prefix + "range_error";
+      case TYPE_TEST -> "__dart_type_test";
       case STATIC_INIT -> {
         if (target == DartTarget.ARM64) {
           throw new IllegalArgumentException("ARM64 static initializer selects x0 or x2 dynamically");
         }
-        yield new Fixed(role, "__dart_static_init", List.of("field"),
-            Undefined8DataType.dataType, false);
+        yield "__dart_static_init";
       }
+    };
+  }
+
+  static Fixed fixed(DartTarget target, Role role) {
+    String cc = conventionName(target, role);
+    var nothing = VoidDataType.dataType;
+    return switch (role) {
+      case GUARD_FPU -> new Fixed(role, cc, List.of(), nothing, false);
+      case GUARD, NULL_ERROR -> new Fixed(role, cc, List.of(), nothing, role == Role.NULL_ERROR);
+      case LATE_INITIALIZATION_ERROR -> new Fixed(role, cc, List.of("field"), nothing, true);
+      case MINT, MINT_FPU -> new Fixed(role, cc, List.of(), Undefined8DataType.dataType, false);
+      case ARRAY_BARRIER -> new Fixed(role, cc, List.of("value", "object", "slot"), nothing, false);
+      // RangeError never returns, so FPU-saving and non-FPU variants share one model.
+      case RANGE_ERROR, RANGE_ERROR_FPU -> new Fixed(role, cc, List.of("length", "index"), nothing, true);
+      // GenerateTTSCall uses a direct target for an instantiated type.
+      // The instance survives success. Cache and type registers are VM state.
+      case TYPE_TEST -> new Fixed(role, cc, List.of("instance"), nothing, false);
+      case STATIC_INIT -> new Fixed(role, cc, List.of("field"), Undefined8DataType.dataType, false);
     };
   }
 
@@ -215,7 +226,7 @@ public final class DartStubContracts {
     for (var target : DartTarget.values()) {
       for (var role : List.of(Role.GUARD, Role.GUARD_FPU, Role.MINT, Role.MINT_FPU,
           Role.ARRAY_BARRIER, Role.TYPE_TEST)) {
-        names.add(fixed(target, role).name());
+        names.add(conventionName(target, role));
       }
     }
     return Set.copyOf(names);

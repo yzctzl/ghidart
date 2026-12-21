@@ -60,8 +60,8 @@ incomplete stages; existing valid results and user edits are preserved.
   path or a parent AOT binary for a loading unit here. Function settings include
   ABI-only recovery, a per-function timeout (20 seconds by default), PP/THR/HBS
   naming, and optional observed memory shapes. Automatic analysis and menu tasks share the program settings.
-- **Dart → Browse Dart Records** provides overview, function entries, value chain,
-  PP/THR, characters and raw-record views. It reads saved facts; **Analyze Function…**
+- **Dart → Browse Dart Records** & **Dart Explorer** provide overview, function entries, value chain,
+  PP/THR, decoded const fields, library/class tree browsing, and raw-record views. They read saved facts; **Analyze Function…**
   prepares missing function evidence. Browsing does not start decompilation.
 - **Dart → Advanced** retains boundary-only import, recovery from a selected code
   region, individual b4a/snapshot stages and Console diagnostics. These are for
@@ -85,7 +85,8 @@ incomplete stages; existing valid results and user edits are preserved.
 The x64 backend supports managed Dart calls, snapshot and b4a imports, and
 direct object-pool loads. Native runtime transitions and FFI callback tables
 still have ARM64-specific rules. On Windows, import the Flutter ELF
-`data/app.so`. PE files are outside the current scope.
+`data/app.so` (PE AOT main binaries are outside the current scope; matching
+PE `flutter_windows.dll` engines can still be read for stub-table alignment).
 
 ARM64 machine-code analysis targets Dart 2.10 onward. Snapshot decoding covers
 selected layouts. The release baseline is **Dart 3.14.2**, tested with normal and

@@ -36,7 +36,7 @@ Android 通常只需 `libapp.so`。如果快照里的预定义符号数量发生
 ### 常用选项和排错
 
 - **Dart → Settings…** 保存程序与函数设置。可指定 `b4a.json`，或为延迟加载单元指定父 AOT 文件。函数设置包括仅恢复 ABI、单函数超时（默认 20 秒）、PP/THR/HBS 命名，以及可选的内存访问形状推断。自动分析与菜单任务共用程序设置。
-- **Dart → Browse Dart Records** 提供总览、函数入口、值链、PP/THR、字符和原始记录视图。它只读取已有事实；缺少函数分析时，可用 **Analyze Function…** 补齐。浏览不会启动反编译。
+- **Dart → Browse Dart Records** 与 **Dart Explorer** 提供总览、函数入口、值链、PP/THR、常量实例字段解码、库/类树浏览和原始记录视图。它们只读取已有事实；缺少函数分析时，可用 **Analyze Function…** 补齐。浏览不会启动反编译。
 - **Dart → Advanced** 保留仅边界导入、指定代码区域的机器码恢复、单独的 b4a/快照阶段及 Console 诊断。这些用于特殊恢复和排查，不是正常分析前必须逐个运行的步骤。
 - Dart 界面通过 Ghidra 原生 CodeBrowser 插件配置加载。若曾被禁用，在 **File → Configure** 启用 **Dart analysis and records** 并保存工具。打开 Dart 程序时添加 Listing 的 **Dart Analysis** 字段。**Advanced → Print Diagnostics…** 可选择向 Console 输出原始记录、函数值使用、池证据或完整字符。已知地址、长度和编码时，可应用 `dart_chars8` 或 `dart_chars16le`，在 **Bytes** 修改原始码元。
 - **旧数据库。** 接受语言升级后保存。边界或原型改变后重跑 **Analyze Functions…**；旧分析设置在首次使用时迁移。更换 JSON 代次或快照映射时，应重新导入到新数据库。Dart 2.10–2.18 的数据库若早于入口修正，也应重新导入。
@@ -46,7 +46,7 @@ Android 通常只需 `libapp.so`。如果快照里的预定义符号数量发生
 
 **项目仍处于实验阶段，正确性和稳定性只在选定样本上验证过。**
 
-x64 已接入 Dart 托管调用、快照和 b4a 导入，以及直接从对象池加载常量的分析。进入原生运行时的调用和 FFI 回调表目前只有 ARM64 的专门规则。分析 Windows Flutter 应用时，请导入 ELF 格式的 `data/app.so`，目前不支持 PE 文件。
+x64 已接入 Dart 托管调用、快照和 b4a 导入，以及直接从对象池加载常量的分析。进入原生运行时的调用和 FFI 回调表目前只有 ARM64 的专门规则。分析 Windows Flutter 应用时，请导入 ELF 格式的 `data/app.so`（目前不支持将 PE 作为 AOT 主目标二进制导入，但支持读取匹配的 PE `flutter_windows.dll` 引擎以对齐 Stub 表）。
 
 ARM64 机器码分析以 Dart 2.10 为目标起点，快照解析覆盖已适配的格式。发布基线为 **Dart 3.14.2**，已实测普通与混淆的 ARM64 ELF 快照、SIMD 常量及未知快照 hash。历史回归覆盖 **21 个选定版本的 42 份 ELF 样本**，此前另有两份 Mach-O 样本通过验证。原生反编译抽查仍保留已知的字符串字面量交付缺口。并非每个 SDK 版本和平台组合都已实测，本轮也未新增 3.14.2 Mach-O 验证。 [各类验收分别能说明什么](doc/GUIDE.zh-CN.md#这几种验收分别能说明什么)。
 

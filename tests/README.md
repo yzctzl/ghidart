@@ -10,8 +10,9 @@ It needs no Dart SDK, b4a export or downloaded app.
 | --- | --- | --- | --- |
 | Extension contents and language dependencies | `verifyExtension` | [Build](../build.gradle) | Built ZIP and language declarations, in `check` |
 | SDK class IDs, deferred code and entry offsets | `testSnapshotLayouts` | [Layout checks](offline/SnapshotLayoutTest.java) | Synthetic, in `check` |
+| Object facts, patchability, string safety and ABI conventions | `testObjectFacts` | [ObjectFactsTest](offline/ObjectFactsTest.java) | Synthetic, in `check` via `test` |
 | Image identity, slice offsets, entry roles or invalid ranges | `testCodeIndex` | [CodeIndexTest](offline/CodeIndexTest.java) | Synthetic, in `check` via `test` |
-| Analysis lifecycle, dispatch, field access or literals | `integrationTest` | [Task flow](headless/VerifyDartTaskFlow.java), [object chain](headless/VerifyDartObjectChain.java), [x64](headless/VerifyDartX64.java) | Synthetic, in `check` |
+| Analysis lifecycle, dispatch, PP/THR, field access or literals | `integrationTest` | [Task flow](headless/VerifyDartTaskFlow.java), [object chain](headless/VerifyDartObjectChain.java), [x64](headless/VerifyDartX64.java), [pool & THR](headless/VerifyDartPoolAndThr.java), [lifecycle](headless/VerifyDartLifecycle.java) | Synthetic, in `check` |
 | Binary and b4a pairing | `verifySamples` | [VerifyB4a](offline/VerifyB4a.java) | Sample directories |
 | VM roots or Flutter engine pairing | `engineTest` | [EngineRootsTest](offline/EngineRootsTest.java) | Paired images |
 | Dynamic call arguments and returned fields | `dispatchTest` | [Dispatch](headless/VerifyDartDispatch.java) | Compiled [Dart fixture](fixtures/dispatch.dart), no sidecar |

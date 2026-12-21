@@ -25,6 +25,7 @@ public final class ObjectFactsTest {
     testStringLiteralSafety();
     testStubCallingConventions();
     testThreadRoleSourceLifecycle();
+    testStackOverflowSlots();
     testLayerBoundaries();
     System.out.println("ObjectFactsTest passed");
   }
@@ -140,6 +141,22 @@ public final class ObjectFactsTest {
     var r6 = DartThreadAnalyzer.resolveThreadRoles(sources);
     require(r6.roles().isEmpty() && r6.conflicted().isEmpty(),
         "Clearing all sources must leave zero proved roles");
+  }
+
+  private static void testStackOverflowSlots() {
+    String primary = "stack_overflow_stub";
+    String alt = "stack_overflow_stub_alt";
+    var sources = new LinkedHashMap<String, DartThreadAnalyzer.RoleEvidence>();
+    sources.put("vm", new DartThreadAnalyzer.RoleEvidence(Map.of(primary, 0x248L), Set.of()));
+    sources.put("isolate", new DartThreadAnalyzer.RoleEvidence(
+        Map.of(primary, 0x240L, alt, 0x248L), Set.of()));
+    var pair = DartThreadAnalyzer.resolveThreadRoles(sources);
+    require(pair.roles().equals(Map.of(primary, 0x240L, alt, 0x248L)),
+        "Adjacent guard slots must agree regardless of local frequency");
+    sources.put("vm", new DartThreadAnalyzer.RoleEvidence(Map.of(primary, 0x260L), Set.of()));
+    var conflict = DartThreadAnalyzer.resolveThreadRoles(sources);
+    require(conflict.roles().isEmpty() && conflict.conflicted().contains(primary),
+        "Three guard slots must not leave a stale alternate");
   }
 
   private static void testLayerBoundaries() throws IOException {

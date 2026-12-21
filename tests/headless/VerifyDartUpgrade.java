@@ -52,12 +52,16 @@ public class VerifyDartUpgrade extends GhidraScript {
     String closureName = findClosureStructName(p);
     Structure closureDt = null;
     ghidra.program.model.data.DataTypeComponent freshCtxComp = null;
+    String expectedTagged = null;
     if (closureName != null) {
       closureDt = (Structure) p.getDataTypeManager().getDataType(new CategoryPath("/Dart/L2/isolate"), closureName);
       freshCtxComp = findField(closureDt, "context");
-      require(freshCtxComp != null && "DartTagged64".equals(freshCtxComp.getDataType().getName()),
-          "Fresh Closure.context must be DartTagged64 (not Context*), got: "
-              + (freshCtxComp == null ? "null" : freshCtxComp.getDataType().getName()));
+      require(freshCtxComp != null && (freshCtxComp.getLength() == 4 || freshCtxComp.getLength() == 8),
+          "Missing or invalid Closure.context");
+      expectedTagged = "DartTagged" + (freshCtxComp.getLength() * 8);
+      require(expectedTagged.equals(freshCtxComp.getDataType().getName()),
+          "Fresh Closure.context must be " + expectedTagged + ", got: "
+              + freshCtxComp.getDataType().getName());
     }
 
     println("FRESH_BASELINE kinds=" + freshKinds + " ppXrefs=" + freshPpXrefs
@@ -92,11 +96,11 @@ public class VerifyDartUpgrade extends GhidraScript {
 
     // Over-type Closure.context back to Context* ("Captured lexical Context")
     var contextName = findContextStructName(p);
-    if (closureDt != null && freshCtxComp != null && contextName != null) {
+    if (closureDt != null && freshCtxComp.getLength() == 8 && contextName != null) {
       var ctxStruct = (Structure) p.getDataTypeManager().getDataType(new CategoryPath("/Dart/L2/isolate"), contextName);
       var ctxPtr = new PointerTypedef("Tagged_" + ctxStruct.getName(), ctxStruct, 8, p.getDataTypeManager(), 1L);
       closureDt.replaceAtOffset(freshCtxComp.getOffset(), ctxPtr, 8, "context", "Captured lexical Context");
-      require(!findField(closureDt, "context").getDataType().getName().equals("DartTagged64"),
+      require(!expectedTagged.equals(findField(closureDt, "context").getDataType().getName()),
           "Precondition: Closure.context downgraded to Context*");
     }
 
@@ -119,6 +123,12 @@ public class VerifyDartUpgrade extends GhidraScript {
     var log = new MessageLog();
     require(new DartStartupAnalyzer().added(p, new AddressSet(p.getMemory()), monitor, log),
         "DartStartupAnalyzer.added failed: " + log);
+
+    // A forced refresh may have failed with the current version already stamped.
+    String retry = "ghidart.L2.isolate.slotViews";
+    l2Opts.setString(retry + ".error", "Interrupted view refresh");
+    require(DartStartupAnalyzer.analyzeProgram(p, monitor, log), "Retry failed: " + log);
+    require(l2Opts.getString(retry + ".error", null) == null, "Failed current view was not retried");
 
     // 4. Assert 100% parity with fresh import + user edits preserved!
     require(gOpts.getInt("programPipeline", 0) == 2, "Upgrade must advance programPipeline to 2");
@@ -143,8 +153,8 @@ public class VerifyDartUpgrade extends GhidraScript {
 
     if (closureDt != null) {
       var upgradedCtxComp = findField(closureDt, "context");
-      require(upgradedCtxComp != null && "DartTagged64".equals(upgradedCtxComp.getDataType().getName()),
-          "Upgrade must repair Closure.context back to DartTagged64, got: "
+      require(upgradedCtxComp != null && expectedTagged.equals(upgradedCtxComp.getDataType().getName()),
+          "Upgrade must repair Closure.context back to " + expectedTagged + ", got: "
               + (upgradedCtxComp == null ? "null" : upgradedCtxComp.getDataType().getName()));
     }
 

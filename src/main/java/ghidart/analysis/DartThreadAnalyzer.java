@@ -106,6 +106,23 @@ public final class DartThreadAnalyzer {
         }
       }
     }
+    // Both guards share an ABI. A source may observe just the second slot or
+    // label the pair in reverse order. Assign names only after taking the union.
+    String guard = "stack_overflow_stub";
+    String alternate = "stack_overflow_stub_alt";
+    var guards = new java.util.TreeSet<Long>();
+    for (String name : List.of(guard, alternate)) {
+      var offsets = roleOffsets.remove(name);
+      if (offsets != null) guards.addAll(offsets);
+    }
+    if (conflicted.contains(guard) || conflicted.contains(alternate)
+        || guards.size() > 2 || (guards.size() == 2 && guards.last() - guards.first() != 8)) {
+      conflicted.add(guard);
+      conflicted.add(alternate);
+    } else if (!guards.isEmpty()) {
+      roleOffsets.put(guard, Set.of(guards.first()));
+      if (guards.size() == 2) roleOffsets.put(alternate, Set.of(guards.last()));
+    }
     var roles = new LinkedHashMap<String, Long>();
     var offsetOwners = new LinkedHashMap<Long, List<String>>();
     for (var entry : roleOffsets.entrySet()) {
@@ -276,7 +293,7 @@ public final class DartThreadAnalyzer {
     var target = DartTarget.of(program);
     var root = new Varnode(thr.getAddress(), thr.getMinimumByteSize());
     var accesses = new LinkedHashMap<Long, List<ThreadAccess>>();
-    var roleCandidates = new LinkedHashMap<String, Map<Long, Integer>>();
+    var roleCandidates = new LinkedHashMap<String, Set<Long>>();
     var gdtFunctions = new LinkedHashSet<Function>();
     var fm = program.getFunctionManager();
     long length = 0;
@@ -308,8 +325,7 @@ public final class DartThreadAnalyzer {
                       ? DartArm64Helpers.proveThreadRole(instruction, offset)
                       : null;
               if (role != null) {
-                roleCandidates.computeIfAbsent(role, unused -> new HashMap<>())
-                    .merge(offset, 1, Integer::sum);
+                roleCandidates.computeIfAbsent(role, unused -> new LinkedHashSet<>()).add(offset);
               }
             }
             length = Math.max(length, offset + width);
@@ -349,22 +365,14 @@ public final class DartThreadAnalyzer {
     var claimedOffsets = new HashMap<Long, String>();
     for (var entry : roleCandidates.entrySet()) {
       String role = entry.getKey();
-      var counts = entry.getValue();
-      if (counts.size() == 1) {
-        long offset = counts.keySet().iterator().next();
-        claimRole(role, offset, claimedOffsets, scanProved, scanConflicted);
-      } else if ("stack_overflow_stub".equals(role) && counts.size() == 2) {
-        var sorted = counts.keySet().stream().sorted().toList();
-        long lo = sorted.get(0), hi = sorted.get(1);
-        if (hi - lo == 8) {
-          long primary = counts.get(lo) >= counts.get(hi) ? lo : hi;
-          long alt = primary == lo ? hi : lo;
-          claimRole("stack_overflow_stub", primary, claimedOffsets, scanProved, scanConflicted);
-          claimRole("stack_overflow_stub_alt", alt, claimedOffsets, scanProved, scanConflicted);
-        } else {
-          scanConflicted.add(role);
-        }
-      } else if (counts.size() > 1) {
+      var offsets = entry.getValue();
+      if (offsets.size() == 1) {
+        claimRole(role, offsets.iterator().next(), claimedOffsets, scanProved, scanConflicted);
+      } else if ("stack_overflow_stub".equals(role) && offsets.size() == 2) {
+        var pair = offsets.stream().sorted().toList();
+        claimRole(role, pair.get(0), claimedOffsets, scanProved, scanConflicted);
+        claimRole("stack_overflow_stub_alt", pair.get(1), claimedOffsets, scanProved, scanConflicted);
+      } else {
         scanConflicted.add(role);
       }
     }

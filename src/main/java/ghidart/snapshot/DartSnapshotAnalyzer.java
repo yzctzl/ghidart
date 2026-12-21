@@ -1165,7 +1165,7 @@ public final class DartSnapshotAnalyzer {
     CLASS_TYPES("classTypes", 7, "class types"),
     FUNCTION_CODES("functionCodes", 1, "Function/Code relationships"),
     SLOT_VIEWS("slotViews", 6, "PP views"),
-    THREAD_REFERENCES("threadReferences", 8, "THR references"),
+    THREAD_REFERENCES("threadReferences", 9, "THR references"),
     POOL_REFERENCES("poolReferences", 8, "PP references");
 
     final String suffix;
@@ -1203,7 +1203,9 @@ public final class DartSnapshotAnalyzer {
   private static StepOutcome enhance(Program program, String key, int version, String label,
       boolean force, Enhancement action, TaskMonitor monitor, MessageLog log) throws CancelledException {
     var options = program.getOptions(OWNER);
-    if (!force && options.getInt(key, 0) == version) return StepOutcome.UP_TO_DATE;
+    if (!force && options.getInt(key, 0) == version && !options.contains(key + ".error")) {
+      return StepOutcome.UP_TO_DATE;
+    }
     long started = System.nanoTime();
     monitor.setMessage("Publishing Dart " + label);
     try {

@@ -222,6 +222,7 @@ public final class DartAbiAnalyzer {
     // Validated Code ownership can independently prove an allocation stub's x0 result.
     // This supplies no argument count and is absent in the L1-only path.
     DartStubContracts.allocationReturns(program, bottomUp, monitor);
+    preparePairResults(program, bottomUp, monitor, log);
     var nativeRecovery = new DecompilerParameterIdCmd(
         getName(), safeEntries, SourceType.DEFAULT, true, false, timeoutSeconds);
     if (!nativeRecovery.applyTo(program, monitor)) {
@@ -287,6 +288,96 @@ public final class DartAbiAnalyzer {
     return true;
   }
 
+  // MakePairInstr binds both tagged values to the two SDK return
+  // registers. Keep this model out of normal Parameter ID: a volatile
+  // scratch register can otherwise become a spurious second output.
+  private static void preparePairResults(Program program, java.util.List<Function> functions,
+      TaskMonitor monitor, MessageLog log) throws CancelledException {
+    var model = program.getCompilerSpec().getCallingConvention("__dart_pair");
+    if (model == null) return;
+    var result = Undefined.getUndefinedDataType(16);
+    var word = Undefined8DataType.dataType;
+    var slots = model.getStorageLocations(program,
+        new ghidra.program.model.data.DataType[] {result, word, word}, true, false);
+    if (!slots[0].isCompoundStorage()) return;
+    var parts = slots[0].getVarnodes();
+    for (var function : functions) {
+      monitor.checkCancelled();
+      if (!automatic(function) || function.isThunk()) continue;
+      boolean prior = "__dart_pair".equals(function.getCallingConventionName());
+      if (!prior && function.getCallingConvention() != null
+          && !"__dart".equals(function.getCallingConventionName())) continue;
+      boolean used = !function.hasNoReturn() && consumesPair(function, parts, monitor);
+      try {
+        if (used && forwardsBothInputs(function, slots, parts)) {
+          var ret = new ghidra.program.model.listing.ReturnParameterImpl(result, program);
+          function.updateFunction("__dart_pair", ret, Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS,
+              false, SourceType.ANALYSIS, new ParameterImpl(null, word, program), new ParameterImpl(null, word, program));
+        } else if (prior != used) {
+          function.setCallingConvention(used ? "__dart_pair" : "__dart");
+        }
+      } catch (InvalidInputException | ghidra.util.exception.DuplicateNameException e) {
+        log.appendMsg("Dart ABI", "Pair contract rejected at " + function.getEntryPoint() + ": " + e.getMessage());
+      }
+    }
+  }
+
+  // A register can be both an input and the second output. Native
+  // liveness misses a pass-through with no write. Accept only a complete
+  // straight-line permutation of the first two inputs.
+  private static boolean forwardsBothInputs(Function function, VariableStorage[] slots, Varnode[] parts) {
+    var inputs = new HashMap<Varnode, Integer>();
+    inputs.put(slots[1].getFirstVarnode(), 1);
+    inputs.put(slots[2].getFirstVarnode(), 2);
+    var at = function.getProgram().getListing().getInstructionAt(function.getEntryPoint());
+    while (at != null && function.getBody().contains(at.getAddress())) {
+      var ops = at.getPcode();
+      if (at.getFlowType().isTerminal()) {
+        return java.util.Arrays.stream(ops).anyMatch(op -> op.getOpcode() == PcodeOp.RETURN)
+            && inputs.containsKey(parts[0]) && inputs.containsKey(parts[1])
+            && !inputs.get(parts[0]).equals(inputs.get(parts[1]));
+      }
+      if (!at.getFlowType().isFallthrough() || ops.length != 1 || ops[0].getOpcode() != PcodeOp.COPY
+          || !inputs.containsKey(ops[0].getInput(0))) return false;
+      inputs.put(ops[0].getOutput(), inputs.get(ops[0].getInput(0)));
+      at = function.getProgram().getListing().getInstructionAt(at.getFallThrough());
+    }
+    return false;
+  }
+
+  private static boolean consumesPair(Function function, Varnode[] parts, TaskMonitor monitor)
+      throws CancelledException {
+    var program = function.getProgram();
+    for (var ref : program.getReferenceManager().getReferencesTo(function.getEntryPoint())) {
+      monitor.checkCancelled();
+      if (!ref.getReferenceType().isCall()) continue;
+      var call = program.getListing().getInstructionAt(ref.getFromAddress());
+      if (call == null || !call.getFlowType().isCall() || call.getFlowType().isComputed()
+          || call.getFallThrough() == null) continue;
+      var caller = program.getFunctionManager().getFunctionContaining(call.getAddress());
+      if (caller == null) continue;
+      var low = program.getListing().getInstructionAt(call.getFallThrough());
+      if (low == null || !low.getFlowType().isFallthrough()) continue;
+      var high = low.getNext();
+      if (high == null || !high.getAddress().equals(low.getFallThrough())
+          || !caller.getBody().contains(high.getAddress()) || !caller.getBody().contains(low.getAddress())) continue;
+      var first = copyDestination(low, parts[1]);
+      if (first == null || first.intersects(parts[0])) continue;
+      var second = copyDestination(high, parts[0]);
+      if (second == null || first.intersects(second)) continue;
+      var refs = program.getReferenceManager();
+      if (!refs.hasReferencesTo(low.getAddress()) && !refs.hasReferencesTo(high.getAddress())
+          && !DartRuntimeCalls.hasOverride(program, caller, call.getAddress())) return true;
+    }
+    return false;
+  }
+
+  private static Varnode copyDestination(Instruction instruction, Varnode source) {
+    var ops = instruction.getPcode();
+    return ops.length == 1 && ops[0].getOpcode() == PcodeOp.COPY
+        && source.equals(ops[0].getInput(0)) && ops[0].getOutput().isRegister() ? ops[0].getOutput() : null;
+  }
+
   // Parameter ID can join two volatile outputs of a forwarded call. Treat
   // this as a word only when all visible direct consumers immediately copy
   // the low word over the high one. A real unboxed record can use both.
@@ -307,9 +398,7 @@ public final class DartAbiAnalyzer {
       if (call == null || call.getFlowType().isComputed() || call.getFallThrough() == null) return false;
       var next = program.getListing().getInstructionAt(call.getFallThrough());
       if (next == null) return false;
-      var ops = next.getPcode();
-      if (ops.length != 1 || ops[0].getOpcode() != PcodeOp.COPY
-          || !parts[0].equals(ops[0].getOutput()) || !parts[1].equals(ops[0].getInput(0))) return false;
+      if (!parts[0].equals(copyDestination(next, parts[1]))) return false;
       seen = true;
     }
     if (!seen) return false;

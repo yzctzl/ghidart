@@ -42,6 +42,14 @@ public class VerifyDartX64 extends GhidraScript {
           "ABI storage " + i + ": " + slots[i]);
     }
     require(slots[0].size() == 8, "managed double return must be scalar");
+    // The default must stay scalar. Only callers using both words
+    // justify the second return register of MakePairInstr.
+    var wide = ghidra.program.model.data.Undefined.getUndefinedDataType(16);
+    require(!DartTarget.resultStorage(p, wide).isCompoundStorage(), "default inferred RDX");
+    var pair = p.getCompilerSpec().getCallingConvention("__dart_pair").getStorageLocations(
+        p, new ghidra.program.model.data.DataType[] {wide}, true, false)[0];
+    require(pair.isCompoundStorage() && pair.getVarnodes()[0].getAddress().equals(p.getRegister("RDX").getAddress())
+        && pair.getVarnodes()[1].getAddress().equals(p.getRegister("RAX").getAddress()), "Record result " + pair);
     require(slots[9].isStackStorage() && slots[9].getStackOffset() == 8, "stack return address");
     var block = p.getMemory().createInitializedBlock("managed", toAddr(0x1000), 0x1000, (byte) 0, monitor, false);
     block.setExecute(true);

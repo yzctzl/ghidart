@@ -55,6 +55,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
       verifyFallback();
       verifySuspendCalls();
       verifyThrowExit();
+      verifyPair();
       var target = fn(0x1800, "real_target", "mov x0,x1", "ret");
       target.setReturn(ghidra.program.model.data.Undefined8DataType.dataType,
           new ghidra.program.model.listing.VariableStorage(p, p.getRegister("x0")),
@@ -345,6 +346,27 @@ public class VerifyDartTaskFlow extends GhidraScript {
     for (var symbol : p.getSymbolTable().getSymbols(a(site)))
       if (ghidra.program.model.pcode.HighFunctionDBUtil.readOverride(symbol) != null) return true;
     return false;
+  }
+
+  private void verifyPair() throws Exception {
+    // x1 enters as the first parameter and returns as the second field.
+    var target = fn(0x3b00, "swap", "mov x0,x2", "mov x3,x1", "ret");
+    fn(0x3b40, "both_fields", "bl 0x3b00", "mov x2,x0", "mov x3,x1", "ret");
+    var refs = p.getReferenceManager();
+    var ref = refs.addMemoryReference(a(0x3b40), target.getEntryPoint(),
+        RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    var abi = new ghidart.analysis.DartAbiAnalyzer();
+    var log = new MessageLog();
+    var selected = new AddressSet(target.getEntryPoint());
+    for (int pass = 0; pass < 2; pass++) {
+      require(abi.added(p, selected, monitor, log), log.toString());
+      require(target.getParameterCount() == 2 && target.getReturn().getVariableStorage().isCompoundStorage(),
+          "lost forwarded field " + target.getPrototypeString(false, true));
+    }
+    refs.delete(ref);
+    require(abi.added(p, selected, monitor, log), log.toString());
+    require(!"__dart_pair".equals(target.getCallingConventionName())
+        && !target.getReturn().getVariableStorage().isCompoundStorage(), "stale pair result");
   }
 
   private void verifyThrowExit() throws Exception {

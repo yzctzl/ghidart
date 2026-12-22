@@ -145,6 +145,8 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 按默认设置运行函数分析时，先在 [DartAbiAnalyzer](../src/main/java/ghidart/analysis/DartAbiAnalyzer.java) 的 `prepareSelection` 设断点。这里会把一部分还没有原型的被调用函数纳入分析，让反编译器知道调用会用到哪些参数。脚本直接调用 `added` 时只处理传入范围。如果菜单和脚本结果不同，先比较它们实际分析了哪些函数。
 
+遇到返回两个值的函数，可以从 `preparePairResults` 看起。SDK 的 `MakePairInstr` 把两个带标签的值分别放进 x0、x1 或 RAX、RDX。只看函数末尾，第二个寄存器里的值可能只是临时量。反过来看调用者，如果它在同一条执行路径上连续把两个结果复制到不同的寄存器，插件就为被调用函数选择 `__dart_pair`。例如 `(a, b) => (b, a)` 在 ARM64 上可以让 a 原样留在 x1。反编译器容易漏掉这个输入，所以插件还会检查函数内的寄存器复制，确认两个输出恰好来自前两个输入。这里能恢复两个值的顺序，无法凭此推断字段名。
+
 遇到 `Dart: incomplete CFG`，先回查函数体和控制流。范围正确时，检查手工或导入的原型是否已生效。自动推断会先用 [DartThreadCalls](../src/main/java/ghidart/analysis/DartThreadCalls.java) 和 RuntimeEntry 识别器补充辅助调用的约定，再调用 Ghidra 的 `DecompilerParameterIdCmd`，最后根据函数返回路径补上托管返回值的位置。比如调用后写了 x1，x0 里的单个返回值还在，但 x0、x1 组成的双返回值就不完整了。`ReturnContracts` 向当前编译器规格查询三种返回位置，再检查每条路径上写过哪些字节。只有完整的整数返回位置才会用来传播 Dart 对象。
 
 有时只看调用者还能看到一个字符串，多选一层函数，调用却变成了空括号。先找调用前最后一次写入 ARGS 的指令。若它从 PP 取出不可变数组，[DartArguments](../src/main/java/ghidart/snapshot/DartArguments.java) 会按 SDK 的 `ArgumentsDescriptor` 读取参数数量、栈大小和名称的位置。例如位置 3、4 的两个命名参数，位置 4 在栈顶。按数组里的名称顺序取值可能刚好把两者弄反。

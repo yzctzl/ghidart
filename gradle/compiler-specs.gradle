@@ -96,6 +96,17 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
         // would consume every unused CPU register before reaching those words.
         def callLayouts = { spec, firstHidden, descriptor ->
             def managed = spec.default_proto.prototype[0]
+            // MakePairInstr uses two tagged outputs. Exposing this as a
+            // default candidate turns ordinary volatile temporaries into results.
+            def pair = managed.clone()
+            pair.@name = '__dart_pair'
+            def out = pair.output[0]
+            out.pentry.toList().each { out.remove(it) }
+            def pieces = spec == x64 ? ['RDX', 'RAX'] : ['x1', 'x0']
+            out.appendNode('pentry', [minsize: 1, maxsize: 8]).appendNode('register', [name: pieces[1]])
+            out.appendNode('pentry', [minsize: 9, maxsize: 16]).appendNode('addr',
+                [space: 'join', piece1: pieces[0], piece2: pieces[1]])
+            spec.append(pair)
             def cpu = managed.input.pentry.findAll { it.register && it.@storage != 'float' }
                     .collect { it.register[0].@name }
             if (!cpu.contains(firstHidden) || !cpu.contains(descriptor))

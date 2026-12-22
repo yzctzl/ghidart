@@ -536,10 +536,15 @@ public final class DartValueAnalyzer {
               ? signature.getArguments() : null;
           for (int i = 0; i < op.getNumInputs(); i++) {
             var node = op.getInput(i);
+            var origins = new ArrayList<>(sources(program, values, high, node,
+                java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()), new int[] {512}));
+            if (i == 0 && op.getOpcode() == PcodeOp.CALLIND) {
+              var receiver = values.dispatchReceiver(node);
+              if (receiver != null) origins.add(new ValueSource("dispatch receiver", site.toString(),
+                  expression(program, receiver, 0)));
+            }
             calls.add(new CallInput(site.toString(), i - 1, node.getSize(),
-                expression(program, node, 0), List.copyOf(sources(program, values, high,
-                    node, java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()),
-                    new int[] {512})), tree(loads, node, 0, new int[] {256}), contract,
+                expression(program, node, 0), List.copyOf(origins), tree(loads, node, 0, new int[] {256}), contract,
                 args != null && i > 0 && args.length == op.getNumInputs() - 1 ? args[i - 1].getName() : null));
           }
           var instruction = program.getListing().getInstructionAt(site);

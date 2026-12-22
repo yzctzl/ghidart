@@ -336,25 +336,14 @@ final class DartObjectUses {
       int bits, TaskMonitor monitor) {
     var cache = new Values(dispatch, values);
     if (bits > 0 && bits < Integer.SIZE)
-      values.resolveClassIdsWith(mask -> classIds(mask, bits, high, cache, monitor));
+      values.resolveClassIdsWith(bits, mask -> classIds(mask, bits, high, cache, monitor));
     return cache;
   }
 
   private Set<Integer> classIds(PcodeOp mask, int bits, HighFunction high, Values cache,
       TaskMonitor monitor) throws CancelledException {
-    // A logical shift of the 32-bit tags word already removes all
-    // non-CID bits. Wider loads also need to discard the upper word.
-    PcodeOp shift = mask;
-    if (mask.getOpcode() == PcodeOp.INT_AND && mask.getInput(1).isConstant()
-        && mask.getInput(1).getOffset() == (1L << bits) - 1) {
-      shift = mask.getInput(0).getDef();
-    } else if (mask.getOpcode() != PcodeOp.INT_RIGHT || mask.getOutput().getSize() != 4) {
-      return Set.of();
-    }
-    if (shift == null || shift.getOpcode() != PcodeOp.INT_RIGHT
-        || !shift.getInput(1).isConstant() || shift.getInput(1).getOffset() != Integer.SIZE - bits) return Set.of();
-    var load = shift.getInput(0).getDef();
-    if (load == null || load.getOpcode() != PcodeOp.LOAD || load.getOutput().getSize() < 4) return Set.of();
+    var load = DartSsaValues.classIdLoad(mask, bits);
+    if (load == null) return Set.of();
     var base = value(load.getInput(1), high, cache, 0, monitor);
     if (base == null || !base.exact || base.compressed || base.displacement != 0) return Set.of();
     var ids = new HashSet<Integer>();

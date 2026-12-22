@@ -442,6 +442,10 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
   // EmitDispatchTableCall loads the biased table into a temporary, then
   // calls [temp + cid * wordSize + selector]. SSA must agree on the slot.
   static boolean dispatch(Instruction call, String origin, Varnode address, Set<Varnode> classIds) {
+    return dispatchBase(call, origin) && indexedByClass(address, classIds, 0);
+  }
+
+  static boolean dispatchBase(Instruction call, String origin) {
     if (!is(call, "CALL")) return false;
     var load = call.getPrevious();
     if (!is(load, "MOV") || !call.getAddress().equals(load.getFallThrough())) return false;
@@ -450,8 +454,7 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
     var operands = call.getOpObjects(0);
     return (operands.length == 3 || operands.length == 4)
         && operands[0].equals(load.getRegister(0)) && operands[1] instanceof Register
-        && operands[2] instanceof Scalar scale && scale.getValue() == 8
-        && indexedByClass(address, classIds, 0);
+        && operands[2] instanceof Scalar scale && scale.getValue() == 8;
   }
 
   // Unlike ARM64's reserved GDT register, any Thread pointer could be the
@@ -472,16 +475,7 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
 
   private static boolean scaledClass(Varnode index, Varnode scale, Set<Varnode> classIds) {
     if (!scale.isConstant() || scale.getOffset() != 8) return false;
-    var op = index.getDef();
-    // With a typed GDT, Ghidra folds the selector displacement into
-    // PTRADD(table, cid +/- constant, 8). SSA already includes it in the slot.
-    if (op != null && (op.getOpcode() == PcodeOp.INT_ADD || op.getOpcode() == PcodeOp.INT_SUB)
-        && op.getInput(1).isConstant()) {
-      index = op.getInput(0);
-      op = index.getDef();
-    }
-    if (op != null && op.getOpcode() == PcodeOp.INT_ZEXT) index = op.getInput(0);
-    return classIds.contains(index);
+    return classIds.contains(DartSsaValues.classIndex(index));
   }
 
   static long threadOffset(Instruction ins, int operand) {

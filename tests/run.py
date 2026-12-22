@@ -77,6 +77,10 @@ with tempfile.TemporaryDirectory(dir=work) as temp:
         run("x64", seed, [("VerifyDartX64", "X64_PASS")], processor="x86")
         run("pool-thr", seed, [("VerifyDartPoolAndThr", "POOL_THR_PASS")], processor="x86")
         run("lifecycle", seed, [("VerifyDartLifecycle", "LIFECYCLE_PASS")], processor="x86")
+    elif suite == "argumentsTest":
+        for i, binary in enumerate(inputs):
+            print(binary, flush=True)
+            run(f"arguments-{i}", binary, [("VerifyDartArguments", "ARGUMENTS_PASS")], True)
     elif suite == "dispatchTest":
         for i, binary in enumerate(inputs):
             print(binary, flush=True)

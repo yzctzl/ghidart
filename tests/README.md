@@ -15,6 +15,7 @@ It needs no Dart SDK, b4a export or downloaded app.
 | Analysis lifecycle, dispatch, PP/THR, field access or literals | `integrationTest` | [Task flow](headless/VerifyDartTaskFlow.java), [object chain](headless/VerifyDartObjectChain.java), [x64](headless/VerifyDartX64.java), [pool & THR](headless/VerifyDartPoolAndThr.java), [lifecycle](headless/VerifyDartLifecycle.java) | Synthetic, in `check` |
 | Binary and b4a pairing | `verifySamples` | [VerifyB4a](offline/VerifyB4a.java) | Sample directories |
 | VM roots or Flutter engine pairing | `engineTest` | [EngineRootsTest](offline/EngineRootsTest.java) | Paired images |
+| Mixed CPU/FPU, optional and generic inputs | `argumentsTest` | [Arguments](headless/VerifyDartArguments.java) | Compiled [Dart fixture](fixtures/arguments.dart), stripped |
 | Dynamic call arguments and returned fields | `dispatchTest` | [Dispatch](headless/VerifyDartDispatch.java) | Compiled [Dart fixture](fixtures/dispatch.dart), no sidecar |
 | Import order, overrides or object rendering | `regressionTest` | [Startup](headless/VerifyDartStartup.java), [export](headless/VerifyExportObjects.java) | Dart fixture, export and RVAs |
 | SDK, platform or Shorebird compatibility | `compatibilityTest` | [Startup](headless/VerifyDartStartup.java) | Standalone images |
@@ -75,6 +76,18 @@ sources, both import orders, and a simulated VM-only graph with an export.
 It compares the selected object uses and checks field and string rendering,
 return-type revocation, and user edits. The VM-only case tests consumption,
 not recovery from a corrupted cluster stream.
+
+### Argument recovery across repeated analysis
+
+Compile [arguments.dart](fixtures/arguments.dart) with the kernel command above.
+Use `gen_snapshot --snapshot_kind=app-aot-elf --strip --elf=local/args.so local/args.dill`.
+Keep the images away from sidecars and list their paths in `local/argumentsTest.json`.
+Run `./gradlew argumentsTest`. This test runs Parameter ID and value analysis three
+times in the same database and opens a fresh decompiler for each check.
+Both calls to `abiMix` use two double registers and two CPU registers. Only
+one passes `unit` on the stack. Counting the descriptor, the native calls
+must have six and five inputs. The final call uses a runtime receiver.
+The test checks which object selects the method without assuming its class.
 
 ### Dynamic calls in native pseudocode
 

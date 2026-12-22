@@ -44,16 +44,81 @@ final class DartSsaValues {
 
   private final Dispatch tables;
 
-  boolean dispatchLoad(Varnode target) throws CancelledException {
-    while (target != null && target.getDef() != null
-        && (target.getDef().getOpcode() == PcodeOp.COPY
-            || target.getDef().getOpcode() == PcodeOp.CAST)) {
-      target = target.getDef().getInput(0);
+  static PcodeOp classIdLoad(PcodeOp mask, int bits) {
+    // A logical shift of the 32-bit tags word already removes all
+    // non-CID bits. Wider loads also need to discard the upper word.
+    PcodeOp shift = mask;
+    if (mask.getOpcode() == PcodeOp.INT_AND && mask.getInput(1).isConstant()
+        && mask.getInput(1).getOffset() == (1L << bits) - 1) {
+      shift = mask.getInput(0).getDef();
+    } else if (mask.getOpcode() != PcodeOp.INT_RIGHT || mask.getOutput().getSize() != 4) {
+      return null;
     }
-    var load = target == null ? null : target.getDef();
+    if (shift == null || shift.getOpcode() != PcodeOp.INT_RIGHT
+        || !shift.getInput(1).isConstant() || shift.getInput(1).getOffset() != Integer.SIZE - bits) return null;
+    var load = shift.getInput(0).getDef();
+    if (load == null || load.getOpcode() != PcodeOp.LOAD || load.getOutput().getSize() < 4) return null;
+    return load;
+  }
+
+  private static PcodeOp definition(Varnode node) {
+    var op = node.getDef();
+    for (int i = 0; i < 8 && op != null; i++) {
+      if (op.getOpcode() != PcodeOp.COPY && op.getOpcode() != PcodeOp.CAST) return op;
+      if (op.getInput(0).getSize() != op.getOutput().getSize()) return null;
+      op = op.getInput(0).getDef();
+    }
+    return null;
+  }
+
+  boolean dispatchLoad(Varnode target) throws CancelledException {
+    var load = definition(target);
     if (load == null || load.getOpcode() != PcodeOp.LOAD) return false;
     var addresses = read(load.getInput(1));
     return !addresses.isEmpty() && addresses.stream().allMatch(t -> dispatchBase(load, t));
+  }
+
+  static Varnode classIndex(Varnode index) {
+    var op = index.getDef();
+    // With a typed GDT, Ghidra folds the selector displacement into
+    // PTRADD(table, cid +/- constant, 8). SSA already includes it in the slot.
+    if (op != null && (op.getOpcode() == PcodeOp.INT_ADD || op.getOpcode() == PcodeOp.INT_SUB)
+        && op.getInput(1).isConstant()) {
+      index = op.getInput(0);
+      op = index.getDef();
+    }
+    if (op != null && op.getOpcode() == PcodeOp.INT_ZEXT) index = op.getInput(0);
+    return index;
+  }
+
+  // A runtime CID still tells us which object selects the method. Keep
+  // that evidence separate from the finite targets used to type a call.
+  Varnode dispatchReceiver(Varnode target) throws CancelledException {
+    var load = definition(target);
+    if (lookup == null || load == null || load.getOpcode() != PcodeOp.LOAD) return null;
+    var table = load.getInput(1).getDef();
+    if (table == null || table.getOpcode() != PcodeOp.PTRADD
+        || !table.getInput(2).isConstant() || table.getInput(2).getOffset() != 8) return null;
+    var base = read(table.getInput(0));
+    if (base.size() != 1) return null;
+    var term = base.iterator().next();
+    if (architecture == DartTarget.ARM64) {
+      if (!"GDT".equals(term.origin())) return null;
+    } else {
+      var call = function.getProgram().getListing().getInstructionAt(load.getSeqnum().getTarget());
+      if (!DartX64Helpers.dispatchBase(call, term.origin())) return null;
+    }
+    var cid = classIndex(table.getInput(1)).getDef();
+    var header = cid == null ? null : classIdLoad(cid, cidBits);
+    if (header == null) return null;
+    var address = definition(header.getInput(1));
+    if (address == null || address.getNumInputs() != 2 || !address.getInput(1).isConstant()) return null;
+    long delta = address.getInput(1).getOffset();
+    return switch (address.getOpcode()) {
+      case PcodeOp.INT_ADD, PcodeOp.PTRSUB -> delta == -1 ? address.getInput(0) : null;
+      case PcodeOp.INT_SUB -> delta == 1 ? address.getInput(0) : null;
+      default -> null;
+    };
   }
 
   private boolean dispatchBase(PcodeOp load, Term term) {
@@ -85,8 +150,10 @@ final class DartSsaValues {
   }
 
   private ClassIds lookup;
+  private int cidBits;
 
-  void resolveClassIdsWith(ClassIds lookup) {
+  void resolveClassIdsWith(int bits, ClassIds lookup) {
+    cidBits = bits;
     this.lookup = lookup;
   }
 

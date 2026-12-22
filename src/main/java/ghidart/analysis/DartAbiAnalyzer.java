@@ -243,12 +243,15 @@ public final class DartAbiAnalyzer {
         Address entry = function.getEntryPoint();
         monitor.increment();
         monitor.setMessage(getName() + ": checking returns at " + entry);
-        if (!eligible(function)) {
-          continue;
-        }
         try {
-          Parameter result = managedResult(program, function, contracts, monitor);
-          if (result == null) result = contracts.forwardedResult(function);
+          Parameter result;
+          if (consumedAsWord(function)) {
+            result = new ParameterImpl(Parameter.RETURN_NAME, Undefined8DataType.dataType,
+                contracts.word, program);
+          } else if (eligible(function)) {
+            result = managedResult(program, function, contracts, monitor);
+            if (result == null) result = contracts.forwardedResult(function);
+          } else continue;
           if (result != null) {
             function.setReturn(result.getDataType(), result.getVariableStorage(), SourceType.ANALYSIS);
             recovered++;
@@ -279,6 +282,63 @@ public final class DartAbiAnalyzer {
       if (parameter.getSource().isHigherPriorityThan(SourceType.ANALYSIS)) return false;
     }
     return true;
+  }
+
+  // Parameter ID can join two volatile outputs of a forwarded call. Treat
+  // this as a word only when all visible direct consumers immediately copy
+  // the low word over the high one. A real unboxed record can use both.
+  static boolean consumedAsWord(Function function) {
+    var program = function.getProgram();
+    var storage = function.getReturn().getVariableStorage();
+    if (function.hasNoReturn() || function.getSignatureSource() != SourceType.ANALYSIS
+        || !storage.isCompoundStorage() || !automatic(function) || !Undefined.isUndefinedArray(function.getReturnType())
+        || !storage.equals(DartTarget.resultStorage(program, Undefined.getUndefinedDataType(16)))) {
+      return false;
+    }
+    var parts = storage.getVarnodes();
+    var refs = program.getReferenceManager().getReferencesTo(function.getEntryPoint());
+    boolean seen = false;
+    for (var ref : refs) {
+      if (!ref.getReferenceType().isCall()) continue;
+      var call = program.getListing().getInstructionAt(ref.getFromAddress());
+      if (call == null || call.getFlowType().isComputed() || call.getFallThrough() == null) return false;
+      var next = program.getListing().getInstructionAt(call.getFallThrough());
+      if (next == null) return false;
+      var ops = next.getPcode();
+      if (ops.length != 1 || ops[0].getOpcode() != PcodeOp.COPY
+          || !parts[0].equals(ops[0].getOutput()) || !parts[1].equals(ops[0].getInput(0))) return false;
+      seen = true;
+    }
+    if (!seen) return false;
+
+    // A caller is free to discard the second field of a Record. Also
+    // require a forwarded result at every exit, with neither part defined
+    // locally (FlowGraph::InsertRecordBoxing and MakePairInstr).
+    boolean forwarded = false;
+    for (var ret : program.getListing().getInstructions(function.getBody(), true)) {
+      if (!ret.getFlowType().isTerminal()) continue;
+      if (java.util.Arrays.stream(ret.getPcode()).noneMatch(op -> op.getOpcode() == PcodeOp.RETURN)
+          || !forwardsCall(function, ret, parts)) return false;
+      forwarded = true;
+    }
+    return forwarded;
+  }
+
+  private static boolean forwardsCall(Function function, Instruction cursor, Varnode[] parts) {
+    var refs = function.getProgram().getReferenceManager();
+    while (!refs.hasReferencesTo(cursor.getAddress())) {
+      var previous = cursor.getPrevious();
+      if (previous == null || !cursor.getAddress().equals(previous.getFallThrough())
+          || !function.getBody().contains(previous.getAddress())) return false;
+      if (previous.getFlowType().isCall()) return true;
+      if (!previous.getFlowType().isFallthrough()) return false;
+      for (var op : previous.getPcode()) {
+        var out = op.getOutput();
+        if (out != null && (out.intersects(parts[0]) || out.intersects(parts[1]))) return false;
+      }
+      cursor = previous;
+    }
+    return false;
   }
 
   private static boolean eligible(Function function) {

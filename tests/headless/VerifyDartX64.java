@@ -41,6 +41,7 @@ public class VerifyDartX64 extends GhidraScript {
       require(slots[i].getFirstVarnode().getAddress().equals(p.getRegister(expected[i]).getAddress()),
           "ABI storage " + i + ": " + slots[i]);
     }
+    require(slots[0].size() == 8, "managed double return must be scalar");
     require(slots[9].isStackStorage() && slots[9].getStackOffset() == 8, "stack return address");
     var block = p.getMemory().createInitializedBlock("managed", toAddr(0x1000), 0x1000, (byte) 0, monitor, false);
     block.setExecute(true);

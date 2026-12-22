@@ -282,9 +282,9 @@ public class VerifyDartTaskFlow extends GhidraScript {
     facts.add(root.add(56), "{\"integer\":1}");
     var key = root.add(64);
     DartObjectGraph.link(p, slot, list, RefType.DATA);
-    fn(0x3500, "descriptor_target", "mov x9,x1", "ret");
+    var target = fn(0x3500, "descriptor_target", "mov x9,x1", "bl 0x3800", "ret");
     var caller = fn(0x3580, "named_call", "str x2,[x15]", "mov x1,x3", "ldr x4,[x27,#16]",
-        "bl 0x3500", "ret");
+        "bl 0x3500", "mov x1,x0", "ret");
     DartObjectGraph.link(p, a(0x3588), slot, RefType.READ);
     var abi = new ghidart.analysis.DartAbiAnalyzer();
     var log = new MessageLog();
@@ -293,11 +293,20 @@ public class VerifyDartTaskFlow extends GhidraScript {
     fn(0x3800, "floating_target", "fmov d1,d0", "ret");
     var floating = fn(0x3880, "floating", "str x2,[x15]", "mov x1,x3", "ldr x4,[x27,#16]",
         "bl 0x3800", "ret");
-    var pass = fn(0x3900, "pass_through", "str x2,[x15]", "ldr x4,[x27,#16]", "bl 0x3500", "ret");
+    var pass = fn(0x3900, "pass_through", "str x2,[x15]", "ldr x4,[x27,#16]", "bl 0x3500", "mov x1,x0", "ret");
     DartObjectGraph.link(p, a(0x3888), slot, RefType.READ);
     DartObjectGraph.link(p, a(0x3904), slot, RefType.READ);
     selection.add(floating.getEntryPoint());
     selection.add(pass.getEntryPoint());
+    // Simulate a previous Parameter ID pass joining two volatile outputs.
+    // A caller-only rerun must not rewrite this unselected signature.
+    var pair = ghidra.program.model.data.Undefined.getUndefinedDataType(16);
+    for (long site : new long[] {0x358c, 0x3908}) {
+      p.getReferenceManager().addMemoryReference(a(site), target.getEntryPoint(),
+          RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    }
+    target.setReturn(pair, DartTarget.resultStorage(p, pair), SourceType.ANALYSIS);
+    target.setSignatureSource(SourceType.ANALYSIS);
     for (var name : java.util.List.of("first", "second", "second", "")) {
       facts.add(key, "{\"inheritedString\":{\"value\":\"" + name + "\"}}");
       require(abi.added(p, selection, monitor, log), log.toString());
@@ -310,12 +319,25 @@ public class VerifyDartTaskFlow extends GhidraScript {
         require(args.length == 3 && args[2].getName().equals(name), "stale named input " + signature);
         found++;
       }
+      require(target.getReturn().getVariableStorage().isCompoundStorage(), "changed unselected target");
       require(!hasSignature(0x388c), "scratch x1 confused with floating input");
       require(hasSignature(0x3908) == !name.isEmpty(), "lost pass-through x1");
       require(!caller.getReturn().getVariableStorage().equals(ghidart.target.DartTarget.wordResult(p)),
           "an input descriptor cannot prove a forwarded return value");
       require(found == (name.isEmpty() ? 0 : 1), "wrong descriptor override count " + found + log);
     }
+    // A locally assembled Record can have a caller that ignores one component.
+    facts.add(key, "{\"inheritedString\":{\"value\":\"unit\"}}");
+    var record = fn(0x3a00, "record", "mov x0,x1", "mov x1,x2", "ret");
+    record.setReturn(pair, DartTarget.resultStorage(p, pair), SourceType.ANALYSIS);
+    var first = fn(0x3a80, "first_field", "str x2,[x15]", "ldr x4,[x27,#16]",
+        "bl 0x3a00", "mov x1,x0", "ret");
+    record.setSignatureSource(SourceType.ANALYSIS);
+    p.getReferenceManager().addMemoryReference(a(0x3a88), record.getEntryPoint(),
+        RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    DartObjectGraph.link(p, a(0x3a84), slot, RefType.READ);
+    require(abi.added(p, new AddressSet(first.getEntryPoint()), monitor, log), log.toString());
+    require(!hasSignature(0x3a88), "overrode a real pair with a word");
   }
 
   private boolean hasSignature(long site) {

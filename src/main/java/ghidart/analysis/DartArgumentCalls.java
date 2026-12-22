@@ -53,7 +53,8 @@ final class DartArgumentCalls {
     // A descriptor describes inputs only. Leave established non-word
     // results (including FP and void) to their own calling convention.
     var result = target.getReturn().getVariableStorage();
-    if (!result.isUnassignedStorage() && !result.equals(DartTarget.wordResult(program))) return null;
+    if (!result.isUnassignedStorage() && !result.equals(DartTarget.wordResult(program))
+        && !DartAbiAnalyzer.consumedAsWord(target)) return null;
     String name = "__dart_args_" + desc.registers();
     var model = program.getCompilerSpec().getCallingConvention(name);
     if (model == null) return null;

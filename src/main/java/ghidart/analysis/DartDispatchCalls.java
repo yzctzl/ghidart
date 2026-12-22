@@ -109,8 +109,9 @@ final class DartDispatchCalls {
   }
 
   // An implementation may never read 'this'. Restore that one implicit
-  // position only. All other inputs must be live in every implementation
-  // and match the compiler model without holes or hidden registers.
+  // position only, including a receiver-only call with no other live inputs.
+  // All other inputs must be live in every implementation and match the
+  // compiler model without holes or hidden registers.
   private ParameterDefinition[] commonInputs(Set<Address> entries, DartObjectIndex index)
       throws CancelledException {
     var abi = DartTarget.of(program).abi();
@@ -131,8 +132,14 @@ final class DartDispatchCalls {
         if (register.equals(receiver) && storage.size() == 8) continue;
         inputs.add(storage);
       }
-      if (inputs.isEmpty() || common != null && !common.equals(inputs)) return null;
-      common = inputs;
+      // A method can ignore an explicit argument. Never reduce a known
+      // wider signature to just "this" because its body has no live inputs.
+      var declared = index.receiver(entry);
+      if (inputs.isEmpty() && declared != null
+          && (declared.stackOnly() || declared.optional() != 0
+              || declared.parameters() != null && declared.parameters() != 1)) return null;
+      if (common == null) common = inputs;
+      else if (!common.equals(inputs)) return null;
     }
     if (common == null) return null;
     var types = new DataType[common.size() + 2];
@@ -142,6 +149,9 @@ final class DartDispatchCalls {
     }
     var model = program.getCompilerSpec().getDefaultCallingConvention();
     var storage = model.getStorageLocations(program, types, true, false);
+    var receiverStorage = storage[1];
+    if (!receiverStorage.isRegisterStorage() || receiverStorage.size() != 8
+        || !receiverStorage.getFirstVarnode().getAddress().equals(receiver.getAddress())) return null;
     var args = new ParameterDefinition[types.length - 1];
     args[0] = new ParameterDefinitionImpl("receiver", types[1], null);
     for (int i = 0; i < common.size(); i++) {

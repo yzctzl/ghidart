@@ -17,6 +17,7 @@ It needs no Dart SDK, b4a export or downloaded app.
 | VM roots or Flutter engine pairing | `engineTest` | [EngineRootsTest](offline/EngineRootsTest.java) | Paired images |
 | Mixed CPU/FPU, optional and generic inputs | `argumentsTest` | [Arguments](headless/VerifyDartArguments.java) | Compiled [Dart fixture](fixtures/arguments.dart), stripped |
 | Dynamic call arguments and returned fields | `dispatchTest` | [Dispatch](headless/VerifyDartDispatch.java) | Compiled [Dart fixture](fixtures/dispatch.dart), no sidecar |
+| Floating return recovery and redefinition counterexamples | `returnsTest` | [Returns](headless/VerifyDartReturns.java) | Compiled [Dart fixture](fixtures/returns.dart), no sidecar |
 | Import order, overrides or object rendering | `regressionTest` | [Startup](headless/VerifyDartStartup.java), [export](headless/VerifyExportObjects.java) | Dart fixture, export and RVAs |
 | SDK, platform or Shorebird compatibility | `compatibilityTest` | [Startup](headless/VerifyDartStartup.java) | Standalone images |
 | Damaged snapshots and fallback boundaries | `tableTest` | [Table recovery](headless/VerifyTableRecovery.java) | Images with independent instruction tables |
@@ -88,6 +89,14 @@ Both calls to `abiMix` use two double registers and two CPU registers. Only
 one passes `unit` on the stack. Counting the descriptor, the native calls
 must have six and five inputs. The final call uses a runtime receiver.
 The test checks which object selects the method without assuming its class.
+
+### Floating-point results
+
+Compile [returns.dart](fixtures/returns.dart) with the same kernel and stripped
+AOT commands as [arguments.dart](fixtures/arguments.dart). List the images in
+`local/returnsTest.json` and run `./gradlew returnsTest`. Include ARM64 and x64.
+The test follows the result of `readBox` to an eight-byte store in High P-code
+and checks redefinitions, integer results and an edited signature on two passes.
 
 ### Dynamic calls in native pseudocode
 

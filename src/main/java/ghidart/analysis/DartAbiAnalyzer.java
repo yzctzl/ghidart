@@ -235,6 +235,9 @@ public final class DartAbiAnalyzer {
     }
     monitor.checkCancelled();
 
+    // Resolve the output bank before validating descriptor overrides.
+    int floating = recoverFloatingReturns(program, bottomUp, monitor, log);
+    if (floating != 0) log.appendMsg(getName(), floating + " managed double returns recovered.");
     arguments.completeLayouts(safeEntries, monitor, log);
 
     // Native liveness recovery can discard CALL results and invariant NULL_REG
@@ -315,9 +318,11 @@ public final class DartAbiAnalyzer {
       boolean prior = "__dart_pair".equals(function.getCallingConventionName());
       if (!prior && function.getCallingConvention() != null
           && !"__dart".equals(function.getCallingConventionName())) continue;
-      boolean used = !function.hasNoReturn() && consumesPair(function, parts, monitor);
+      var use = function.hasNoReturn() ? PairUse.NONE : pairUse(function, parts, monitor);
+      boolean permutation = use != PairUse.NONE && forwardsBothInputs(function, slots, parts);
+      boolean used = use == PairUse.BOTH || permutation;
       try {
-        if (used && forwardsBothInputs(function, slots, parts)) {
+        if (permutation) {
           var ret = new ghidra.program.model.listing.ReturnParameterImpl(result, program);
           function.updateFunction("__dart_pair", ret, Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS,
               false, SourceType.ANALYSIS, new ParameterImpl(null, word, program), new ParameterImpl(null, word, program));
@@ -353,9 +358,15 @@ public final class DartAbiAnalyzer {
     return false;
   }
 
-  private static boolean consumesPair(Function function, Varnode[] parts, TaskMonitor monitor)
+  // Separate callers may read unrelated temporaries. In that case require
+  // a matching permutation of two independent inputs in the callee.
+  private enum PairUse { NONE, SPLIT, BOTH }
+
+  private static PairUse pairUse(Function function, Varnode[] parts, TaskMonitor monitor)
       throws CancelledException {
     var program = function.getProgram();
+    boolean lowUsed = false;
+    boolean highUsed = false;
     for (var ref : program.getReferenceManager().getReferencesTo(function.getEntryPoint())) {
       monitor.checkCancelled();
       if (!ref.getReferenceType().isCall()) continue;
@@ -364,20 +375,29 @@ public final class DartAbiAnalyzer {
           || call.getFallThrough() == null) continue;
       var caller = program.getFunctionManager().getFunctionContaining(call.getAddress());
       if (caller == null) continue;
-      var low = program.getListing().getInstructionAt(call.getFallThrough());
-      if (low == null || !low.getFlowType().isFallthrough()) continue;
-      var high = low.getNext();
-      if (high == null || !high.getAddress().equals(low.getFallThrough())
-          || !caller.getBody().contains(high.getAddress()) || !caller.getBody().contains(low.getAddress())) continue;
-      var first = copyDestination(low, parts[1]);
-      if (first == null || first.intersects(parts[0])) continue;
-      var second = copyDestination(high, parts[0]);
-      if (second == null || first.intersects(second)) continue;
+      var first = program.getListing().getInstructionAt(call.getFallThrough());
+      if (first == null || !first.getFlowType().isFallthrough()
+          || !caller.getBody().contains(first.getAddress())) continue;
       var refs = program.getReferenceManager();
-      if (!refs.hasReferencesTo(low.getAddress()) && !refs.hasReferencesTo(high.getAddress())
-          && !DartRuntimeCalls.hasOverride(program, caller, call.getAddress())) return true;
+      if (refs.hasReferencesTo(first.getAddress())
+          || DartRuntimeCalls.hasOverride(program, caller, call.getAddress())) continue;
+      var low = copyDestination(first, parts[1]);
+      var high = copyDestination(first, parts[0]);
+      if (low == null && high == null) continue;
+      var dest = low != null ? low : high;
+      var other = low != null ? parts[0] : parts[1];
+      if (dest.intersects(other)) continue;
+      lowUsed |= low != null;
+      highUsed |= high != null;
+
+      var next = first.getNext();
+      if (next == null || !next.getAddress().equals(first.getFallThrough())
+          || !caller.getBody().contains(next.getAddress())
+          || refs.hasReferencesTo(next.getAddress())) continue;
+      var second = copyDestination(next, other);
+      if (second != null && !dest.intersects(second)) return PairUse.BOTH;
     }
-    return false;
+    return lowUsed && highUsed ? PairUse.SPLIT : PairUse.NONE;
   }
 
   private static Varnode copyDestination(Instruction instruction, Varnode source) {
@@ -394,9 +414,13 @@ public final class DartAbiAnalyzer {
     var storage = function.getReturn().getVariableStorage();
     if (function.hasNoReturn() || function.getSignatureSource() != SourceType.ANALYSIS
         || !storage.isCompoundStorage() || !automatic(function) || !Undefined.isUndefinedArray(function.getReturnType())
-        || !storage.equals(DartTarget.resultStorage(program, Undefined.getUndefinedDataType(16)))) {
+        || "__dart_pair".equals(function.getCallingConventionName())) {
       return false;
     }
+    // Legacy ARM64 databases could join x1:x0 under the default convention.
+    var model = program.getCompilerSpec().getCallingConvention("__dart_pair");
+    if (model == null || !storage.equals(model.getStorageLocations(program,
+        new ghidra.program.model.data.DataType[] {function.getReturnType()}, true, false)[0])) return false;
     var parts = storage.getVarnodes();
     var refs = program.getReferenceManager().getReferencesTo(function.getEntryPoint());
     boolean seen = false;
@@ -448,6 +472,36 @@ public final class DartAbiAnalyzer {
         && automatic(function)
         && function.getReturn().getVariableStorage().isUnassignedStorage()
         && function.getReturn().getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS);
+  }
+
+  /** Native Parameter ID records the physical return storage even when the
+   * source type is still unknown. In the managed ABI the 8-byte floating
+   * result register is only used by an unboxed double; undefined8 in that
+   * storage is not a word and must not make callers read the integer bank.
+   */
+  private static int recoverFloatingReturns(Program program,
+      java.util.List<Function> functions, TaskMonitor monitor, MessageLog log) throws CancelledException {
+    var floating = DartTarget.resultStorage(program, DoubleDataType.dataType);
+    if (!floating.isRegisterStorage() || floating.size() != 8) return 0;
+    int changed = 0;
+    for (Function function : functions) {
+      monitor.checkCancelled();
+      if (function == null || function.isExternal() || function.isThunk()
+          || function.hasNoReturn() || DartFunctionAnalyzer.incomplete(function)
+          || !automatic(function)) continue;
+      var convention = function.getCallingConventionName();
+      if (convention != null && !"__dart".equals(convention)) continue;
+      if (!floating.equals(function.getReturn().getVariableStorage())
+          || function.getReturnType().getLength() != 8
+          || !Undefined.isUndefined(function.getReturnType())) continue;
+      try {
+        function.setReturn(DoubleDataType.dataType, floating, SourceType.ANALYSIS);
+        changed++;
+      } catch (InvalidInputException e) {
+        log.appendMsg("Dart ABI", "Double return rejected at " + function.getEntryPoint() + ": " + e.getMessage());
+      }
+    }
+    return changed;
   }
 
   private static Parameter managedResult(Program program, Function function,
@@ -578,11 +632,7 @@ public final class DartAbiAnalyzer {
         var value = operation.getOutput();
         if (value == null || !value.isRegister()) continue;
         // A new scalar result in either bank makes an earlier result ambiguous.
-        // A write to just the high word invalidates only the joined result.
         if (value.intersects(contracts.scalar)) return null;
-        if (value.intersects(contracts.joined)) {
-          killed.add(value.getAddress(), value.getAddress().add(value.getSize() - 1));
-        }
       }
       if (instruction.getAddress().equals(function.getEntryPoint())) {
         return null;
@@ -631,7 +681,6 @@ public final class DartAbiAnalyzer {
     private final VariableStorage word;
     private final java.util.List<VariableStorage> results;
     private final AddressSet scalar = new AddressSet();
-    private final AddressSet joined = new AddressSet();
     private final Varnode nullValue;
 
     ReturnContracts(Program program, int timeoutSeconds, TaskMonitor monitor) {
@@ -641,13 +690,12 @@ public final class DartAbiAnalyzer {
       blocks = new BasicBlockModel(program);
       word = DartTarget.wordResult(program);
       var floating = DartTarget.resultStorage(program, DoubleDataType.dataType);
-      var pair = DartTarget.resultStorage(program, Undefined.getUndefinedDataType(16));
-      results = pair.isValid() && pair.isCompoundStorage()
-          ? java.util.List.of(word, floating, pair) : java.util.List.of(word, floating);
+      // Only preparePairResults may select a joined return. A wrapper
+      // forwarding the low field alone must not inherit its callee's pair.
+      results = java.util.List.of(word, floating);
       for (var storage : results) {
         for (var part : storage.getVarnodes()) {
-          var range = storage == pair ? joined : scalar;
-          range.add(part.getAddress(), part.getAddress().add(part.getSize() - 1));
+          scalar.add(part.getAddress(), part.getAddress().add(part.getSize() - 1));
         }
       }
       var register = program.getRegister("NULL");
@@ -661,7 +709,6 @@ public final class DartAbiAnalyzer {
 
     void killVolatile(AddressSet killed, ghidra.program.model.lang.PrototypeModel model) {
       var volatileBytes = new AddressSet(scalar);
-      volatileBytes.add(joined);
       for (var saved : model.getUnaffectedList()) {
         volatileBytes.delete(saved.getAddress(), saved.getAddress().add(saved.getSize() - 1));
       }

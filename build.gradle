@@ -279,6 +279,7 @@ offline('engineTest', 'ghidart.snapshot.EngineRootsTest', 'Check paired Flutter 
     integrationTest: 'Check synthetic ARM64 and x64 analysis in a disposable Ghidra project.',
     dispatchTest: 'Check call arguments and result fields on compiled Dart fixtures.',
     argumentsTest: 'Verify descriptor, mixed register and dispatch inputs across repeated analysis.',
+    returnsTest: 'Verify floating return recovery and redefinition counterexamples on compiled Dart fixtures.',
     regressionTest: 'Compare snapshot and b4a results in both import orders.',
     compatibilityTest: 'Check full snapshot analysis across local Dart images.',
     tableTest: 'Check function recovery after damaging snapshot data in disposable projects.'

@@ -141,7 +141,49 @@ public class VerifyDartX64 extends GhidraScript {
     autoStubPrototypes();
     namespaceMigration();
     verifyStackDispatch();
+    verifyPair();
     println("X64_PASS managed ABI, bounded CFG, PP literals, stack checks and SDK helper roles");
+  }
+
+  private void verifyPair() throws Exception {
+    var p = currentProgram;
+    // MOV RAX,RDI; MOV RDX,RSI; RET. Two callers each consume one word.
+    var single = synthetic(0x1a00, "pair_single", "4889f84889f2c3");
+    synthetic(0x1a40, "pair_low", "554889e5e8b7ffffff4889c14889c84889ec5dc3");
+    synthetic(0x1a60, "pair_high", "554889e5e897ffffff4889d14889c84889ec5dc3");
+    var refs = p.getReferenceManager();
+    refs.addMemoryReference(toAddr(0x1a44), single.getEntryPoint(),
+        RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    var highRef = refs.addMemoryReference(toAddr(0x1a64), single.getEntryPoint(),
+        RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    var abi = new DartAbiAnalyzer();
+    var log = new MessageLog();
+    var selected = new AddressSet(single.getEntryPoint());
+    require(abi.added(p, selected, monitor, log), log.toString());
+    require("__dart_pair".equals(single.getCallingConventionName())
+        && single.getParameterCount() == 2
+        && single.getReturn().getVariableStorage().isCompoundStorage(),
+        "single-field x64 callers did not prove a pair: "
+            + single.getPrototypeString(false, true));
+    refs.delete(highRef);
+    require(abi.added(p, selected, monitor, log), log.toString());
+    require(!"__dart_pair".equals(single.getCallingConventionName())
+        && !single.getReturn().getVariableStorage().isCompoundStorage(),
+        "stale x64 pair after high caller removed: " + single.getPrototypeString(false, true));
+  }
+
+  private Function synthetic(long start, String name, String hex) throws Exception {
+    Address entry = toAddr(start);
+    var bytes = HexFormat.of().parseHex(hex);
+    currentProgram.getMemory().setBytes(entry, bytes);
+    var range = new AddressSet(entry, entry.add(bytes.length - 1));
+    var dis = new ghidra.app.cmd.disassemble.DisassembleCommand(entry, range, true);
+    dis.enableCodeAnalysis(false);
+    dis.applyTo(currentProgram, monitor);
+    var function = currentProgram.getFunctionManager().createFunction(
+        name, entry, range, SourceType.ANALYSIS);
+    require(function != null, "cannot create " + name);
+    return function;
   }
 
   private void verifyStackDispatch() throws Exception {

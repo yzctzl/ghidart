@@ -85,6 +85,10 @@ with tempfile.TemporaryDirectory(dir=work) as temp:
         for i, binary in enumerate(inputs):
             print(binary, flush=True)
             run(f"dispatch-{i}", binary, [("VerifyDartDispatch", "DISPATCH_PASS")], True)
+    elif suite == "returnsTest":
+        for i, binary in enumerate(inputs):
+            print(binary, flush=True)
+            run(f"returns-{i}", binary, [("VerifyDartReturns", "RETURNS_PASS")], True)
     elif suite == "regressionTest":
         binary, sidecar, *entries = inputs
         if {item.split("=")[0] for item in entries} != {"make", "method", "greet", "use"}:

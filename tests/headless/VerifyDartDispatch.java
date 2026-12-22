@@ -48,6 +48,21 @@ public class VerifyDartDispatch extends GhidraScript {
       throw new AssertionError("Incorrect dispatch targets: " + sites);
     String site = sites.entrySet().stream().filter(e -> e.getValue().equals(fetch))
         .findFirst().orElseThrow().getKey();
+    // The receiver is already an explicit input on this call. Recovery must
+    // restore the other shared inputs without injecting a second receiver.
+    var forwarded = facts.calls().stream()
+        .filter(c -> c.site().equals(site) && c.input() >= 0).toList();
+    if (forwarded.size() != 2
+        || forwarded.stream().noneMatch(c -> c.input() == 0 && c.width() == 8))
+      throw new AssertionError("Duplicate or missing receiver at " + site + " " + forwarded);
+    if (!create.isEmpty()) {
+      String createSite = sites.entrySet().stream().filter(e -> e.getValue().equals(create))
+          .findFirst().orElseThrow().getKey();
+      var receiver = facts.calls().stream()
+          .filter(c -> c.site().equals(createSite) && c.input() >= 0).toList();
+      if (receiver.size() != 1 || receiver.get(0).input() != 0 || receiver.get(0).width() != 8)
+        throw new AssertionError("Missing shared receiver at " + createSite + " " + receiver);
+    }
     // The direct forward narrows to SIL or W2. Across create(), the
     // compiler can spill and reload the entire tagged argument instead.
     int flagWidth = currentProgram.getLanguage().getProcessor().toString().equals("x86") ? 1 : 4;
@@ -64,8 +79,15 @@ public class VerifyDartDispatch extends GhidraScript {
       var code = result.getDecompiledFunction().getC();
       println(code);
       if (caller.getParameterCount() != 2 || code.contains("extraout_") || !code.contains("->text")
-          || create.isEmpty() && !code.replaceAll("\\s+", "").contains("," + caller.getParameter(1).getName() + ");"))
+          || create.isEmpty() && (!code.contains("->slot")
+              || !code.replaceAll("\\s+", "").contains("," + caller.getParameter(1).getName() + ");")))
         throw new AssertionError("Missing argument or returned field: " + code);
+      if (!create.isEmpty()) {
+        String normalized = code.replaceAll("\\s+", "");
+        int call = normalized.indexOf("])(");
+        if (call < 0 || normalized.charAt(call + 3) == ')')
+          throw new AssertionError("Receiver missing from create dispatch call: " + code);
+      }
     } finally {
       dc.dispose();
     }

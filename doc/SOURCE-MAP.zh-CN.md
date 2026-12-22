@@ -145,7 +145,9 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 按默认设置运行函数分析时，先在 [DartAbiAnalyzer](../src/main/java/ghidart/analysis/DartAbiAnalyzer.java) 的 `prepareSelection` 设断点。这里会把一部分还没有原型的被调用函数纳入分析，让反编译器知道调用会用到哪些参数。脚本直接调用 `added` 时只处理传入范围。如果菜单和脚本结果不同，先比较它们实际分析了哪些函数。
 
-遇到返回两个值的函数，可以从 `preparePairResults` 看起。SDK 的 `MakePairInstr` 把两个带标签的值分别放进 x0、x1 或 RAX、RDX。只看函数末尾，第二个寄存器里的值可能只是临时量。反过来看调用者，如果它在同一条执行路径上连续把两个结果复制到不同的寄存器，插件就为被调用函数选择 `__dart_pair`。例如 `(a, b) => (b, a)` 在 ARM64 上可以让 a 原样留在 x1。反编译器容易漏掉这个输入，所以插件还会检查函数内的寄存器复制，确认两个输出恰好来自前两个输入。这里能恢复两个值的顺序，无法凭此推断字段名。
+遇到装箱后的浮点数丢失，先看 `recoverFloatingReturns`。Ghidra 有时知道返回值在 d0 或 XMM0 的低 64 位，却只给它标上 undefined8。参数布局检查按类型选择返回寄存器，所以要先恢复 double，再核对调用点。分配 Double 对象的 stub 返回的是指针，写入对象的数值要从分配前的表达式追起。
+
+遇到返回两个值的函数，可以从 `preparePairResults` 看起。SDK 的 `MakePairInstr` 把两个带标签的值分别放进 x0、x1 或 RAX、RDX。只看函数末尾，第二个寄存器里的值可能只是临时量。因此两种架构都只在 `__dart_pair` 中声明双寄存器返回。直接调用后，调用方可以按任一顺序连续复制两个结果。若两个调用方各自只读一个结果，还要检查被调函数，确认它只通过寄存器复制把两个不同的输入送到两个输出。否则，其中一个调用方读到的可能只是调用前就存在的值。例如 `(a, b) => (b, a)` 在 ARM64 上可以让 a 原样留在 x1。反编译器容易漏掉这个输入，所以插件还会检查函数内的寄存器复制，确认两个输出恰好来自前两个输入。这里能恢复两个值的顺序，无法凭此推断字段名。
 
 遇到 `Dart: incomplete CFG`，先回查函数体和控制流。范围正确时，检查手工或导入的原型是否已生效。自动推断会先用 [DartThreadCalls](../src/main/java/ghidart/analysis/DartThreadCalls.java) 和 RuntimeEntry 识别器补充辅助调用的约定，再调用 Ghidra 的 `DecompilerParameterIdCmd`，最后根据函数返回路径补上托管返回值的位置。比如调用后写了 x1，x0 里的单个返回值还在，但 x0、x1 组成的双返回值就不完整了。`ReturnContracts` 向当前编译器规格查询三种返回位置，再检查每条路径上写过哪些字节。只有完整的整数返回位置才会用来传播 Dart 对象。
 

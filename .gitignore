@@ -23,6 +23,7 @@
 !/tests/fixtures/main.dart
 !/tests/fixtures/dispatch.dart
 !/tests/fixtures/arguments.dart
+!/tests/fixtures/returns.dart
 !/tests/fixtures/corpus.dart
 /tests/**/__pycache__/
 

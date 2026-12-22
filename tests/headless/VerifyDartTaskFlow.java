@@ -303,11 +303,14 @@ public class VerifyDartTaskFlow extends GhidraScript {
     // Simulate a previous Parameter ID pass joining two volatile outputs.
     // A caller-only rerun must not rewrite this unselected signature.
     var pair = ghidra.program.model.data.Undefined.getUndefinedDataType(16);
+    var pairStorage = p.getCompilerSpec().getCallingConvention("__dart_pair").getStorageLocations(
+        p, new ghidra.program.model.data.DataType[] {pair}, true, false)[0];
     for (long site : new long[] {0x358c, 0x3908}) {
       p.getReferenceManager().addMemoryReference(a(site), target.getEntryPoint(),
           RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
     }
-    target.setReturn(pair, DartTarget.resultStorage(p, pair), SourceType.ANALYSIS);
+    target.setCustomVariableStorage(true);
+    target.setReturn(pair, pairStorage, SourceType.ANALYSIS);
     target.setSignatureSource(SourceType.ANALYSIS);
     for (var name : java.util.List.of("first", "second", "second", "")) {
       facts.add(key, "{\"inheritedString\":{\"value\":\"" + name + "\"}}");
@@ -324,14 +327,22 @@ public class VerifyDartTaskFlow extends GhidraScript {
       require(target.getReturn().getVariableStorage().isCompoundStorage(), "changed unselected target");
       require(!hasSignature(0x388c), "scratch x1 confused with floating input");
       require(hasSignature(0x3908) == !name.isEmpty(), "lost pass-through x1");
-      require(!caller.getReturn().getVariableStorage().equals(ghidart.target.DartTarget.wordResult(p)),
-          "an input descriptor cannot prove a forwarded return value");
+      // Without the descriptor the native analyzer sees the old joined
+      // callee and the caller discarding its high word (mov x1,x0).
+      if (name.isEmpty()) {
+        require(!caller.getReturn().getVariableStorage().isCompoundStorage(),
+            "discarded high word leaked into the caller");
+      } else {
+        require(!caller.getReturn().getVariableStorage().equals(DartTarget.wordResult(p)),
+            "an input descriptor cannot prove a forwarded return value");
+      }
       require(found == (name.isEmpty() ? 0 : 1), "wrong descriptor override count " + found + log);
     }
     // A locally assembled Record can have a caller that ignores one component.
     facts.add(key, "{\"inheritedString\":{\"value\":\"unit\"}}");
     var record = fn(0x3a00, "record", "mov x0,x1", "mov x1,x2", "ret");
-    record.setReturn(pair, DartTarget.resultStorage(p, pair), SourceType.ANALYSIS);
+    record.setCustomVariableStorage(true);
+    record.setReturn(pair, pairStorage, SourceType.ANALYSIS);
     var first = fn(0x3a80, "first_field", "str x2,[x15]", "ldr x4,[x27,#16]",
         "bl 0x3a00", "mov x1,x0", "ret");
     record.setSignatureSource(SourceType.ANALYSIS);
@@ -367,6 +378,85 @@ public class VerifyDartTaskFlow extends GhidraScript {
     require(abi.added(p, selected, monitor, log), log.toString());
     require(!"__dart_pair".equals(target.getCallingConventionName())
         && !target.getReturn().getVariableStorage().isCompoundStorage(), "stale pair result");
+
+    // Two separate callers can each consume a different word of a
+    // MakePairInstr result. Both copies must directly follow the call.
+    var single = fn(0x3c00, "pair_single", "mov x0,x1", "mov x3,x1", "mov x1,x2", "ret");
+    fn(0x3c40, "pair_low", "bl 0x3c00", "mov x2,x0", "mov x0,x2", "ret");
+    fn(0x3c80, "pair_high", "bl 0x3c00", "mov x2,x1", "mov x0,x2", "ret");
+    refs.addMemoryReference(a(0x3c40), single.getEntryPoint(),
+        RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    var highRef = refs.addMemoryReference(a(0x3c80), single.getEntryPoint(),
+        RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    var singleSet = new AddressSet(single.getEntryPoint());
+    require(abi.added(p, singleSet, monitor, log), log.toString());
+    require("__dart_pair".equals(single.getCallingConventionName())
+        && single.getParameterCount() == 2
+        && single.getReturn().getVariableStorage().isCompoundStorage(),
+        "single-field callers did not prove a pair " + single.getPrototypeString(false, true));
+    // Removing one caller must revoke the pair: only the low word remains used.
+    refs.delete(highRef);
+    require(abi.added(p, singleSet, monitor, log), log.toString());
+    require(!"__dart_pair".equals(single.getCallingConventionName())
+        && !single.getReturn().getVariableStorage().isCompoundStorage(),
+        "stale pair after high caller removed: " + single.getPrototypeString(false, true));
+    refs.addMemoryReference(a(0x3c80), single.getEntryPoint(),
+        RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    require(abi.added(p, singleSet, monitor, log), log.toString());
+    require("__dart_pair".equals(single.getCallingConventionName()), "pair evidence not restored");
+
+    // A caller that overwrites the high word before reading either register
+    // cannot prove that the second word is a result.
+    var clobbered = fn(0x3d00, "pair_clobbered", "mov x0,x1", "mov x1,x2", "ret");
+    fn(0x3d40, "pair_clobbered_low", "bl 0x3d00", "mov x2,x0", "mov x0,x2", "ret");
+    fn(0x3d80, "pair_clobbered_high", "bl 0x3d00", "mov x1,x3", "mov x2,x0", "mov x0,x2", "ret");
+    refs.addMemoryReference(a(0x3d40), clobbered.getEntryPoint(),
+        RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    refs.addMemoryReference(a(0x3d80), clobbered.getEntryPoint(),
+        RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    require(abi.added(p, new AddressSet(clobbered.getEntryPoint()), monitor, log), log.toString());
+    require(!"__dart_pair".equals(clobbered.getCallingConventionName()),
+        "clobbered high word treated as pair use");
+
+    // An ordinary scalar result consumed by several callers is not a pair.
+    var scalar = fn(0x3e00, "scalar_word", "mov x0,x1", "ret");
+    fn(0x3e40, "scalar_one", "bl 0x3e00", "mov x2,x0", "mov x0,x2", "ret");
+    fn(0x3e80, "scalar_two", "bl 0x3e00", "mov x2,x0", "mov x0,x2", "ret");
+    refs.addMemoryReference(a(0x3e40), scalar.getEntryPoint(),
+        RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    refs.addMemoryReference(a(0x3e80), scalar.getEntryPoint(),
+        RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    require(abi.added(p, new AddressSet(scalar.getEntryPoint()), monitor, log), log.toString());
+    require(!"__dart_pair".equals(scalar.getCallingConventionName()), "scalar became a pair");
+
+    // x1 may simply retain the original receiver. Reading it in a
+    // different caller cannot turn an identity function into a Record.
+    fn(0x3ec0, "scalar_passthrough", "bl 0x3e00", "mov x2,x1", "mov x0,x2", "ret");
+    refs.addMemoryReference(a(0x3ec0), scalar.getEntryPoint(),
+        RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    require(abi.added(p, new AddressSet(scalar.getEntryPoint()), monitor, log), log.toString());
+    require(!"__dart_pair".equals(scalar.getCallingConventionName())
+        && !scalar.getReturn().getVariableStorage().isCompoundStorage(), "receiver became second output");
+
+    // A user-defined return signature is never replaced by a pair contract.
+    var pinned = fn(0x3f00, "pinned_pair", "mov x0,x1", "mov x3,x1", "mov x1,x2", "ret");
+    fn(0x3f40, "pinned_low", "bl 0x3f00", "mov x2,x0", "mov x0,x2", "ret");
+    fn(0x3f80, "pinned_high", "bl 0x3f00", "mov x2,x1", "mov x0,x2", "ret");
+    refs.addMemoryReference(a(0x3f40), pinned.getEntryPoint(),
+        RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    refs.addMemoryReference(a(0x3f80), pinned.getEntryPoint(),
+        RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    var wordResult = DartTarget.wordResult(p);
+    pinned.setReturn(ghidra.program.model.data.Undefined8DataType.dataType, wordResult,
+        SourceType.USER_DEFINED);
+    pinned.setSignatureSource(SourceType.USER_DEFINED);
+    require(abi.added(p, new AddressSet(pinned.getEntryPoint()), monitor, log), log.toString());
+    require(!"__dart_pair".equals(pinned.getCallingConventionName())
+        && pinned.getReturn().getVariableStorage().equals(wordResult)
+        && pinned.getSignatureSource() == SourceType.USER_DEFINED,
+        "user signature replaced by pair contract: " + pinned.getPrototypeString(false, true)
+            + " sig=" + pinned.getSignatureSource() + " store="
+            + pinned.getReturn().getVariableStorage() + " word=" + wordResult);
   }
 
   private void verifyThrowExit() throws Exception {

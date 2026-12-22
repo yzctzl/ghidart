@@ -37,7 +37,10 @@ public class VerifyDartObjectChain extends GhidraScript {
           compiler + " word return");
       req(DartTarget.resultStorage(p, DoubleDataType.dataType)
               .equals(new VariableStorage(p, p.getRegister("d0"))), compiler + " floating return");
-      req(DartTarget.resultStorage(p, Undefined.getUndefinedDataType(16))
+      var wide = Undefined.getUndefinedDataType(16);
+      req(!DartTarget.resultStorage(p, wide).isCompoundStorage(), compiler + " default inferred x1");
+      req(p.getCompilerSpec().getCallingConvention("__dart_pair").getStorageLocations(
+              p, new ghidra.program.model.data.DataType[] {wide}, true, false)[0]
               .equals(new VariableStorage(p, p.getRegister("x1"), p.getRegister("x0"))),
           compiler + " joined result must keep x0 in the low word");
       var model = p.getCompilerSpec();

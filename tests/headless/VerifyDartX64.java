@@ -82,9 +82,14 @@ public class VerifyDartX64 extends GhidraScript {
     ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(p, region, monitor);
     var thr = p.getAddressFactory().getAddressSpace("THR");
     var refs = p.getReferenceManager();
-    require(refs.getReference(toAddr(0x1105), thr.getAddress(0x38), 1).getReferenceType().isRead()
-        && refs.getReference(toAddr(0x1110), thr.getAddress(0x240), 0).getReferenceType().isRead(),
-        "THR stack limit and slow path must bind to their memory operands");
+    var limitRef = refs.getReference(toAddr(0x1105), thr.getAddress(0x38), -1);
+    var slowRef = refs.getReference(toAddr(0x1110), thr.getAddress(0x240), -1);
+    require(limitRef != null && limitRef.getReferenceType().isRead()
+        && slowRef != null && slowRef.getReferenceType().isRead(),
+        "THR stack limit and slow path must bind at mnemonic (opIndex=-1)");
+    require(refs.getReference(toAddr(0x1105), thr.getAddress(0x38), 1) == null
+        && refs.getReference(toAddr(0x1110), thr.getAddress(0x240), 0) == null,
+        "THR references must NOT bind to memory operands (would clash with DartThread* THR local)");
     require(ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(p, region, monitor) == 0,
         "duplicate THR references on reanalysis");
     require(ghidart.analysis.DartThreadAnalyzer.provedThreadOffset(p, "stack_limit") == 0x38,
@@ -93,6 +98,26 @@ public class VerifyDartX64 extends GhidraScript {
         "structural THR stack_overflow_stub role not proved");
     require(ghidart.analysis.DartThreadAnalyzer.threadPointerType(p) != null,
         "/Dart/DartThread structure must be published from proved roles");
+    var thrStruct = (ghidra.program.model.data.Structure) p.getDataTypeManager().getDataType(
+        new ghidra.program.model.data.CategoryPath("/Dart"), "DartThread");
+    var stackLimitComp = thrStruct.getComponentAt(0x38);
+    require(stackLimitComp != null && "stack_limit".equals(stackLimitComp.getFieldName())
+        && stackLimitComp.getLength() == 8,
+        "DartThread.stack_limit must be an 8-byte pointer on 64-bit, got: " + stackLimitComp);
+    // Verify GUI-equivalent Listing markup (doRegVariableMarkup + includeInferredVariableMarkup)
+    // renders THR->stack_limit / THR->stack_overflow_stub cleanly with NO THR->field0_0x0 artifact.
+    var guiFormat = new ghidra.program.model.listing.CodeUnitFormat(
+        new ghidra.program.model.listing.CodeUnitFormatOptions(
+            ghidra.program.model.listing.CodeUnitFormatOptions.ShowBlockName.NEVER,
+            ghidra.program.model.listing.CodeUnitFormatOptions.ShowNamespace.NON_LOCAL,
+            null, true, true, true, true, false, true, false,
+            new ghidra.app.util.template.TemplateSimplifier()));
+    String limitListing = guiFormat.getRepresentationString(p.getListing().getInstructionAt(toAddr(0x1105)));
+    String slowListing = guiFormat.getRepresentationString(p.getListing().getInstructionAt(toAddr(0x1110)));
+    require(limitListing.contains("THR->stack_limit") && !limitListing.contains("field0_0x0"),
+        "Unexpected THR stack_limit Listing markup: " + limitListing);
+    require(slowListing.contains("THR->stack_overflow_stub") && !slowListing.contains("field0_0x0"),
+        "Unexpected THR stack_overflow_stub Listing markup: " + slowListing);
     require(ghidart.listing.DartNamespaces.findNamespace(p, p.getGlobalNamespace(), "Library") == null,
         "Fresh THR publication must not create legacy Library namespace");
     var runtimeThr = ghidart.listing.DartNamespaces.findNamespace(p,

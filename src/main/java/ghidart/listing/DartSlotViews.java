@@ -378,7 +378,7 @@ public final class DartSlotViews {
     return memCount == 1 ? anyMem : -1;
   }
 
-  /** Link an instruction to a PP/THR slot model on its memory operand. */
+  /** Link an instruction to a PP slot model on its memory operand. */
   public static boolean linkSlotReference(Program program, Address site, Address slotTarget,
       RefType type, String preferredBase) {
     var refs = program.getReferenceManager();
@@ -392,6 +392,30 @@ public final class DartSlotViews {
       }
     }
     refs.addMemoryReference(site, slotTarget, type, SourceType.ANALYSIS, opIndex);
+    return true;
+  }
+
+  /** Link an instruction to a THR slot model at the mnemonic ({@code opIndex = -1}).
+   * THR-using functions declare an ambient {@code DartThread * THR} local variable;
+   * placing a memory reference on the {@code [THR + imm]} operand causes Ghidra's
+   * {@code CodeUnitFormat} to render {@code [THR->field0_0x0 + Runtime::THR::...]}.
+   * Migrates legacy {@code SourceType.ANALYSIS} operand references to {@code opIndex = -1}
+   * while preserving user-defined or imported operand references.
+   */
+  public static boolean linkMnemonicSlotReference(Program program, Address site, Address slotTarget,
+      RefType type) {
+    var refs = program.getReferenceManager();
+    boolean hasMnemonic = refs.getReference(site, slotTarget, -1) != null;
+    boolean migrated = false;
+    for (var existing : refs.getReferencesFrom(site)) {
+      if (!existing.getToAddress().equals(slotTarget)) continue;
+      if (existing.getOperandIndex() < 0) continue;
+      if (existing.getSource() != SourceType.ANALYSIS) return false;
+      refs.delete(existing);
+      migrated = true;
+    }
+    if (hasMnemonic) return migrated;
+    refs.addMemoryReference(site, slotTarget, type, SourceType.ANALYSIS, -1);
     return true;
   }
 

@@ -329,15 +329,45 @@ public class VerifyDartLifecycle extends GhidraScript {
     limitSym.setName("user_custom_limit", SourceType.USER_DEFINED);
 
     require(DartThreadAnalyzer.provedThreadOffset(p, "stack_limit") == 0x38,
-        "Renaming THR symbol must NOT break provedThreadOffset(\"stack_limit\")");
+        "Renamed THR symbol must NOT break provedThreadOffset(\"stack_limit\")");
+    // Record top/end pointers too and verify all 64-bit pointer roles in DartThread have length 8.
+    DartThreadAnalyzer.recordProvedThreadRole(p, "src:r1", "top", 0x60);
+    DartThreadAnalyzer.recordProvedThreadRole(p, "src:r1", "end", 0x68);
     DartThreadAnalyzer.publishThreadStruct(p, 0x600);
     var dt = p.getDataTypeManager().getDataType(new CategoryPath("/Dart"), "DartThread");
-    require(dt instanceof Structure s && s.getComponentAt(0x38) != null
-        && "stack_limit".equals(s.getComponentAt(0x38).getFieldName()),
-        "DartThread struct must still contain stack_limit after user renames THR symbol");
+    require(dt instanceof Structure s
+        && s.getComponentAt(0x38) != null && "stack_limit".equals(s.getComponentAt(0x38).getFieldName())
+        && s.getComponentAt(0x38).getLength() == 8
+        && s.getComponentAt(0x60) != null && "top".equals(s.getComponentAt(0x60).getFieldName())
+        && s.getComponentAt(0x60).getLength() == 8
+        && s.getComponentAt(0x68) != null && "end".equals(s.getComponentAt(0x68).getFieldName())
+        && s.getComponentAt(0x68).getLength() == 8,
+        "DartThread stack_limit/top/end must be 8-byte pointers on 64-bit");
 
-    // Re-running publishThreadAccesses must preserve user's custom symbol name.
+    // Legacy operand-level ANALYSIS THR reference must migrate to opIndex=-1 on re-analysis,
+    // while a USER_DEFINED operand-level reference must be preserved without duplication.
+    Address cmpSite = toAddr(0x1104);
+    var refs = p.getReferenceManager();
+    var origThrRef = refs.getReference(cmpSite, limitAddr, -1);
+    require(origThrRef != null, "Expected mnemonic THR ref at 0x1104");
+    refs.delete(origThrRef);
+    refs.addMemoryReference(cmpSite, limitAddr, RefType.READ, SourceType.ANALYSIS, 1);
     DartThreadAnalyzer.publishThreadAccesses(p, "src:r1", region1, monitor);
+    require(refs.getReference(cmpSite, limitAddr, -1) != null
+        && refs.getReference(cmpSite, limitAddr, 1) == null,
+        "Legacy ANALYSIS operand THR ref must migrate to opIndex=-1");
+
+    var migratedRef = refs.getReference(cmpSite, limitAddr, -1);
+    refs.delete(migratedRef);
+    refs.addMemoryReference(cmpSite, limitAddr, RefType.READ, SourceType.USER_DEFINED, 1);
+    DartThreadAnalyzer.publishThreadAccesses(p, "src:r1", region1, monitor);
+    require(refs.getReference(cmpSite, limitAddr, 1) != null
+        && refs.getReference(cmpSite, limitAddr, 1).getSource() == SourceType.USER_DEFINED
+        && refs.getReference(cmpSite, limitAddr, -1) == null,
+        "USER_DEFINED operand THR ref must be preserved without adding a duplicate mnemonic ref");
+    refs.delete(refs.getReference(cmpSite, limitAddr, 1));
+    DartThreadAnalyzer.publishThreadAccesses(p, "src:r1", region1, monitor);
+
     var limitSymAfter = p.getSymbolTable().getPrimarySymbol(limitAddr);
     require(limitSymAfter != null && "user_custom_limit".equals(limitSymAfter.getName()),
         "Re-running publishThreadAccesses must preserve USER_DEFINED THR symbol");

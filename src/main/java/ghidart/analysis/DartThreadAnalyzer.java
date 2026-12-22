@@ -429,7 +429,7 @@ public final class DartThreadAnalyzer {
             : "Observed THR byte offset; access widths " + widths + ". Field layout unknown.";
         DartSlotViews.slot(program, slotTarget, owner, label, desc, SourceType.ANALYSIS);
         for (var access : entry.getValue()) {
-          if (DartSlotViews.linkSlotReference(program, access.site(), slotTarget, access.type(), "THR")) {
+          if (DartSlotViews.linkMnemonicSlotReference(program, access.site(), slotTarget, access.type())) {
             references++;
           }
           var function = fm.getFunctionContaining(access.site());
@@ -578,7 +578,7 @@ public final class DartThreadAnalyzer {
           DartStubContracts.writeBarrierParams(target, reg), resolvedVoidFn);
     }
     return switch (role) {
-      case "stack_limit", "top", "end" -> PointerDataType.dataType;
+      case "stack_limit", "top", "end" -> new PointerDataType(dtm);
       case "write_barrier_mask" -> UnsignedIntegerDataType.dataType;
       case "heap_base" -> UnsignedLongLongDataType.dataType;
       case "dispatch_table" -> dispatchPtr;

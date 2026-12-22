@@ -133,16 +133,16 @@ final class DartRuntimeCalls {
         recovered++;
         continue;
       }
-      var signature = new FunctionDefinitionDataType("DartRuntimeEntry", program.getDataTypeManager());
+      var manager = program.getDataTypeManager();
+      var signature = new FunctionDefinitionDataType("DartRuntimeEntry", manager);
       signature.setCallingConvention("__dart_runtime_entry");
       signature.setReturnType(VoidDataType.dataType);
       var arguments = new StructureDataType(
-          new CategoryPath("/Dart/ABI"), "NativeArguments", 0,
-          program.getDataTypeManager());
-      arguments.add(new PointerDataType(VoidDataType.dataType), "thread", null);
+          new CategoryPath("/Dart/ABI"), "NativeArguments", 0, manager);
+      arguments.add(new PointerDataType(VoidDataType.dataType, manager), "thread", null);
       arguments.add(LongLongDataType.dataType, "argc_tag", null);
-      arguments.add(new PointerDataType(Undefined8DataType.dataType), "argv", null);
-      arguments.add(new PointerDataType(Undefined8DataType.dataType), "retval", null);
+      arguments.add(new PointerDataType(Undefined8DataType.dataType, manager), "argv", null);
+      arguments.add(new PointerDataType(Undefined8DataType.dataType, manager), "retval", null);
       arguments.setPackingEnabled(true);
       signature.setArguments(new ParameterDefinition[] {
           new ParameterDefinitionImpl("native_args", arguments, null)});

@@ -1,15 +1,20 @@
 import ghidart.analysis.DartStartupAnalyzer;
 import ghidart.analysis.DartThreadAnalyzer;
+import ghidart.listing.DartSlotViews;
 import ghidart.snapshot.DartObjectFacts;
 import ghidart.snapshot.DartObjectGraph;
 import ghidart.snapshot.DartPoolValues;
 import ghidra.app.script.GhidraScript;
 import ghidra.app.util.importer.MessageLog;
+import ghidra.app.util.template.TemplateSimplifier;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.data.CategoryPath;
+import ghidra.program.model.data.PointerDataType;
 import ghidra.program.model.data.PointerTypedef;
 import ghidra.program.model.data.Structure;
+import ghidra.program.model.listing.CodeUnitFormat;
+import ghidra.program.model.listing.CodeUnitFormatOptions;
 import ghidra.program.model.symbol.SourceType;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -40,8 +45,8 @@ public class VerifyDartUpgrade extends GhidraScript {
   @Override
   protected void run() throws Exception {
     var p = currentProgram;
-    require(p.getOptions("ghidart").getInt("programPipeline", 0) == 2,
-        "Fresh import must stamp programPipeline=2, got "
+    require(p.getOptions("ghidart").getInt("programPipeline", 0) == DartStartupAnalyzer.PIPELINE_VERSION,
+        "Fresh import must stamp programPipeline=" + DartStartupAnalyzer.PIPELINE_VERSION + ", got "
             + p.getOptions("ghidart").getInt("programPipeline", 0));
 
     // 1. Capture fresh baseline facts
@@ -49,6 +54,12 @@ public class VerifyDartUpgrade extends GhidraScript {
     int freshPpXrefs = countAnalysisPpXrefs(p);
     var freshRoles = readRoles(p);
     int freshThreadFields = dartThreadFieldCount(p);
+    verifyDartThreadPointers(p);
+    int[] freshThrRefs = countAnalysisThrXrefs(p);
+    require(freshThrRefs[0] > 0 && freshThrRefs[1] == 0,
+        "Fresh import must place all ANALYSIS THR refs at opIndex=-1 (mnemonic="
+            + freshThrRefs[0] + ", operand=" + freshThrRefs[1] + ")");
+    verifyNoField0Artifact(p);
     String closureName = findClosureStructName(p);
     Structure closureDt = null;
     ghidra.program.model.data.DataTypeComponent freshCtxComp = null;
@@ -94,6 +105,12 @@ public class VerifyDartUpgrade extends GhidraScript {
     require(deleted > 0, "Expected to delete some PP XREFs to test recovery");
     require(countAnalysisPpXrefs(p) == freshPpXrefs - deleted, "Precondition: deleted PP XREFs");
 
+    // Simulate legacy 4-byte DartThread pointers and operand-level ANALYSIS THR references
+    int movedThr = downgradeSomeThrXrefsToOperand(p, 25);
+    require(movedThr > 0, "Expected to downgrade some THR XREFs to operand-level");
+    require(countAnalysisThrXrefs(p)[1] == movedThr, "Precondition: downgraded THR XREFs");
+    downgradeDartThreadPointersTo4Bytes(p);
+
     // Over-type Closure.context back to Context* ("Captured lexical Context")
     var contextName = findContextStructName(p);
     if (closureDt != null && freshCtxComp.getLength() == 8 && contextName != null) {
@@ -131,7 +148,8 @@ public class VerifyDartUpgrade extends GhidraScript {
     require(l2Opts.getString(retry + ".error", null) == null, "Failed current view was not retried");
 
     // 4. Assert 100% parity with fresh import + user edits preserved!
-    require(gOpts.getInt("programPipeline", 0) == 2, "Upgrade must advance programPipeline to 2");
+    require(gOpts.getInt("programPipeline", 0) == DartStartupAnalyzer.PIPELINE_VERSION,
+        "Upgrade must advance programPipeline to " + DartStartupAnalyzer.PIPELINE_VERSION);
     String rolesJson = gOpts.getString("threadRoles", "");
     require(rolesJson.contains("\"version\":2") && rolesJson.contains("\"sources\""),
         "Upgrade must populate v2 per-source threadRoles, got: " + rolesJson);
@@ -142,6 +160,12 @@ public class VerifyDartUpgrade extends GhidraScript {
     int upgradedThreadFields = dartThreadFieldCount(p);
     require(upgradedThreadFields == freshThreadFields,
         "Upgraded DartThread field count must match fresh (" + freshThreadFields + "), got " + upgradedThreadFields);
+    verifyDartThreadPointers(p);
+    int[] upgradedThrRefs = countAnalysisThrXrefs(p);
+    require(upgradedThrRefs[0] == freshThrRefs[0] && upgradedThrRefs[1] == 0,
+        "Upgrade must migrate all ANALYSIS THR refs back to opIndex=-1 (fresh="
+            + freshThrRefs[0] + ", upgraded=" + upgradedThrRefs[0] + ", operand=" + upgradedThrRefs[1] + ")");
+    verifyNoField0Artifact(p);
 
     int upgradedPpXrefs = countAnalysisPpXrefs(p);
     require(upgradedPpXrefs == freshPpXrefs,
@@ -236,6 +260,102 @@ public class VerifyDartUpgrade extends GhidraScript {
   private static int dartThreadFieldCount(ghidra.program.model.listing.Program p) {
     var dt = p.getDataTypeManager().getDataType(new CategoryPath("/Dart"), "DartThread");
     return dt instanceof Structure s ? s.getDefinedComponents().length : -1;
+  }
+
+  private static void verifyDartThreadPointers(ghidra.program.model.listing.Program p) {
+    var dt = p.getDataTypeManager().getDataType(new CategoryPath("/Dart"), "DartThread");
+    require(dt instanceof Structure, "Missing /Dart/DartThread");
+    var s = (Structure) dt;
+    for (String role : List.of("stack_limit", "top", "end")) {
+      var comp = findField(s, role);
+      if (comp != null) {
+        require(comp.getLength() == 8,
+            "DartThread." + role + " must be 8 bytes on 64-bit, got " + comp.getLength()
+                + " (" + comp.getDataType().getDisplayName() + ")");
+      }
+    }
+  }
+
+  private static void downgradeDartThreadPointersTo4Bytes(ghidra.program.model.listing.Program p) {
+    var dt = p.getDataTypeManager().getDataType(new CategoryPath("/Dart"), "DartThread");
+    if (!(dt instanceof Structure s)) return;
+    for (String role : List.of("stack_limit", "top", "end")) {
+      var comp = findField(s, role);
+      if (comp != null) {
+        s.replaceAtOffset(comp.getOffset(), PointerDataType.dataType, 4, role, "Simulated legacy 4-byte ptr");
+      }
+    }
+  }
+
+  /** Returns [mnemonicCount (opIndex == -1), operandCount (opIndex >= 0)] for ANALYSIS THR refs. */
+  private static int[] countAnalysisThrXrefs(ghidra.program.model.listing.Program p) {
+    var block = p.getMemory().getBlock("DartSlots_THR");
+    if (block == null) return new int[] {0, 0};
+    var range = new AddressSet(block.getStart(), block.getEnd());
+    var refs = p.getReferenceManager();
+    var iter = refs.getReferenceDestinationIterator(range, true);
+    int mnemonic = 0;
+    int operand = 0;
+    while (iter.hasNext()) {
+      for (var ref : refs.getReferencesTo(iter.next())) {
+        if (ref.getSource() != SourceType.ANALYSIS) continue;
+        if (!ref.getReferenceType().isRead() && !ref.getReferenceType().isWrite()) continue;
+        if (ref.getOperandIndex() < 0) mnemonic++;
+        else operand++;
+      }
+    }
+    return new int[] {mnemonic, operand};
+  }
+
+  private static int downgradeSomeThrXrefsToOperand(ghidra.program.model.listing.Program p, int limit) {
+    var block = p.getMemory().getBlock("DartSlots_THR");
+    if (block == null) return 0;
+    var range = new AddressSet(block.getStart(), block.getEnd());
+    var refs = p.getReferenceManager();
+    var iter = refs.getReferenceDestinationIterator(range, true);
+    int moved = 0;
+    while (iter.hasNext() && moved < limit) {
+      for (var ref : refs.getReferencesTo(iter.next())) {
+        if (moved >= limit) break;
+        if (ref.getSource() != SourceType.ANALYSIS || ref.getOperandIndex() >= 0) continue;
+        if (!ref.getReferenceType().isRead() && !ref.getReferenceType().isWrite()) continue;
+        int opIdx = DartSlotViews.memoryOperandIndex(p, ref.getFromAddress(), "THR");
+        if (opIdx < 0) continue;
+        Address from = ref.getFromAddress();
+        Address to = ref.getToAddress();
+        var type = ref.getReferenceType();
+        refs.delete(ref);
+        refs.addMemoryReference(from, to, type, SourceType.ANALYSIS, opIdx);
+        moved++;
+      }
+    }
+    return moved;
+  }
+
+  private static void verifyNoField0Artifact(ghidra.program.model.listing.Program p) {
+    var block = p.getMemory().getBlock("DartSlots_THR");
+    if (block == null) return;
+    var fmt = new CodeUnitFormat(new CodeUnitFormatOptions(
+        CodeUnitFormatOptions.ShowBlockName.NEVER,
+        CodeUnitFormatOptions.ShowNamespace.NON_LOCAL,
+        null, true, true, true, true, false, true, false,
+        new TemplateSimplifier()));
+    var range = new AddressSet(block.getStart(), block.getEnd());
+    var refs = p.getReferenceManager();
+    var iter = refs.getReferenceDestinationIterator(range, true);
+    int checked = 0;
+    while (iter.hasNext() && checked < 200) {
+      for (var ref : refs.getReferencesTo(iter.next())) {
+        if (checked >= 200) break;
+        var ins = p.getListing().getInstructionAt(ref.getFromAddress());
+        if (ins == null) continue;
+        String rep = fmt.getRepresentationString(ins);
+        require(!rep.contains("field0_0x0"),
+            "THR instruction rendered bogus field0_0x0 at " + ref.getFromAddress() + ": " + rep);
+        checked++;
+      }
+    }
+    require(checked > 0, "Expected to inspect at least one THR instruction");
   }
 
   private static String findClosureStructName(ghidra.program.model.listing.Program p) {

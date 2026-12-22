@@ -187,7 +187,8 @@ public final class DartAbiAnalyzer {
     // L1 derives helper contracts from code. L2 roots and b4a Code owners
     // can supply independent evidence for those same physical models.
     var helperRoles = DartStubContracts.helperRoles(program, bottomUp, monitor);
-    int helpers = DartThreadCalls.recoverContracts(program, bottomUp, monitor, log, helperRoles);
+    var arguments = new DartArgumentCalls(program);
+    int helpers = DartThreadCalls.recoverContracts(program, bottomUp, monitor, log, helperRoles, arguments);
     log.appendMsg(getName(), helpers + " SDK helper call contracts recovered.");
     int runtimeCalls = 0;
     for (Function function : bottomUp) {
@@ -228,6 +229,8 @@ public final class DartAbiAnalyzer {
       return false;
     }
     monitor.checkCancelled();
+
+    arguments.completeLayouts(safeEntries, monitor, log);
 
     // Native liveness recovery can discard CALL results and invariant NULL_REG
     // values. Supplement only locally proved managed return contracts, after

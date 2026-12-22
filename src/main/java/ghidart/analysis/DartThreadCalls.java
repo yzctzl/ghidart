@@ -51,7 +51,8 @@ final class DartThreadCalls {
 
   /** Reuse the same contracts for independently validated L2 SDK roles. */
   static int recoverContracts(Program program, List<Function> callers, TaskMonitor monitor,
-      MessageLog log, Map<Address, DartStubContracts.Role> provedRoles) throws CancelledException {
+      MessageLog log, Map<Address, DartStubContracts.Role> provedRoles,
+      DartArgumentCalls argumentsAtCall) throws CancelledException {
     var properties = program.getUsrPropertyManager();
     var generated = properties.getStringPropertyMap(HELPER_CALLS);
     if (generated == null) {
@@ -62,7 +63,6 @@ final class DartThreadCalls {
       }
     }
     int recovered = 0;
-    var argumentsAtCall = new DartArgumentCalls(program);
     Helpers helpers = switch (DartTarget.of(program)) {
       case X64 -> new DartX64Helpers(program, provedRoles);
       case ARM64 -> new DartArm64Helpers(program, monitor, provedRoles);

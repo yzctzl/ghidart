@@ -106,7 +106,11 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
                 model.@name = name
                 def input = model.input[0]
                 def stack = input.pentry.last()
-                input.pentry.toList().each { input.remove(it) }
+                // Floating arguments have an independent allocator. Keep the
+                // managed FP bank for descriptor calls, never for stack-only calls.
+                input.pentry.toList().each {
+                    if (!inputs || it.@storage != 'float') input.remove(it)
+                }
                 inputs.each { r ->
                     input.appendNode('pentry', [minsize: 8, maxsize: 8]).appendNode('register', [name: r])
                 }

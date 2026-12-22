@@ -241,11 +241,12 @@ public class VerifyDartTaskFlow extends GhidraScript {
   private void verifyStackDispatch() throws Exception {
     // Separate stores straddle CID extraction. Overwriting the receiver
     // between the header read and the spill must invalidate this inference.
-    for (int i = 0; i < 4; i++) {
-      long entry = 0x3600 + 0x80 * i;
+    String[] indices = {"add x7,x3,#15", "sub x7,x3,#1,LSL #12", "mov x7,x3"};
+    for (int i = 0; i < 8; i++) {
+      long entry = 0x3600 + 0x40 * i;
       var caller = i >= 2 ? fn(entry, "split_" + i, "str x5,[x15]", "ldur x3,[x2,#-1]",
-          i == 2 ? "mov x8,x9" : "mov x2,x9", "ubfx x3,x3,#16,#16", "str x2,[x15,#8]",
-          "add x7,x3,#15", "ldr x7,[x21,x7,LSL #3]", "blr x7",
+          i % 2 == 1 ? "mov x2,x9" : "mov x8,x9", "ubfx x3,x3,#16,#16", "str x2,[x15,#8]",
+          indices[(i - 2) / 2], "ldr x7,[x21,x7,LSL #3]", "blr x7",
           "tbz w0,#4,0x" + Long.toHexString(entry + 40), "nop", "ret")
           : fn(entry, "pair_" + i, "ldur x3,[x2,#-1]", "ubfx x3,x3,#12,#20",
           i == 0 ? "stp x5,x2,[x15]" : "stp x5,x6,[x15]", "add x7,x3,#15",
@@ -263,7 +264,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
         require("__dart_stack_args".equals(sig.getCallingConventionName()), "unexpected convention");
         found++;
       }
-      require(found == 1 - i % 2, "dispatch receiver must match the class ID source");
+      require(found == 1 - i % 2, "dispatch receiver must match the class ID source in case " + i);
     }
   }
 

@@ -3,7 +3,18 @@ package ghidart.analysis;
 import ghidart.snapshot.DartArguments;
 import ghidart.snapshot.DartObjectFacts;
 import ghidart.target.DartTarget;
+import ghidra.app.util.importer.MessageLog;
+import ghidra.program.model.address.AddressSetView;
+import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.DoubleDataType;
+import ghidra.program.model.data.FunctionDefinitionDataType;
+import ghidra.program.model.data.ParameterDefinition;
+import ghidra.program.model.data.ParameterDefinitionImpl;
 import ghidra.program.model.data.Undefined8DataType;
+import ghidra.program.model.symbol.SourceType;
+import ghidra.util.exception.CancelledException;
+import ghidra.util.exception.InvalidInputException;
+import ghidra.util.task.TaskMonitor;
 import ghidra.program.model.lang.Register;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Instruction;
@@ -50,6 +61,15 @@ final class DartArgumentCalls {
         || !List.of("ldr", "MOV").contains(load.getMnemonicString())) return null;
     var desc = DartArguments.read(facts, load.getAddress());
     if (desc == null || DartFunctionAnalyzer.incomplete(target)) return null;
+    if (!stores(caller, load, desc.stack().size(), null, null)) return null;
+    var layout = wordLayout(target, desc);
+    if (layout == null && !desc.stack().isEmpty()) {
+      pending.add(new Pending(caller, call, target, desc));
+    }
+    return layout;
+  }
+
+  private Layout wordLayout(Function target, DartArguments desc) {
     // A descriptor describes inputs only. Leave established non-word
     // results (including FP and void) to their own calling convention.
     var result = target.getReturn().getVariableStorage();
@@ -69,8 +89,75 @@ final class DartArgumentCalls {
     }
     names.add("descriptor");
     names.addAll(desc.stack());
-    if (!readsInputs(target, missing) || !stores(caller, load, desc.stack().size(), null, null)) return null;
+    if (!readsInputs(target, missing)) return null;
     return new Layout(name, names);
+  }
+
+  private record Pending(Function caller, Instruction call, Function target, DartArguments desc) {}
+  private final List<Pending> pending = new ArrayList<>();
+
+  // The optional-argument prologue may branch before reading a parameter.
+  // Let Parameter ID follow those branches. The descriptor constrains the
+  // count, and the managed prototype must reproduce every observed location.
+  void completeLayouts(AddressSetView analyzed, TaskMonitor monitor, MessageLog log)
+      throws CancelledException {
+    for (var site : pending) {
+      monitor.checkCancelled();
+      if (!analyzed.contains(site.target.getEntryPoint())) continue;
+      var address = site.call.getAddress();
+      if (DartRuntimeCalls.callSignature(program, site.caller, address) != null) continue;
+      try {
+        var signature = inferredLayout(site.target, site.desc);
+        if (signature != null) DartThreadCalls.install(program, site.caller, address, signature);
+      } catch (InvalidInputException e) {
+        log.appendMsg("Dart ABI", "Argument layout rejected at " + address + ": " + e.getMessage());
+      }
+    }
+  }
+
+  private FunctionDefinitionDataType inferredLayout(Function target, DartArguments desc)
+      throws InvalidInputException {
+    if (target.isThunk() || target.getSignatureSource() != SourceType.ANALYSIS
+        || !DartAbiAnalyzer.automatic(target)) return null;
+    var params = target.getParameters();
+    int n = desc.registers();
+    if (params.length != n + 1 || !args.equals(params[n].getRegister())) return null;
+
+    // dart_calling_conventions.cc allocates CPU and FPU inputs separately.
+    // Physical storage survives optimization, original interleaving may not.
+    var types = new DataType[params.length + 1 + desc.stack().size()];
+    java.util.Arrays.fill(types, Undefined8DataType.dataType);
+    if (target.getReturnType() instanceof DoubleDataType) types[0] = DoubleDataType.dataType;
+    int cpu = n;
+    var names = new ArrayList<String>();
+    for (int i = 0; i < n; i++) {
+      var reg = params[i].getRegister();
+      if (reg == null) return null;
+      if (params[i].getDataType() instanceof DoubleDataType) {
+        types[i + 1] = DoubleDataType.dataType;
+        cpu--;
+      }
+    }
+    String convention = "__dart_args_" + cpu;
+    var model = program.getCompilerSpec().getCallingConvention(convention);
+    if (model == null) return null;
+    var locations = model.getStorageLocations(program, types, true, false);
+    if (!locations[0].equals(target.getReturn().getVariableStorage())) return null;
+    for (int i = 0; i < params.length; i++) {
+      var reg = locations[i + 1].getRegister();
+      if (reg == null || !reg.getAddress().equals(params[i].getRegister().getAddress())) return null;
+      names.add(i == n ? "descriptor" : reg.getName());
+    }
+    names.addAll(desc.stack());
+    var signature = new FunctionDefinitionDataType(convention, program.getDataTypeManager());
+    signature.setCallingConvention(convention);
+    signature.setReturnType(types[0]);
+    var inputs = new ParameterDefinition[names.size()];
+    for (int i = 0; i < inputs.length; i++) {
+      inputs[i] = new ParameterDefinitionImpl(names.get(i), types[i + 1], null);
+    }
+    signature.setArguments(inputs);
+    return signature;
   }
 
   // Count minus stack size includes floating-point arguments. Require every
@@ -136,8 +223,11 @@ final class DartArgumentCalls {
     var at = load;
     if (arm) {
       at = definition(caller, at, index);
-      if (at == null || !"add".equals(at.getMnemonicString()) || at.getRegister(1) == null) return false;
-      var offset = at.getRegister(2);
+      // EmitDispatchTableCall adds selector_offset - kOriginElement.
+      // AddImmediate can emit a move, subtraction, or addition.
+      if (at == null || !List.of("mov", "sub", "add").contains(at.getMnemonicString())
+          || at.getRegister(1) == null || !index.equals(at.getRegister(0))) return false;
+      var offset = at.getNumOperands() > 2 ? at.getRegister(2) : null;
       if (offset != null) {
         var constant = definition(caller, at, offset);
         if (constant == null || !"mov".equals(constant.getMnemonicString())

@@ -219,6 +219,10 @@ public final class DartAbiAnalyzer {
         }
       }
     }
+    // Structurally proved stub/setter returns are authoritative over native
+    // void inference and keep callsites typed before Parameter ID runs.
+    int structural = DartStubContracts.provedReturns(program, bottomUp, monitor);
+    log.appendMsg(getName(), structural + " structurally proved return contracts applied.");
     // Validated Code ownership can independently prove an allocation stub's x0 result.
     // This supplies no argument count and is absent in the L1-only path.
     DartStubContracts.allocationReturns(program, bottomUp, monitor);
@@ -265,8 +269,12 @@ public final class DartAbiAnalyzer {
         }
       }
     }
+    int restored = DartStubContracts.provedReturns(program, bottomUp, monitor);
     if (allocations != 0) {
       log.appendMsg(getName(), allocations + " L2-proved allocation return locations restored.");
+    }
+    if (restored != 0) {
+      log.appendMsg(getName(), restored + " structurally proved return contracts restored.");
     }
     if (inferMemoryShapes) {
       int shapes = DartMemoryShapes.recover(program, bottomUp, timeoutSeconds, monitor, log);
@@ -435,7 +443,9 @@ public final class DartAbiAnalyzer {
 
   private static boolean eligible(Function function) {
     return function != null && !function.isExternal() && !function.hasNoReturn()
-        && !DartFunctionAnalyzer.incomplete(function) && function.getSignatureSource() == SourceType.ANALYSIS
+        && !DartFunctionAnalyzer.incomplete(function)
+        && function.getSignatureSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)
+        && automatic(function)
         && function.getReturn().getVariableStorage().isUnassignedStorage()
         && function.getReturn().getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS);
   }

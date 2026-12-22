@@ -1123,6 +1123,28 @@ public final class DartSnapshotAnalyzer {
           program, scope, rootTargets, typeTests, monitor);
       log.appendMsg("Dart AOT Objects", scope + ": " + count + " fixed-ABI stub prototypes published.");
     }, monitor, log) != StepOutcome.FAILED;
+    complete &= enhance(program, scope, PublishStep.STUB_RETURNS, false, () -> {
+      var destinations = fileTargets(program, snapshot);
+      var objects = snapshot.objects();
+      var targets = new java.util.HashSet<Address>();
+      if (objects.roots != null) {
+        for (var role : objects.roots.references().entrySet()) {
+          var record = objects.objects.get(role.getValue());
+          if (record == null || record.cid() != objects.profile.cids.code) continue;
+          Address target = destinations.get(role.getValue());
+          if (target != null) targets.add(target);
+        }
+      }
+      for (var code : objects.codes) snapshot.codeTarget(code).ifPresent(targets::add);
+      var functions = new java.util.ArrayList<ghidra.program.model.listing.Function>();
+      for (Address target : targets) {
+        var fn = program.getFunctionManager().getFunctionAt(target);
+        if (fn != null) functions.add(fn);
+      }
+      int returns = ghidart.analysis.DartStubContracts.provedReturns(program, functions, monitor);
+      log.appendMsg("Dart AOT Objects", scope + ": " + returns
+          + " structurally proved return contracts published.");
+    }, monitor, log) != StepOutcome.FAILED;
     complete &= enhance(program, scope, PublishStep.CLASS_TYPES, false, () -> {
       DartSnapshotTypes.publish(program, snapshot, monitor, log);
     }, monitor, log) != StepOutcome.FAILED;
@@ -1162,6 +1184,7 @@ public final class DartSnapshotAnalyzer {
     POOL_FACTS("poolFacts", 2, "PP slot facts"),
     SYMBOLS("presentation", 15, "symbol hierarchy"),
     STUB_PROTOTYPES("stubPrototypes", 1, "stub prototypes"),
+    STUB_RETURNS("stubReturns", 1, "stub return contracts"),
     CLASS_TYPES("classTypes", 7, "class types"),
     FUNCTION_CODES("functionCodes", 1, "Function/Code relationships"),
     SLOT_VIEWS("slotViews", 6, "PP views"),

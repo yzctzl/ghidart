@@ -187,6 +187,7 @@ final class DartArgumentCalls {
 
   // Inspect stores before the decompiler deletes unused outgoing slots.
   private boolean stores(Function caller, Instruction at, int words, Instruction header, Register receiver) {
+    if (words == 0) return true;
     var slots = new java.util.BitSet();
     boolean sawHeader = header == null;
     for (int i = 0; i < BLOCK_LIMIT; i++) {

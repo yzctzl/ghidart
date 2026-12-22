@@ -1158,7 +1158,7 @@ public final class DartSnapshotAnalyzer {
    */
   private enum PublishStep {
     STRING_DATA("stringData", 1, "string data"),
-    SEMANTIC_FACTS("semanticFacts", 7, "semantic facts"),
+    SEMANTIC_FACTS("semanticFacts", 8, "semantic facts"),
     POOL_FACTS("poolFacts", 2, "PP slot facts"),
     SYMBOLS("presentation", 15, "symbol hierarchy"),
     STUB_PROTOTYPES("stubPrototypes", 1, "stub prototypes"),
@@ -1265,6 +1265,9 @@ public final class DartSnapshotAnalyzer {
     var baseScope = rootObjects;
     while (baseScope.vm != null) baseScope = baseScope.vm;
     if (baseScope.roots != null) {
+      for (var entry : DartClusterParser.cachedDescriptors(baseScope).entrySet()) {
+        detail(facts, anchor.add(entry.getKey() * 8L), "cachedDescriptor", entry.getValue());
+      }
       for (var role : baseScope.roots.baseIdentities().entrySet()) {
         monitor.checkCancelled();
         if (role.getKey().startsWith("base.")) {

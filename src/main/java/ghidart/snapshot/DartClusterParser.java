@@ -2743,6 +2743,24 @@ public final class DartClusterParser {
     }
   }
 
+  static Map<Integer, DartArguments.Cached> cachedDescriptors(Result vm) {
+    var layout = SdkLayouts.ALL.getAsJsonObject("layouts").getAsJsonObject(vm.profile.dartVersion);
+    if (layout == null || !layout.has("argumentCache")) return Map.of();
+    var groups = SdkLayouts.ALL.getAsJsonObject("groups");
+    int first = 1 + groups.getAsJsonArray(layout.get("basePrefix").getAsString()).size();
+    int tail = groups.getAsJsonArray(layout.get("baseSuffix").getAsString()).size();
+    int extent = Math.toIntExact(vm.header.numBaseObjects) - tail - first + 1;
+    var cache = SdkLayouts.ALL.getAsJsonObject("argumentCaches")
+        .getAsJsonObject(layout.get("argumentCache").getAsString());
+    var descriptors = new LinkedHashMap<Integer, DartArguments.Cached>();
+    for (int index = 0; index < extent; index++) {
+      var descriptor = DartArguments.cached(index, extent, cache);
+      if (descriptor == null) break;
+      descriptors.put(first + index, descriptor);
+    }
+    return descriptors;
+  }
+
   private static com.google.gson.JsonObject functionLayout(DartVersionProfile profile) throws IOException {
     var layout = SdkLayouts.ALL.getAsJsonObject("layouts").getAsJsonObject(profile.dartVersion);
     if (layout == null || !layout.has("functionKinds")) {

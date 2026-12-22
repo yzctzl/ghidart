@@ -1,4 +1,7 @@
 {
+  "argumentCaches": {
+    "split-35": { "maxArguments": [31, 2], "icData": 4 }
+  },
   "layouts": {
     "2.10.0": {
       "source": "https://github.com/dart-lang/sdk/tree/2.10.0/runtime/vm",
@@ -243,6 +246,7 @@
       "basePrefix": "base-3.5.0",
       "classIdSha256": "58412a2666741977404048600eec1111db5abaf851f06be2d28c8b0f6b07fcb6",
       "baseSuffix": "base-tail-3.9.2",
+      "argumentCache": "split-35",
       "functionKinds": "function-kinds-3.0.0",
       "functionStaticBit": 16,
       "functionKindsSource": "3.0.0"
@@ -256,6 +260,7 @@
       "basePrefix": "base-3.5.0",
       "classIdSha256": "636183f3d39827ea73e4b695c7e673ff5d52c520e4bfe98af898f449ec5e59a9",
       "baseSuffix": "base-tail-3.9.2",
+      "argumentCache": "split-35",
       "functionKinds": "function-kinds-3.0.0",
       "functionStaticBit": 16,
       "functionKindsSource": "3.0.0"
@@ -269,6 +274,7 @@
       "basePrefix": "base-3.5.0",
       "classIdSha256": "636183f3d39827ea73e4b695c7e673ff5d52c520e4bfe98af898f449ec5e59a9",
       "baseSuffix": "base-tail-3.9.2",
+      "argumentCache": "split-35",
       "functionKinds": "function-kinds-3.0.0",
       "functionStaticBit": 16,
       "functionKindsSource": "3.0.0"
@@ -282,6 +288,7 @@
       "basePrefix": "base-3.5.0",
       "classIdSha256": "636183f3d39827ea73e4b695c7e673ff5d52c520e4bfe98af898f449ec5e59a9",
       "baseSuffix": "base-tail-3.9.2",
+      "argumentCache": "split-35",
       "functionKinds": "function-kinds-3.0.0",
       "functionStaticBit": 16,
       "functionKindsSource": "3.0.0"
@@ -295,6 +302,7 @@
       "basePrefix": "base-3.5.0",
       "classIdSha256": "4b4d69a94c533a5f6047790e2e2bf58208ecc3b22b210b155be845254be20d16",
       "baseSuffix": "base-tail-3.9.2",
+      "argumentCache": "split-35",
       "functionKinds": "function-kinds-3.0.0",
       "functionStaticBit": 16,
       "functionKindsSource": "3.0.0"

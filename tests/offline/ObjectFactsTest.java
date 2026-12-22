@@ -32,6 +32,19 @@ public final class ObjectFactsTest {
   }
 
   private static void testArguments() {
+    var cache = JsonParser.parseString("{\"maxArguments\":[31,2],\"icData\":4}").getAsJsonObject();
+    require(DartArguments.cached(31, 39, cache).equals(new DartArguments.Cached(0, 31))
+        && DartArguments.cached(32, 39, cache).equals(new DartArguments.Cached(1, 0))
+        && DartArguments.cached(34, 39, cache).equals(new DartArguments.Cached(1, 2)),
+        "cached descriptors must follow SDK group order");
+    require(DartArguments.cached(35, 39, cache) == null && DartArguments.cached(33, 38, cache) == null,
+        "ICData or shifted cache accepted as an arguments descriptor");
+    var registers = DartArguments.decode(List.of(0L, 3L, 0L, 3L));
+    require(registers.registers() == 3 && registers.stack().isEmpty(), "zero stack words");
+    require(DartArguments.decode(List.of(1L, 0L, 0L, 0L)).stack().equals(List.of("typeArguments")),
+        "type vector is not counted as a positional input");
+    require(DartArguments.decode(List.of(0L, 1L, 0L, 0L, "x", 0L)) == null,
+        "named argument without a stack slot");
     var mixed = DartArguments.decode(List.of(0L, 5L, 2L, 3L, "a", 3L, "b", 4L));
     require(mixed.registers() == 3 && mixed.stack().equals(List.of("b", "a")),
         "named arguments must follow physical stack order");

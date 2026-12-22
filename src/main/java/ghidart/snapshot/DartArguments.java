@@ -15,9 +15,17 @@ public record DartArguments(int registers, List<String> stack) {
 
   public static DartArguments read(DartObjectFacts facts, Address load) {
     var slot = DartPoolValues.resolve(facts.program(), load);
-    if (slot == null || !slot.stable() || slot.kind() != DartPoolValues.Kind.IMMUTABLE_LIST) return null;
+    if (slot == null || !slot.stable()) return null;
     var list = facts.resolve(slot.targetRecord());
     if (list == null) return null;
+    if (slot.kind() == DartPoolValues.Kind.BASE_OBJECT) {
+      var json = list.json();
+      if (json == null || !json.has("cachedDescriptor")) return null;
+      var descriptor = json.getAsJsonObject("cachedDescriptor");
+      long count = descriptor.get("count").getAsLong();
+      return decode(List.of(descriptor.get("types").getAsLong(), count, count, count));
+    }
+    if (slot.kind() != DartPoolValues.Kind.IMMUTABLE_LIST) return null;
     var refs = DartObjectFacts.serializedRefs(list.json());
     // Array type arguments precede the elements. Bound the descriptor to
     // the stack space representable by our managed compiler model.
@@ -35,13 +43,31 @@ public record DartArguments(int registers, List<String> stack) {
     return decode(items);
   }
 
+  // dart_entry.cc: ArgumentsDescriptor::Init enumerates counts within
+  // each type-argument length. Only all-stack positional calls are cached.
+  record Cached(int types, int count) {}
+
+  static Cached cached(int index, int extent, com.google.gson.JsonObject layout) {
+    if (index < 0 || layout == null) return null;
+    var maxima = layout.getAsJsonArray("maxArguments");
+    int start = 0;
+    Cached result = null;
+    for (int types = 0; types < maxima.size(); types++) {
+      int end = start + maxima.get(types).getAsInt() + 1;
+      if (index >= start && index < end) result = new Cached(types, index - start);
+      start = end;
+    }
+    // app_snapshot.cc: cached ICData immediately follows the descriptors.
+    return extent == start + layout.get("icData").getAsInt() ? result : null;
+  }
+
   // One CPU word per positional register, with all named arguments on
   // the stack. Verify actual locations separately at the call instruction.
   static DartArguments decode(List<?> items) {
     if (items.size() < HEADER || !(items.get(0) instanceof Long types)
         || !(items.get(1) instanceof Long count) || !(items.get(2) instanceof Long size)
         || !(items.get(3) instanceof Long positional)) return null;
-    if (types < 0 || count < 1 || size < 1 || size > STACK_WORDS || size > count
+    if (types < 0 || count < 0 || size < 0 || size > STACK_WORDS || size > count
         || count - size > Integer.MAX_VALUE
         || positional < 0 || positional > count || items.size() != HEADER + 2 * (count - positional)) return null;
     int registers = (int) (count - size);

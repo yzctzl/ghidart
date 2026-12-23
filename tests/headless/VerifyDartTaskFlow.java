@@ -234,6 +234,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
       verifyClosure(root);
       verifyStackDispatch();
       verifyTailIndirectReturns(root);
+      verifyUnresolvedRegisterDispatch();
       println("DART_TASK_FLOW_PASS: dispatch, unknown/clobbered rejection, field readers/writers, "
               + "query, warnings, rerun/revocation");
     } finally {
@@ -335,8 +336,8 @@ public class VerifyDartTaskFlow extends GhidraScript {
     facts.add(root.add(21 * 8), "{\"baseRole\":\"void_type\"}");
     facts.add(root.add(22 * 8), "{\"signature\":{\"refId\":22,\"numFixed\":1,\"numOptional\":0,\"hasImplicit\":true,\"resultTypeRefId\":20}}");
     facts.add(root.add(23 * 8), "{\"signature\":{\"refId\":23,\"numFixed\":0,\"numOptional\":0,\"hasImplicit\":true,\"resultTypeRefId\":21}}");
-    facts.add(root.add(24 * 8), "{\"kind\":\"Function\",\"functionInfo\":{\"refId\":24,\"signatureRefId\":22,\"role\":\"ClosureFunction\"}}");
-    facts.add(root.add(25 * 8), "{\"kind\":\"Function\",\"functionInfo\":{\"refId\":25,\"signatureRefId\":23,\"role\":\"ClosureFunction\"}}");
+    facts.add(root.add(24 * 8), "{\"kind\":\"Function\",\"functionInfo\":{\"refId\":24,\"ownerRefId\":0,\"hasThis\":false,\"signatureRefId\":22,\"role\":\"ClosureFunction\"}}");
+    facts.add(root.add(25 * 8), "{\"kind\":\"Function\",\"functionInfo\":{\"refId\":25,\"ownerRefId\":0,\"hasThis\":false,\"signatureRefId\":23,\"role\":\"ClosureFunction\"}}");
     DartObjectGraph.link(p, root.add(24 * 8), closureBool.getEntryPoint(), RefType.DATA);
     DartObjectGraph.link(p, root.add(25 * 8), closureVoid.getEntryPoint(), RefType.DATA);
 
@@ -360,6 +361,77 @@ public class VerifyDartTaskFlow extends GhidraScript {
     require(closureVoid.getReturn().getVariableStorage().isVoidStorage()
         || closureVoid.getReturn().getVariableStorage().isUnassignedStorage(),
         "void closure must stay void: " + closureVoid.getReturn().getVariableStorage());
+  }
+
+  private void verifyUnresolvedRegisterDispatch() throws Exception {
+    p.getOptions("ghidart.L2").setInt("isolate.cidBits", 20);
+    // 1. Receiver-only register GDT call where [x1, #-1] consumes x1.
+    var recvOnly = fn(0x4500, "unres_recv_only",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldur x0,[x1,#-1]", "ubfx x0,x0,#12,#20",
+        "add x30,x0,#0x10", "ldr x30,[x21,x30,LSL #3]", "blr x30",
+        "ldp x29,x30,[x15],#16", "ret");
+    // 2. Receiver + arg1 (x2) with a dead post-gap register (x5 while x3 is absent).
+    var twoGap = fn(0x4540, "unres_two_with_gap",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "mov x5,#0x2a", "mov x2,#7",
+        "ldur x0,[x1,#-1]", "ubfx x0,x0,#12,#20",
+        "add x30,x0,#0x10", "ldr x30,[x21,x30,LSL #3]", "blr x30",
+        "ldp x29,x30,[x15],#16", "ret");
+    // 3. Unresolved register GDT call whose double return (d0) is consumed.
+    var fpRet = fn(0x4580, "unres_double_ret",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldur x0,[x1,#-1]", "ubfx x0,x0,#12,#20",
+        "add x30,x0,#0x10", "ldr x30,[x21,x30,LSL #3]", "blr x30",
+        "fadd d0,d0,d0", "ldp x29,x30,[x15],#16", "ret");
+    // 4. Counterexample: receiver x1 is overwritten before blr -> must NOT install override.
+    var clobbered = fn(0x45c0, "unres_clobbered_recv",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldur x0,[x1,#-1]", "ubfx x0,x0,#12,#20",
+        "mov x1,#1",
+        "add x30,x0,#0x10", "ldr x30,[x21,x30,LSL #3]", "blr x30",
+        "ldp x29,x30,[x15],#16", "ret");
+    var selected = new AddressSet();
+    for (var f : java.util.List.of(recvOnly, twoGap, fpRet, clobbered)) {
+      selected.add(f.getEntryPoint());
+    }
+    var log = new MessageLog();
+    var valueAnalyzer = new DartValueAnalyzer();
+    require(valueAnalyzer.analyzeFunctions(p, selected, monitor, log), log.toString());
+    require(overrideParamCount(0x4518, "__dart") == 1,
+        "expected receiver-only override at 0x4518, got " + overrideParamCount(0x4518, "__dart"));
+    require(overrideParamCount(0x4560, "__dart") == 2,
+        "expected 2-arg override (dropping post-gap x5) at 0x4560, got "
+            + overrideParamCount(0x4560, "__dart"));
+    require(overrideParamCount(0x4598, "__dart") == 1,
+        "expected 1-arg double-return override at 0x4598, got "
+            + overrideParamCount(0x4598, "__dart"));
+    require(overrideParamCount(0x45dc, "__dart") == -1,
+        "clobbered receiver must not receive unresolved GDT override");
+    boolean sawDouble = false;
+    for (var symbol : p.getSymbolTable().getSymbols(a(0x4598))) {
+      var override = ghidra.program.model.pcode.HighFunctionDBUtil.readOverride(symbol);
+      if (override != null && ((ghidra.program.model.listing.FunctionSignature) override.getDataType())
+          .getReturnType() instanceof ghidra.program.model.data.DoubleDataType) sawDouble = true;
+    }
+    require(sawDouble, "double-consuming unresolved GDT call did not get double return type");
+    // Repeat idempotency + USER_DEFINED override preservation.
+    require(valueAnalyzer.analyzeFunctions(p, selected, monitor, log), log.toString());
+    require(overrideParamCount(0x4518, "__dart") == 1, "rerun lost receiver-only override");
+    var manual = new ghidra.program.model.data.FunctionDefinitionDataType(
+        "manual_dispatch", p.getDataTypeManager());
+    manual.setReturnType(ghidra.program.model.data.IntegerDataType.dataType);
+    ghidra.program.model.pcode.HighFunctionDBUtil.writeOverride(recvOnly, a(0x4518), manual);
+    require(valueAnalyzer.analyzeFunctions(p, new AddressSet(recvOnly.getEntryPoint()), monitor, log),
+        log.toString());
+    boolean keptManual = false;
+    for (var symbol : p.getSymbolTable().getSymbols(a(0x4518))) {
+      var override = ghidra.program.model.pcode.HighFunctionDBUtil.readOverride(symbol);
+      if (override == null) continue;
+      var sig = (ghidra.program.model.listing.FunctionSignature) override.getDataType();
+      if (sig.getArguments().length == 0 && sig.getReturnType().getLength() == 4) keptManual = true;
+    }
+    require(keptManual, "USER_DEFINED call override was overwritten during rerun");
   }
 
   private int overrideParamCount(long site, String expectedConvention) {

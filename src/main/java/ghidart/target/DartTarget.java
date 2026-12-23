@@ -5,6 +5,7 @@ import ghidra.program.model.data.Undefined;
 import ghidra.program.model.lang.Register;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.listing.VariableStorage;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -67,12 +68,20 @@ public enum DartTarget {
     };
   }
 
-  public record ManagedAbi(String receiver, Set<String> positional, int stackStart) {
-    private static final ManagedAbi X64 = new ManagedAbi("RDI",
-        Set.of("RDI", "RSI", "RDX", "RBX", "R8", "R9",
-            "XMM1_Qa", "XMM2_Qa", "XMM3_Qa", "XMM4_Qa", "XMM5_Qa", "XMM6_Qa"), 8);
-    private static final ManagedAbi ARM64 = new ManagedAbi("x1",
-        Set.of("x1", "x2", "x3", "x5", "x6", "x7", "d0", "d1", "d2", "d3", "d4", "d5"), 0);
+  public record ManagedAbi(String receiver, List<String> cpuPositional,
+      List<String> fpPositional, Set<String> positional, int stackStart) {
+    private static ManagedAbi of(List<String> cpu, List<String> fp, int stackStart) {
+      var all = new java.util.LinkedHashSet<String>(cpu);
+      all.addAll(fp);
+      return new ManagedAbi(cpu.get(0), List.copyOf(cpu), List.copyOf(fp), Set.copyOf(all), stackStart);
+    }
+
+    private static final ManagedAbi X64 = of(
+        List.of("RDI", "RSI", "RDX", "RBX", "R8", "R9"),
+        List.of("XMM1_Qa", "XMM2_Qa", "XMM3_Qa", "XMM4_Qa", "XMM5_Qa", "XMM6_Qa"), 8);
+    private static final ManagedAbi ARM64 = of(
+        List.of("x1", "x2", "x3", "x5", "x6", "x7"),
+        List.of("d0", "d1", "d2", "d3", "d4", "d5"), 0);
   }
 
   // The legacy compiler reserves a separate heap register. HBS continues

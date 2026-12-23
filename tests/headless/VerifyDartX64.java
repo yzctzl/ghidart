@@ -141,6 +141,7 @@ public class VerifyDartX64 extends GhidraScript {
     autoStubPrototypes();
     namespaceMigration();
     verifyStackDispatch();
+    verifyUnresolvedRegisterDispatch();
     verifyPair();
     verifyTails();
     println("X64_PASS managed ABI, bounded CFG, PP literals, stack checks and SDK helper roles");
@@ -255,6 +256,32 @@ public class VerifyDartX64 extends GhidraScript {
         || indZero.getReturn().getVariableStorage().isUnassignedStorage(),
         "x64 XOR EAX,EAX zeroing idiom must not prove a word return: "
             + indZero.getReturn().getVariableStorage());
+  }
+
+  private void verifyUnresolvedRegisterDispatch() throws Exception {
+    var p = currentProgram;
+    p.getOptions("ghidart.L2").setInt("isolate.cidBits", 20);
+    ghidart.analysis.DartThreadAnalyzer.recordProvedThreadRole(p, "dispatch_table", 0x60);
+    // 1. [RDI-1] + RSI prepared + dead post-gap RBX (RDX absent) -> 2 args (receiver, arg1).
+    var twoGap = discover(0x2200,
+        "554889e548c7c32a00000048c7c6070000008b4fffc1e90c498b4660ff54c8205dc3");
+    // 2. Counterexample: RDI overwritten before CALL -> must NOT install override.
+    var clobbered = discover(0x2240,
+        "554889e58b4fffc1e90c48c7c701000000498b4660ff54c8205dc3");
+    var selected = new AddressSet(twoGap.getEntryPoint());
+    selected.add(clobbered.getEntryPoint());
+    var log = new MessageLog();
+    require(new DartValueAnalyzer().analyzeFunctions(p, selected, monitor, log), log.toString());
+    var sig = overrideSignature(0x221c);
+    require(sig != null && "__dart".equals(sig.getCallingConventionName())
+        && sig.getArguments().length == 2,
+        "expected 2-arg x64 unresolved register GDT override, got: " + sig);
+    require(overrideSignature(0x2255) == null,
+        "clobbered x64 receiver must not receive unresolved GDT override: "
+            + overrideSignature(0x2255));
+    String code = decompile(twoGap);
+    require(code.contains("(param_1,7)") || code.contains("(param_1, 7)"),
+        "x64 unresolved register GDT call did not render (param_1, 7): " + code);
   }
 
   private Function discover(long start, String hex) throws Exception {

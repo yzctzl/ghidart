@@ -216,10 +216,8 @@ final class DartArgumentCalls {
 
   private record DispatchHeader(Instruction header, Register receiver, Instruction smiJoin) {}
 
-  // Follow the actual index of a GDT load and verify outgoing argument
-  // locations against the receiver whose class ID selected the table slot.
-  private Layout stackDispatch(Function caller, Instruction call, Instruction load) {
-    if (program.getCompilerSpec().getCallingConvention("__dart_stack_args") == null) return null;
+  private DispatchHeader matchDispatch(Function caller, Instruction call, Instruction load) {
+    if (facts == null) return null;
     int bits = facts.classIdBits();
     if (bits != 16 && bits != 20) return null;
     Register index;
@@ -242,7 +240,50 @@ final class DartArgumentCalls {
       }
       default -> throw new AssertionError();
     }
-    var dispatch = dispatchHeader(caller, load, index, bits);
+    return dispatchHeader(caller, load, index, bits);
+  }
+
+  /** Prove that `call` is a non-descriptor, non-stack register-passed GDT
+   * dispatch whose receiver reaches the ABI receiver register (`x1`/`RDI`). */
+  boolean proveRegisterDispatch(Function caller, Instruction call) {
+    if (facts == null || !call.getFlowType().isComputed() || !call.getFlowType().isCall()) return false;
+    var load = previous(caller, call);
+    if (load == null) return false;
+    var dispatch = matchDispatch(caller, call, load);
+    if (dispatch == null) return false;
+    var descriptor = definition(caller, load, args);
+    if (descriptor != null && args.equals(descriptor.getRegister(0))
+        && List.of("ldr", "MOV").contains(descriptor.getMnemonicString())
+        && DartArguments.read(facts, descriptor.getAddress()) != null) return false;
+    var at = load;
+    for (int i = 0; i < BLOCK_LIMIT && at != null; i++) {
+      if (hasOutgoingStackStore(at)) return false;
+      boolean spWrite = false;
+      for (var out : at.getResultObjects()) {
+        if (out instanceof Register r && r.getBaseRegister().equals(sp)) {
+          spWrite = true;
+          break;
+        }
+      }
+      if (spWrite) break;
+      at = previous(caller, at);
+    }
+    var receiverReg = program.getRegister(DartTarget.of(program).abi().receiver());
+    return receiverReg != null && receiverInRegister(caller, load, dispatch, receiverReg);
+  }
+
+  private boolean hasOutgoingStackStore(Instruction at) {
+    int dest = storeDestOperand(at);
+    if (dest < 0 || at.getRegister(dest) != null) return false;
+    Long offset = spStoreOffset(at, dest);
+    return offset != null && offset >= 0;
+  }
+
+  // Follow the actual index of a GDT load and verify outgoing argument
+  // locations against the receiver whose class ID selected the table slot.
+  private Layout stackDispatch(Function caller, Instruction call, Instruction load) {
+    if (program.getCompilerSpec().getCallingConvention("__dart_stack_args") == null) return null;
+    var dispatch = matchDispatch(caller, call, load);
     if (dispatch == null) return null;
     // EmitDispatchTableCall loads ARGS before indexing GDT. Handle both
     // all-stack descriptor calls and register+optional-stack descriptor calls.
@@ -279,7 +320,7 @@ final class DartArgumentCalls {
     var locations = model.getStorageLocations(program, types, true, false);
     var receiverReg = locations[1].getRegister();
     if (receiverReg == null
-        || !receiverInRegister(caller, load, dispatch.header(), dispatch.receiver(), receiverReg)) return null;
+        || !receiverInRegister(caller, load, dispatch, receiverReg)) return null;
     if (!stores(caller, load, desc.stack().size(), null, null, -1)) return null;
     // Verify each non-receiver register input is explicitly written in the
     // straight-line setup block and, when non-receiver register inputs exist,
@@ -314,29 +355,42 @@ final class DartArgumentCalls {
     return new Layout(convention, names);
   }
 
-  private boolean receiverInRegister(Function caller, Instruction load, Instruction header,
-      Register receiver, Register target) {
-    // Walk backwards from load to header, tracking which register must equal
-    // `receiver` at `header`.
+  private boolean receiverInRegister(Function caller, Instruction load, DispatchHeader dispatch,
+      Register target) {
+    // Walk backwards from load to the header load (or Smi-guard join),
+    // tracking which register must equal `dispatch.receiver()`.
+    var anchor = dispatch.smiJoin() != null ? dispatch.smiJoin() : dispatch.header();
+    if (anchor == null) return false;
+    boolean isJoin = dispatch.smiJoin() != null;
     var need = target;
     var at = load;
     for (int i = 0; i < BLOCK_LIMIT; i++) {
-      at = previous(caller, at);
-      if (at == null) return false;
-      if (at.getAddress().equals(header.getAddress())) {
-        return need.equals(receiver);
+      boolean atAnchor = at.getAddress().equals(anchor.getAddress());
+      if (atAnchor && !isJoin) {
+        // Header load reads [receiver - 1]; make sure it did not clobber `need`.
+        for (var out : at.getResultObjects()) {
+          if (out instanceof Register reg && reg.getBaseRegister().equals(need)) return false;
+        }
+        return need.equals(dispatch.receiver());
       }
-      for (var out : at.getResultObjects()) {
-        if (!(out instanceof Register reg) || !reg.getBaseRegister().equals(need)) continue;
-        // Only a straight 64-bit register copy transfers receiver identity.
-        if (List.of("mov", "MOV").contains(at.getMnemonicString())
-            && need.equals(at.getRegister(0))
-            && at.getRegister(1) != null && at.getRegister(1).getMinimumByteSize() == 8) {
-          need = at.getRegister(1);
-        } else {
-          return false;
+      if (at != load || atAnchor) {
+        for (var out : at.getResultObjects()) {
+          if (!(out instanceof Register reg) || !reg.getBaseRegister().equals(need)) continue;
+          // Only a straight 64-bit register copy transfers receiver identity.
+          if (List.of("mov", "MOV").contains(at.getMnemonicString())
+              && need.equals(at.getRegister(0))
+              && at.getRegister(1) != null && at.getRegister(1).getMinimumByteSize() == 8) {
+            need = at.getRegister(1);
+          } else {
+            return false;
+          }
         }
       }
+      if (atAnchor) {
+        return need.equals(dispatch.receiver());
+      }
+      at = previous(caller, at);
+      if (at == null) return false;
     }
     return false;
   }

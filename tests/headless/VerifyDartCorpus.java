@@ -53,6 +53,7 @@ public class VerifyDartCorpus extends GhidraScript {
     boolean sawBuildUrl = false;
     boolean sawUpdateAndInspect = false;
     boolean sawInterfaceRead = false;
+    boolean sawThrow = false;
 
     var dc = new DecompInterface();
     try {
@@ -88,7 +89,12 @@ public class VerifyDartCorpus extends GhidraScript {
           println(c);
           println("------------------------------------------------------------");
         }
-        if (full.endsWith("AuthClient::buildUrl")) {
+        if (full.endsWith("::syncTryCatchRethrow")) {
+          // A zero-argument throw also has zero extraouts, but loses the exception.
+          sawThrow = true;
+          require(c.contains("Stub_Throw(new_ArgumentError)") || c.contains("throw_stub(new_ArgumentError)"),
+              "Expected the allocated ArgumentError as the exception: " + c);
+        } else if (full.endsWith("AuthClient::buildUrl")) {
           sawBuildUrl = true;
           require(fields >= 3, "Expected multi-hop typed fields in AuthClient::buildUrl, got " + fields);
         } else if (full.endsWith("Session::updateAndInspect")) {
@@ -123,7 +129,7 @@ public class VerifyDartCorpus extends GhidraScript {
     require(totalExtraout == 0, "Expected zero extraout artifacts, got " + totalExtraout);
     require(totalClib == 0, "Expected zero C library signature pollution, got " + totalClib);
     require(totalEmptyRetAsync == 0, "Expected zero empty Stub_ReturnAsync*(), got " + totalEmptyRetAsync);
-    require(sawBuildUrl && sawUpdateAndInspect && sawInterfaceRead,
+    require(sawBuildUrl && sawUpdateAndInspect && sawInterfaceRead && sawThrow,
         "Missing expected corpus fixture functions");
     require(totalFields >= 24, "Expected at least 24 typed field accesses, got " + totalFields);
     require(stackLimit >= 0, "Expected structural THR stack_limit role");

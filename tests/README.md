@@ -21,7 +21,7 @@ It needs no Dart SDK, b4a export or downloaded app.
 | Import order, overrides or object rendering | `regressionTest` | [Startup](headless/VerifyDartStartup.java), [export](headless/VerifyExportObjects.java) | Dart fixture, export and RVAs |
 | SDK, platform or Shorebird compatibility | `compatibilityTest` | [Startup](headless/VerifyDartStartup.java) | Standalone images |
 | Damaged snapshots and fallback boundaries | `tableTest` | [Table recovery](headless/VerifyTableRecovery.java) | Images with independent instruction tables |
-| Real-binary decompilation quality and DB upgrade parity | Headless post-scripts | [Corpus](headless/VerifyDartCorpus.java), [Upgrade](headless/VerifyDartUpgrade.java) | Compiled [corpus.dart](fixtures/corpus.dart) and real AOT apps |
+| Decompilation quality after a simulated database upgrade | `corpusTest` | [Corpus](headless/VerifyDartCorpus.java), [Upgrade](headless/VerifyDartUpgrade.java) | Compiled [corpus.dart](fixtures/corpus.dart) |
 
 Put parser checks in `offline/`. Gradle compiles them against the extension
 and runs them in a JVM. Use `headless/` when the assertion needs a Ghidra
@@ -116,6 +116,15 @@ access twice without analyzing the implementations first. Rebuild both
 fixtures from the current source if `chained` is missing. Inlining or
 devirtualization can remove the indirect calls this test needs.
 
+### Object semantics after an upgrade
+
+List compiled ARM64 and x64 [corpus.dart](fixtures/corpus.dart) images in
+`local/corpusTest.json`. Keep the Dart names and omit b4a sidecars.
+`./gradlew corpusTest` imports each image, verifies L2, simulates an older
+database and checks the upgraded program in the native decompiler. Look for
+`CORPUS_SUMMARY` in each log. Inspect individual functions before treating
+word concatenation as a lost return value.
+
 ### SDK and platform compatibility
 
 For `./gradlew compatibilityTest`, put a JSON array of standalone ARM64 or x64 binary
@@ -145,7 +154,8 @@ files are never changed.
 With all inputs present, run the full set from the repository root.
 
 ```sh
-./gradlew check verifySamples engineTest regressionTest compatibilityTest tableTest
+./gradlew installExtension check verifySamples engineTest regressionTest compatibilityTest tableTest \
+    corpusTest argumentsTest dispatchTest returnsTest
 ```
 
 Open CodeBrowser separately to check menu placement, navigation and responsiveness.

@@ -1183,7 +1183,7 @@ public final class DartSnapshotAnalyzer {
     SEMANTIC_FACTS("semanticFacts", 8, "semantic facts"),
     POOL_FACTS("poolFacts", 2, "PP slot facts"),
     SYMBOLS("presentation", 15, "symbol hierarchy"),
-    STUB_PROTOTYPES("stubPrototypes", 1, "stub prototypes"),
+    STUB_PROTOTYPES("stubPrototypes", 2, "stub prototypes"),
     STUB_RETURNS("stubReturns", 1, "stub return contracts"),
     CLASS_TYPES("classTypes", 7, "class types"),
     FUNCTION_CODES("functionCodes", 1, "Function/Code relationships"),

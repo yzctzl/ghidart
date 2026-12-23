@@ -43,12 +43,14 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
             add('mint_fpu', [], abi.mint[0], abi.mint)
             add('array_barrier', abi.barrier, null, [abi.barrier.last(), fp.last()])
             add('range_error', abi.range, null, fp)
+            // ThrowABI uses the first register. ReThrowABI also takes the stack trace.
+            add('throw', abi.exception, null, fp)
         }
         helpers(spec: x64, prefix: '__dart_', stack: 8,
             cpu: ['RAX', 'RBX', 'RCX', 'RDX', 'RSI', 'RDI', 'RBP', 'RSP', 'R8', 'R9', 'R10',
                   'R11', 'R12', 'R13', 'THR', 'PP'], fp: (0..15).collect { 'XMM' + it },
             scratch: ['R11'], field: 'RSI', mint: ['RAX', 'RBX'], range: ['RAX', 'RBX'],
-            barrier: ['RAX', 'RDX', 'R13'])
+            exception: ['RAX', 'RBX'], barrier: ['RAX', 'RDX', 'R13'])
         // GenerateWriteBarrierWrappersStub preserves every GPR (including RDX)
         // and XMM0..14; only TMP (R11) and FpuTMP (XMM15) are scratch.
         ['RAX', 'RBX', 'RCX', 'RDX', 'RSI', 'RDI', 'R8', 'R9', 'R10', 'R12', 'R13'].each { obj ->
@@ -139,7 +141,7 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
         helpers(spec: arm, prefix: '__dart_arm64_', stack: 0,
             cpu: (0..30).collect { 'x' + it } + ['sp'], fp: (0..31).collect { 'q' + it },
             scratch: ['x16', 'x17'], field: 'x9', mint: ['x0', 'x1'], range: ['x0', 'x1'],
-            barrier: ['x0', 'x1', 'x25'])
+            exception: ['x0', 'x1'], barrier: ['x0', 'x1', 'x25'])
         // ARM64 WriteBarrierWrappersStub preserves all GPRs except TMP/TMP2 (x16, x17)
         // and q0..q30; only FpuTMP (q31) is scratch.
         ((0..14).collect { 'x' + it } + (19..25).collect { 'x' + it } + ['x28']).each { obj ->

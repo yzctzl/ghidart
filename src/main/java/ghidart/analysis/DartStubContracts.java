@@ -171,7 +171,7 @@ public final class DartStubContracts {
 
   enum Role {
     TYPE_TEST, STATIC_INIT, GUARD, GUARD_FPU, RANGE_ERROR, RANGE_ERROR_FPU, MINT, MINT_FPU,
-    ARRAY_BARRIER, NULL_ERROR, LATE_INITIALIZATION_ERROR
+    ARRAY_BARRIER, NULL_ERROR, LATE_INITIALIZATION_ERROR, THROW, RETHROW
   }
 
   // Keep the signature and control-flow effects independent of physical storage.
@@ -187,6 +187,7 @@ public final class DartStubContracts {
       case GUARD_FPU -> prefix + "stack_check";
       case GUARD, NULL_ERROR -> prefix + "guard";
       case LATE_INITIALIZATION_ERROR -> prefix + "late_error";
+      case THROW, RETHROW -> prefix + "throw";
       case MINT -> prefix + "mint";
       case MINT_FPU -> prefix + "mint_fpu";
       case ARRAY_BARRIER -> prefix + "array_barrier";
@@ -208,6 +209,9 @@ public final class DartStubContracts {
       case GUARD_FPU -> new Fixed(role, cc, List.of(), nothing, false);
       case GUARD, NULL_ERROR -> new Fixed(role, cc, List.of(), nothing, role == Role.NULL_ERROR);
       case LATE_INITIALIZATION_ERROR -> new Fixed(role, cc, List.of("field"), nothing, true);
+      // GenerateReThrowStub pushes the bypass-debugger flag itself.
+      case THROW -> new Fixed(role, cc, List.of("exception"), nothing, true);
+      case RETHROW -> new Fixed(role, cc, List.of("exception", "stackTrace"), nothing, true);
       case MINT, MINT_FPU -> new Fixed(role, cc, List.of(), Undefined8DataType.dataType, false);
       case ARRAY_BARRIER -> new Fixed(role, cc, List.of("value", "object", "slot"), nothing, false);
       // RangeError never returns, so FPU-saving and non-FPU variants share one model.
@@ -300,6 +304,8 @@ public final class DartStubContracts {
   private static Role roleForRoot(String role) {
     if (role == null) return null;
     return switch (role) {
+      case "stub.Throw", "object_store.throw_stub" -> Role.THROW;
+      case "stub.ReThrow", "object_store.re_throw_stub" -> Role.RETHROW;
       case "stub.InitStaticField", "stub.InitLateStaticField",
           "stub.InitLateFinalStaticField", "stub.InitSharedLateStaticField",
           "stub.InitSharedLateFinalStaticField",
@@ -447,10 +453,8 @@ public final class DartStubContracts {
       "stub.WriteBarrierWrappers");
 
   private static final Set<String> NO_RETURN_STUB_ROOTS = Set.of(
-      "object_store.throw_stub", "object_store.re_throw_stub",
       "object_store.call_closure_no_such_method_stub",
       "object_store.dispatch_table_null_error_stub",
-      "stub.Throw", "stub.ReThrow",
       "stub.CallClosureNoSuchMethod", "stub.DispatchTableNullError");
 
   private static ReturnKind rootReturnKind(String name) {
@@ -463,7 +467,7 @@ public final class DartStubContracts {
     if (role == null) return null;
     return switch (role) {
       case TYPE_TEST, GUARD, GUARD_FPU, ARRAY_BARRIER -> ReturnKind.VOID;
-      case RANGE_ERROR, RANGE_ERROR_FPU, NULL_ERROR,
+      case RANGE_ERROR, RANGE_ERROR_FPU, NULL_ERROR, THROW, RETHROW,
           LATE_INITIALIZATION_ERROR -> ReturnKind.NO_RETURN;
       case MINT, MINT_FPU, STATIC_INIT -> ReturnKind.WORD;
     };

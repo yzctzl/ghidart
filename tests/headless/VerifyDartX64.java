@@ -293,6 +293,14 @@ public class VerifyDartX64 extends GhidraScript {
     var ranged = decompile(caller);
     require("__dart_range_error".equals(overrideName(0x1307))
         && !ranged.contains(barrier.getName() + "("), "range error alias " + ranged);
+    for (var root : List.of("stub.Throw", "object_store.re_throw_stub")) {
+      facts.add(record.add(16), "{\"kind\":\"RootReference\",\"name\":\"" + root + "\"}");
+      require(analyzer.added(p, selection, monitor, log), log.toString());
+      var signature = overrideSignature(0x1307);
+      require(signature != null && "__dart_throw".equals(signature.getCallingConventionName())
+          && signature.hasNoReturn() && signature.getArguments().length == (root.equals("stub.Throw") ? 1 : 2),
+          "Incorrect exception inputs for " + root);
+    }
     facts.remove(record.add(16));
     require(analyzer.added(p, selection, monitor, log), log.toString());
     require(overrideName(0x1307) == null && "__dart_array_barrier".equals(overrideName(0x1310)),
@@ -544,11 +552,15 @@ public class VerifyDartX64 extends GhidraScript {
   }
 
   private String overrideName(long site) {
+    var signature = overrideSignature(site);
+    return signature == null ? null : signature.getCallingConventionName();
+  }
+
+  private ghidra.program.model.listing.FunctionSignature overrideSignature(long site) {
     for (var symbol : currentProgram.getSymbolTable().getSymbols(toAddr(site))) {
       var override = HighFunctionDBUtil.readOverride(symbol);
       if (override != null) {
-        return ((ghidra.program.model.listing.FunctionSignature) override.getDataType())
-            .getCallingConventionName();
+        return (ghidra.program.model.listing.FunctionSignature) override.getDataType();
       }
     }
     return null;

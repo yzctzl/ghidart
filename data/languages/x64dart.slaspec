@@ -75,5 +75,22 @@ define pcodeop dart_cframe_restore;
  Rmr64 = dart_cframe_restore(val, CFRAME_FP);
 }
 
+# Dart x64 checks stack overflow via `CMP RSP, [THR + stack_limit]; JBE slow`.
+# Comparing raw RSP directly causes Ghidra to take `&Stack[-frameSize]` (address-tying locals)
+# or `&Stack[0x0]` in frameless functions. Outside a proved stack-overflow check,
+# dart_stack_ptr evaluates exact hardware RSP.
+define pcodeop dart_stack_ptr;
+define pcodeop dart_current_sp;
+
+:CMP Reg64,rm64 is longMode=1 & lockprefx=0 & vexMode=0 & opsize=2 & addrsize=2
+ & rexRprefix=0 & rexBprefix=1 & byte=0x3b; rm64 & Reg64 ... & mod!=3 ... & reg_opcode=4 ... & r_m=6 ...
+{
+ local sp_val:8 = dart_stack_ptr(Reg64);
+ local temp:8 = rm64;
+ subflags(sp_val,temp);
+ local diff = sp_val - temp;
+ resultflags(diff);
+}
+
 # A decompiler-only observation of a caller slot written by a proved VM helper.
 define pcodeop dart_frame_slot_after_call;

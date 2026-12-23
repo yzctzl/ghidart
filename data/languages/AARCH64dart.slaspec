@@ -138,6 +138,24 @@ is ImmS_ImmR_TestSet=1 & sf=1 & op=0 & S=0 & b_2428=0x11 & shift=0
  Rd_GPR64 = dart_bool_const(Rd_GPR64);
 }
 
+# Dart ARM64 checks stack overflow via `ldr TMP, [THR, #stack_limit]; cmp VMSP, TMP; b.ls slow`.
+# Comparing raw VMSP directly causes Ghidra to take `&Stack[-frameSize]` (address-tying locals)
+# or `&Stack[0x0]` in frameless functions (inventing a phantom 1-byte stack parameter).
+# Outside a proved stack-overflow check, dart_stack_ptr evaluates exact hardware VMSP.
+define pcodeop dart_stack_ptr;
+define pcodeop dart_current_sp;
+
+:cmp Rn_GPR64, RegShift64
+is ImmS_ImmR_TestSet=1 & sf=1 & op=1 & S=1 & b_2428=0xb & b_2121=0 & Rn=15 & (Rm=16 | Rm=17)
+ & Rm_GPR64 & RegShift64 & Rn_GPR64 & Rd=0x1f
+{
+ local sp_val:8 = dart_stack_ptr(Rn_GPR64);
+ subflags(sp_val, RegShift64);
+ tmp:8 = sp_val - RegShift64;
+ resultflags(tmp);
+ affectflags();
+}
+
 # A decompiler-only observation of a caller slot written by a proved VM helper.
 # The machine decoder does not emit this operation. No heap layout is implied.
 define pcodeop dart_frame_slot_after_call;

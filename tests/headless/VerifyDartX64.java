@@ -51,7 +51,7 @@ public class VerifyDartX64 extends GhidraScript {
     require(pair.isCompoundStorage() && pair.getVarnodes()[0].getAddress().equals(p.getRegister("RDX").getAddress())
         && pair.getVarnodes()[1].getAddress().equals(p.getRegister("RAX").getAddress()), "Record result " + pair);
     require(slots[9].isStackStorage() && slots[9].getStackOffset() == 8, "stack return address");
-    var block = p.getMemory().createInitializedBlock("managed", toAddr(0x1000), 0x1800, (byte) 0, monitor, false);
+    var block = p.getMemory().createInitializedBlock("managed", toAddr(0x1000), 0x2000, (byte) 0, monitor, false);
     block.setExecute(true);
 
     // Unaligned frame; load [PP+0x17] then return. The slot is at 0x18.
@@ -141,6 +141,7 @@ public class VerifyDartX64 extends GhidraScript {
     autoStubPrototypes();
     leafCalls();
     boolRoles();
+    verifyFramelessLoopAndRc7();
     namespaceMigration();
     verifyStackDispatch();
     verifyUnresolvedRegisterDispatch();
@@ -675,6 +676,58 @@ public class VerifyDartX64 extends GhidraScript {
     String stcC = decompile(stc);
     require(stcC.contains("THR->bool_true") && stcC.contains("THR->bool_false"),
         "x64 decompilation must display THR->bool_true and THR->bool_false:\n" + stcC);
+  }
+
+  private void verifyFramelessLoopAndRc7() throws Exception {
+    var p = currentProgram;
+    // Positive: frameless x64 loop with PUSH RBP; MOV RBP,RSP; CALL [THR+0x240]; MOV RSP,RBP; POP RBP; JMP check
+    // and cyclic self-modifying return register (XOR EAX,EAX; ... ADD RAX,1; JMP loop; RET).
+    var frameless = synthetic(0x2600, "frameless_loop_x64",
+        "31c0493b6638760c4839f87d064883c001ebc3"
+            .replace("ebc3", "ebef") // JMP 0x2602 (-17 = 0xef)
+        + "c3554889e541ff96400200004889ec5debe3");
+    var caller = synthetic(0x2640, "calls_frameless_x64",
+        "554889e5e8b7ffffff4883c0015dc3");
+    // Negative 1: CMP RSP,[THR+0x38]; JBE done without stack-overflow slow path.
+    var nonGuard = synthetic(0x2680, "non_guard_cmp_x64",
+        "493b66387605b801000000c3");
+    // Negative 2: RAX only defined on one branch must remain void.
+    var partial = synthetic(0x26a0, "partial_def_x64",
+        "4885ff7405b801000000c3");
+    var partialCaller = synthetic(0x26c0, "calls_partial_x64",
+        "554889e5e8d7ffffff4883c0015dc3");
+
+    require(ghidart.analysis.DartX64Helpers.isProvedStackLimitCompare(p, toAddr(0x2602)),
+        "x64 frameless loop stack-limit compare must be proved");
+    require(!ghidart.analysis.DartX64Helpers.isProvedStackLimitCompare(p, toAddr(0x2680)),
+        "x64 non-guard CMP RSP,[THR+0x38] must NOT be proved");
+
+    ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(p, new AddressSet(frameless.getBody()), monitor);
+
+    var log = new MessageLog();
+    var entries = new AddressSet();
+    for (var f : List.of(frameless, caller, nonGuard, partial, partialCaller)) {
+      entries.add(f.getEntryPoint());
+    }
+    require(new DartAbiAnalyzer().added(p, entries, monitor, log), log.toString());
+    require("__dart_stack_check".equals(overrideName(0x2618)),
+        "x64 frameless stack-overflow slow call must receive __dart_stack_check: "
+            + overrideName(0x2618));
+    require(frameless.getReturn().getVariableStorage().equals(DartTarget.wordResult(p)),
+        "x64 frameless loop with cyclic ADD RAX,1 must recover RAX return: "
+            + frameless.getPrototypeString(false, true));
+    require(partial.getReturn().getVariableStorage().isUnassignedStorage(),
+        "x64 partial RAX definition must remain void: " + partial.getPrototypeString(false, true));
+
+    String loopC = decompile(frameless);
+    require(loopC.contains("dart_current_sp()") && loopC.contains("THR->stack_limit")
+        && loopC.contains("(*THR->stack_overflow_stub)()")
+        && !loopC.contains("unaff_RBP") && !loopC.contains("uStack0000000000000000")
+        && loopC.contains("return "),
+        "x64 frameless loop decompilation failed:\n" + loopC);
+    String callerC = decompile(caller);
+    require(callerC.contains("frameless_loop_x64(param_1)") && callerC.contains("+ 1"),
+        "x64 caller of frameless loop lost return value:\n" + callerC);
   }
 
   private void namespaceMigration() throws Exception {

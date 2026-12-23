@@ -60,6 +60,9 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
     if (type == InjectPayload.CALLOTHERFIXUP_TYPE && "dart_cframe_restore".equals(name)) {
       return new CFrameRestore(source);
     }
+    if (type == InjectPayload.CALLOTHERFIXUP_TYPE && "dart_stack_ptr".equals(name)) {
+      return new StackPtr(source);
+    }
     if (type == InjectPayload.CALLFIXUP_TYPE && FRAME_EFFECT.equals(name)) {
       long base = uniqueBase;
       uniqueBase += 32;
@@ -85,6 +88,7 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
             && op.getOutput().equals(op.getInput(1)))
         || ("dart_barrier_mask".equals(name) && op.getNumInputs() == 2)
         || ("dart_cframe_align".equals(name) && op.getNumInputs() == 2)
+        || ("dart_stack_ptr".equals(name) && op.getNumInputs() == 2)
         || (("dart_cframe_save_fp".equals(name) || "dart_cframe_save_lr".equals(name)
             || "dart_cframe_restore".equals(name)) && op.getNumInputs() == 3);
   }
@@ -211,6 +215,44 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
           ? context.inputlist.get(1) : context.inputlist.get(0);
       return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.COPY,
           new Varnode[] {src}, context.output.getFirst())};
+    }
+  }
+
+  /** At a proved Dart stack-overflow check (`cmp VMSP/RSP, THR->stack_limit; b.ls/JBE slow`),
+   * abstract the stack pointer via a zero-input `dart_current_sp()` userop so Ghidra never
+   * takes `&Stack[0x0]` (fabricating a phantom 1-byte stack parameter on frameless ARM64
+   * functions) or `&Stack[-frameSize]` (spurious address-tying of frame locals). Outside a
+   * proved stack check, emit exact hardware COPY.
+   */
+  private static final class StackPtr extends ghidra.program.model.lang.InjectPayloadCallother {
+    StackPtr(String source) { super(source); }
+
+    @Override
+    public PcodeOp[] getPcode(Program program, InjectContext context) {
+      var input = context.inputlist.getFirst();
+      var output = context.output.getFirst();
+      boolean proved = switch (ghidart.target.DartTarget.of(program)) {
+        case ARM64 -> DartArm64Helpers.isProvedStackLimitCompare(program, context.baseAddr);
+        case X64 -> DartX64Helpers.isProvedStackLimitCompare(program, context.baseAddr);
+      };
+      if (!proved) {
+        return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.COPY,
+            new Varnode[] {input}, output)};
+      }
+      int userop = -1;
+      for (int i = 0; i < program.getLanguage().getNumberOfUserDefinedOpNames(); i++) {
+        if ("dart_current_sp".equals(program.getLanguage().getUserDefinedOpName(i))) {
+          userop = i;
+          break;
+        }
+      }
+      if (userop < 0) {
+        return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.COPY,
+            new Varnode[] {input}, output)};
+      }
+      var constants = program.getAddressFactory().getConstantSpace();
+      return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.CALLOTHER,
+          new Varnode[] {new Varnode(constants.getAddress(userop), 4)}, output)};
     }
   }
 

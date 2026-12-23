@@ -98,6 +98,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
           "DartObjects_isolate", root, 0x100, (byte) 0, monitor, false);
       block.setArtificial(true);
       var facts = p.getUsrPropertyManager().createStringPropertyMap("ghidart.L2.objects.v1");
+      verifyRc7Regressions(root, facts);
       facts.add(root,
           "{\"kind\":\"DispatchCodeIndex\",\"name\":\"dispatch[104]\",\"value\":1,\"target\":"
           + "\"00001800\"}");
@@ -916,6 +917,116 @@ public class VerifyDartTaskFlow extends GhidraScript {
         && "MyExt|operator_add".equals(ghidart.listing.DartNamespaces.functionName("MyExt|+"))
         && "normalMethod".equals(ghidart.listing.DartNamespaces.functionName("normalMethod")),
         "Dart operator disambiguation mismatch");
+  }
+
+  // RC-7 regressions: reloaded-frame closure calls (with mismatch/clobber
+  // counterexamples), frameless loop stack-limit checks (no phantom Stack[0x0]:1
+  // param + locally-used x0 return recovery), and negative non-guard compare.
+  private void verifyRc7Regressions(Address root,
+      ghidra.program.model.util.StringPropertyMap facts) throws Exception {
+    Address descRec = root.add(0x80);
+    Address slotRec = root.add(0x88);
+    facts.add(descRec, "{\"kind\":\"BaseObject\",\"baseRole\":\"cached_vm_object_2\",\"cachedDescriptor\":{\"types\":0,\"count\":2}}");
+    facts.add(slotRec, "{\"kind\":\"TAGGED\",\"index\":3,\"bits\":0,\"stableTaggedBits\":0,\"poolRef\":42}");
+    DartObjectGraph.link(p, slotRec, descRec, RefType.DATA);
+
+    // Positive: closure reloaded from [FP, #-0x10] into TMP (pushed to [SP+8])
+    // and into x0 before blr x2; compressed-compatible 4-byte field offset #0x1b.
+    var closureOk = fn(0x4c00, "closure_reloaded_frame",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "sub x15,x15,#0x20",
+        "ldur x16,[x29,#-0x10]", "stp x1,x16,[x15]", "ldur x0,[x29,#-0x10]",
+        "ldr x4,[x27,#0x18]", "ldur x2,[x0,#0x1b]", "blr x2",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // Negative 1: TMP loaded from a DIFFERENT frame slot [FP, #-0x18].
+    var closureMismatch = fn(0x4c40, "closure_slot_mismatch",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "sub x15,x15,#0x20",
+        "ldur x16,[x29,#-0x18]", "stp x1,x16,[x15]", "ldur x0,[x29,#-0x10]",
+        "ldr x4,[x27,#0x18]", "ldur x2,[x0,#0x1b]", "blr x2",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // Negative 2: [FP, #-0x10] overwritten between stp and reload into x0.
+    var closureClobbered = fn(0x4c80, "closure_slot_clobbered",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "sub x15,x15,#0x20",
+        "ldur x16,[x29,#-0x10]", "stp x1,x16,[x15]", "stur x1,[x29,#-0x10]",
+        "ldur x0,[x29,#-0x10]", "ldr x4,[x27,#0x18]", "ldur x2,[x0,#0x1b]", "blr x2",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    DartObjectGraph.link(p, a(0x4c18), slotRec, RefType.READ);
+    DartObjectGraph.link(p, a(0x4c58), slotRec, RefType.READ);
+    DartObjectGraph.link(p, a(0x4c9c), slotRec, RefType.READ);
+
+    // Positive: frameless loop with stack-limit check and locally-used x0 return.
+    var framelessLoop = fn(0x4d00, "frameless_loop",
+        "mov x0,#0",
+        "ldr x16,[x26,#0x48]", "cmp x15,x16", "b.ls 0x4d24",
+        "cmp x0,x1", "b.ge 0x4d20",
+        "add x0,x0,#1", "b 0x4d04",
+        "ret",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldr x30,[x26,#0x240]", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "b 0x4d10");
+    var loopCaller = fn(0x4d60, "calls_frameless_loop",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "bl 0x4d00", "add x0,x0,#1",
+        "ldp x29,x30,[x15],#16", "ret");
+    // Negative: cmp x15, x16; b.ls without a stack-overflow slow path.
+    var nonGuardCmp = fn(0x4da0, "non_guard_cmp",
+        "ldr x16,[x26,#0x48]", "cmp x15,x16", "b.ls 0x4db0", "mov x0,#1", "ret");
+    // Negative: locally-used x0 defined on only one branch must stay void.
+    var partialDef = fn(0x4dc0, "partial_x0_def",
+        "cbz x1,0x4dcc", "mov x0,#1", "str x0,[x2]", "ret");
+    var partialCaller = fn(0x4de0, "calls_partial_x0",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "bl 0x4dc0", "add x0,x0,#1",
+        "ldp x29,x30,[x15],#16", "ret");
+
+    require(ghidart.analysis.DartArm64Helpers.isProvedStackLimitCompare(p, a(0x4d08)),
+        "ARM64 frameless loop stack-limit compare must be proved");
+    require(!ghidart.analysis.DartArm64Helpers.isProvedStackLimitCompare(p, a(0x4da4)),
+        "ARM64 non-guard cmp x15,x16 must NOT be proved");
+
+    var thrSet = new AddressSet(framelessLoop.getBody());
+    ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(p, thrSet, monitor);
+
+    var abi = new ghidart.analysis.DartAbiAnalyzer();
+    var log = new MessageLog();
+    var entries = new AddressSet();
+    for (var f : new Function[] {closureOk, closureMismatch, closureClobbered,
+        framelessLoop, loopCaller, partialDef, partialCaller}) {
+      entries.add(f.getEntryPoint());
+    }
+    require(abi.added(p, entries, monitor, log), log.toString());
+
+    var okSig = readOverride(a(0x4c20));
+    require(okSig != null && "__dart_args_0".equals(okSig.getCallingConventionName())
+        && okSig.getArguments().length == 3
+        && "closure".equals(okSig.getArguments()[2].getName()),
+        "ARM64 reloaded-frame closure call must recover __dart_args_0: " + okSig);
+    require(readOverride(a(0x4c60)) == null,
+        "ARM64 closure with mismatched frame slot must NOT match");
+    require(readOverride(a(0x4ca4)) == null,
+        "ARM64 closure with clobbered frame slot must NOT match");
+
+    require(framelessLoop.getParameterCount() == 1,
+        "Frameless ARM64 loop must not invent phantom Stack[0x0]:1 param: "
+            + framelessLoop.getPrototypeString(false, true));
+    require(framelessLoop.getReturn().getVariableStorage().equals(DartTarget.wordResult(p)),
+        "Frameless ARM64 loop must recover x0 return: "
+            + framelessLoop.getPrototypeString(false, true));
+    require(partialDef.getReturn().getVariableStorage().isUnassignedStorage(),
+        "Partial x0 definition must remain void: " + partialDef.getPrototypeString(false, true));
+
+    var dc = new ghidra.app.decompiler.DecompInterface();
+    try {
+      require(dc.openProgram(p), dc.getLastMessage());
+      String loopC = dc.decompileFunction(framelessLoop, 20, monitor).getDecompiledFunction().getC();
+      require(loopC.contains("dart_current_sp()") && !loopC.contains("param_2")
+          && loopC.contains("return "),
+          "Frameless ARM64 loop decompilation failed:\n" + loopC);
+      String callerC = dc.decompileFunction(loopCaller, 20, monitor).getDecompiledFunction().getC();
+      require(callerC.contains("frameless_loop(param_1)") && callerC.contains("+ 1"),
+          "Caller of frameless ARM64 loop lost single arg or return:\n" + callerC);
+    } finally {
+      dc.dispose();
+    }
   }
 
   private ghidra.program.model.listing.FunctionSignature readOverride(Address site) {

@@ -370,6 +370,36 @@ final class DartFunctionFacts implements AutoCloseable {
     }
   }
 
+  /** Pin an unlocked reused stack slot that holds mixed Dart object types to a
+   * neutral 8-byte word so a typed class pointer written to one live range does
+   * not bleed backwards onto unrelated live ranges sharing the same spill slot.
+   */
+  boolean guardMixedStackLocal(ghidra.program.model.pcode.HighSymbol symbol) {
+    if (symbol == null || symbol.isParameter() || symbol.isGlobal() || symbol.getSize() != 8) {
+      return false;
+    }
+    var storage = symbol.getStorage();
+    if (storage == null || !storage.isStackStorage() || storage.getStackOffset() >= 0) return false;
+    for (var existing : function.getLocalVariables()) {
+      if (existing.getVariableStorage().equals(storage)) return false;
+    }
+    String base = "local_" + Long.toHexString(-storage.getStackOffset());
+    String name = base;
+    for (int suffix = 1; program.getSymbolTable().getVariableSymbol(name, function) != null;
+        suffix++) name = base + "_" + suffix;
+    try {
+      var local = function.addLocalVariable(new LocalVariableImpl(name, 0,
+          ghidra.program.model.data.UnsignedLongLongDataType.dataType, storage, program),
+          SourceType.ANALYSIS);
+      names.add(new Named(local.getSymbol().getID(), name,
+          program.getDataTypeManager().getID(local.getDataType()),
+          0, 0, storage.getSerializationString()));
+      return true;
+    } catch (InvalidInputException | DuplicateNameException e) {
+      return false;
+    }
+  }
+
   /** Type an ambient pinned Dart register (such as THR or GDT) locally when
    * referenced as an input in {@code high}, without touching user definitions.
    */

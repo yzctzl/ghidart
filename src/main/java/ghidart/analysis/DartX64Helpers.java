@@ -130,18 +130,99 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
     return null;
   }
 
+  private record StackOverflowSlow(Instruction entry, Instruction call, Address resume) {}
+
+  /** Match a Dart x64 CheckStackOverflowSlowPath starting at {@code entry}:
+   * either framed {@code CALL stub; JMP resume} or frameless
+   * {@code PUSH RBP; MOV RBP, RSP; CALL stub; [MOV RSP, RBP;] POP RBP; JMP resume}.
+   */
+  private static StackOverflowSlow matchStackOverflowSlow(Instruction entry, Function optionalCaller) {
+    if (entry == null) return null;
+    if (optionalCaller != null && !optionalCaller.getBody().contains(entry.getAddress())) return null;
+    var program = entry.getProgram();
+    var rbp = program.getRegister("RBP");
+    var rsp = program.getRegister("RSP");
+    boolean frameless = false;
+    Instruction cur = entry;
+    if (is(cur, "PUSH") && rbp.equals(cur.getRegister(0))) {
+      var mov = cur.getNext();
+      if (!is(mov, "MOV") || !mov.getAddress().equals(cur.getFallThrough())
+          || !rbp.equals(mov.getRegister(0)) || !rsp.equals(mov.getRegister(1))) return null;
+      cur = mov.getNext();
+      if (cur == null || !cur.getAddress().equals(mov.getFallThrough())) return null;
+      frameless = true;
+    }
+    if (!is(cur, "CALL") || (cur.getFlowType().isComputed() && threadOffset(cur, 0) < 0)) return null;
+    var call = cur;
+    var after = call.getNext();
+    if (after == null || !after.getAddress().equals(call.getFallThrough())) return null;
+    if (frameless) {
+      if (is(after, "MOV") && rsp.equals(after.getRegister(0)) && rbp.equals(after.getRegister(1))) {
+        var next = after.getNext();
+        if (next == null || !next.getAddress().equals(after.getFallThrough())) return null;
+        after = next;
+      }
+      if (!is(after, "POP") || !rbp.equals(after.getRegister(0))) return null;
+      var next = after.getNext();
+      if (next == null || !next.getAddress().equals(after.getFallThrough())) return null;
+      after = next;
+    }
+    if (!is(after, "JMP") || after.getFlows().length != 1) return null;
+    Address resume = after.getFlows()[0];
+    if (optionalCaller != null
+        && (!optionalCaller.getBody().contains(call.getAddress())
+            || !optionalCaller.getBody().contains(after.getAddress())
+            || !optionalCaller.getBody().contains(resume))) return null;
+    return new StackOverflowSlow(entry, call, resume);
+  }
+
+  private static StackOverflowSlow slowFromCall(Instruction call, Function optionalCaller) {
+    if (call == null) return null;
+    var entry = call;
+    if (call.getFallFrom() != null) {
+      var mov = call.getPrevious();
+      var push = mov == null ? null : mov.getPrevious();
+      var program = call.getProgram();
+      var rbp = program.getRegister("RBP");
+      var rsp = program.getRegister("RSP");
+      if (push != null && is(push, "PUSH") && rbp.equals(push.getRegister(0))
+          && is(mov, "MOV") && mov.getAddress().equals(push.getFallThrough())
+          && call.getAddress().equals(mov.getFallThrough())
+          && rbp.equals(mov.getRegister(0)) && rsp.equals(mov.getRegister(1))) {
+        entry = push;
+      }
+    }
+    var slow = matchStackOverflowSlow(entry, optionalCaller);
+    return slow != null && slow.call().getAddress().equals(call.getAddress()) ? slow : null;
+  }
+
+  /** True iff {@code cmpAddr} is a proved x64 {@code CMP RSP, [THR + off]; JBE slow}
+   * stack-overflow check whose slow path calls a stack-overflow stub and rejoins {@code JBE}'s fallthrough.
+   */
+  public static boolean isProvedStackLimitCompare(Program program, Address cmpAddr) {
+    if (program == null || cmpAddr == null) return false;
+    var cmp = program.getListing().getInstructionAt(cmpAddr);
+    if (!is(cmp, "CMP") || !program.getRegister("RSP").equals(cmp.getRegister(0))
+        || threadOffset(cmp, 1) < 0) return false;
+    var branch = cmp.getNext();
+    if (!is(branch, "JBE") || !branch.getAddress().equals(cmp.getFallThrough())
+        || branch.getFlows().length != 1 || branch.getFallThrough() == null) return false;
+    var slow = matchStackOverflowSlow(
+        program.getListing().getInstructionAt(branch.getFlows()[0]), null);
+    return slow != null && branch.getFallThrough().equals(slow.resume());
+  }
+
   // CheckStackOverflowInstr branches to a slow path that preserves live
   // inputs and rejoins the exact fallthrough of the original guard.
   private static DartThreadCalls.Contract stackCheckAt(Function caller, Instruction call) {
-    var resume = call.getNext();
-    if (!is(resume, "JMP") || !resume.getAddress().equals(call.getFallThrough())
-        || !caller.getBody().contains(resume.getAddress())) return null;
-    var refs = call.getProgram().getReferenceManager().getReferencesTo(call.getAddress());
-    if (!refs.hasNext() || call.getFallFrom() != null) return null;
+    var slow = slowFromCall(call, caller);
+    if (slow == null) return null;
+    var refs = call.getProgram().getReferenceManager().getReferencesTo(slow.entry().getAddress());
+    if (!refs.hasNext() || slow.entry().getFallFrom() != null) return null;
     var listing = caller.getProgram().getListing();
     var branch = listing.getInstructionAt(refs.next().getFromAddress());
     if (refs.hasNext() || !is(branch, "JBE") || !caller.getBody().contains(branch.getAddress())
-        || !branch.getFallThrough().equals(resume.getAddress(0))) return null;
+        || !slow.resume().equals(branch.getFallThrough())) return null;
     var cmp = branch.getPrevious();
     if (!is(cmp, "CMP") || !branch.getAddress().equals(cmp.getFallThrough())
         || !caller.getBody().contains(cmp.getAddress()) || threadOffset(cmp, 1) < 0
@@ -570,20 +651,7 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
     }
     if (is(ins, "CMP") && threadOffset(ins, 1) == offset) {
       if (program.getRegister("RSP").equals(ins.getRegister(0))) {
-        var branch = ins.getNext();
-        if (is(branch, "JBE") && branch.getAddress().equals(ins.getFallThrough())
-            && branch.getFlows().length == 1 && branch.getFallThrough() != null) {
-          var slow = program.getListing().getInstructionAt(branch.getFlows()[0]);
-          if (is(slow, "CALL")
-              && (!slow.getFlowType().isComputed() || threadOffset(slow, 0) >= 0)) {
-            var back = slow.getNext();
-            if (is(back, "JMP") && back.getAddress().equals(slow.getFallThrough())
-                && branch.getFallThrough().equals(back.getAddress(0))) {
-              return "stack_limit";
-            }
-          }
-        }
-        return null;
+        return isProvedStackLimitCompare(program, ins.getAddress()) ? "stack_limit" : null;
       }
       if (isBumpEndCompare(ins, offset)) return "end";
       return isSentinelCompare(ins) ? "sentinel" : null;
@@ -716,16 +784,15 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
   }
 
   private static boolean isStackOverflowCall(Instruction call) {
+    var slow = slowFromCall(call, null);
+    if (slow == null) return false;
     var program = call.getProgram();
-    var resume = call.getNext();
-    if (!is(resume, "JMP") || !resume.getAddress().equals(call.getFallThrough())
-        || resume.getFlows().length != 1) return false;
-    var refs = program.getReferenceManager().getReferencesTo(call.getAddress());
-    if (!refs.hasNext() || call.getFallFrom() != null) return false;
+    var refs = program.getReferenceManager().getReferencesTo(slow.entry().getAddress());
+    if (!refs.hasNext() || slow.entry().getFallFrom() != null) return false;
     var listing = program.getListing();
     var branch = listing.getInstructionAt(refs.next().getFromAddress());
     if (refs.hasNext() || !is(branch, "JBE")
-        || !resume.getFlows()[0].equals(branch.getFallThrough())) return false;
+        || !slow.resume().equals(branch.getFallThrough())) return false;
     var cmp = branch.getPrevious();
     return is(cmp, "CMP") && branch.getAddress().equals(cmp.getFallThrough())
         && program.getRegister("RSP").equals(cmp.getRegister(0))

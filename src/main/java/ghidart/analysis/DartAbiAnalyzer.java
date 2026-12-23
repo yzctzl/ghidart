@@ -261,6 +261,7 @@ public final class DartAbiAnalyzer {
           } else if (eligible(function)) {
             result = managedResult(program, function, contracts, monitor);
             if (result == null) result = contracts.forwardedResult(function);
+            if (result == null) result = contracts.callerConsumedWord(function);
           } else continue;
           if (result != null) {
             function.setReturn(result.getDataType(), result.getVariableStorage(), SourceType.ANALYSIS);
@@ -788,6 +789,59 @@ public final class DartAbiAnalyzer {
       return false;
     }
 
+    // Recover a managed word return when the return register (x0/RAX) is also
+    // read locally (e.g. a loop counter tested before `ret`), which makes
+    // Ghidra's single-function ActionReturnRecovery think x0/RAX is scratch.
+    // Require BOTH callee-side all-paths definition of x0/RAX at every reachable
+    // RETURN and direct caller-side consumption of x0/RAX after calling it.
+    Parameter callerConsumedWord(Function function) throws CancelledException, InvalidInputException {
+      if (function.isThunk() || function.isExternal() || function.hasNoReturn()) return null;
+      var cc = function.getCallingConventionName();
+      if (cc != null && !"__dart".equals(cc)) return null;
+      if (!callerReadsWord(function, 3, new HashSet<>())) return null;
+      var wordReg = word.getRegister();
+      if (wordReg == null) return null;
+      var wordBase = wordReg.getBaseRegister();
+      var pending = new ArrayDeque<Address>();
+      var visited = new HashSet<Address>();
+      var funcBody = body(function);
+      pending.add(function.getEntryPoint());
+      int returns = 0;
+      while (!pending.isEmpty()) {
+        monitor.checkCancelled();
+        Address addr = pending.removeFirst();
+        if (!visited.add(addr)) continue;
+        if (!funcBody.contains(addr)) return null;
+        var ins = program.getListing().getInstructionAt(addr);
+        if (ins == null) return null;
+        boolean isRet = false;
+        for (var op : ins.getPcode()) {
+          if (op.getOpcode() == PcodeOp.RETURN) {
+            isRet = true;
+            break;
+          }
+        }
+        if (isRet) {
+          if (DartRegisterLiveness.mustDefine(program, function, ins, wordBase)
+              != DartRegisterLiveness.State.DEFINED) return null;
+          returns++;
+          continue;
+        }
+        var flow = ins.getFlowType();
+        if (flow.isJump()) {
+          var targets = ins.getFlows();
+          if (targets.length == 0) return null;
+          for (var t : targets) pending.add(t);
+        } else if (flow.isTerminal()) {
+          if (flow.isCall() && noReturn(function, ins)) continue;
+          return null;
+        }
+        if (ins.getFallThrough() != null) pending.add(ins.getFallThrough());
+      }
+      return returns == 0 ? null : new ParameterImpl(Parameter.RETURN_NAME,
+          ghidra.program.model.data.UnsignedLongLongDataType.dataType, word, program);
+    }
+
     private boolean readsWordAfterCall(Function owner, Address start,
         ghidra.program.model.lang.Register wordReg, Varnode wordNode, int depth,
         HashSet<Address> seen) throws CancelledException {
@@ -798,7 +852,7 @@ public final class DartAbiAnalyzer {
         if (!owner.getBody().contains(cursor)) return false;
         var ins = program.getListing().getInstructionAt(cursor);
         if (ins == null) return false;
-        if (isZeroingIdiom(ins, wordReg)) return false;
+        if (DartRegisterLiveness.isZeroingIdiom(ins, wordReg)) return false;
         boolean returns = false;
         boolean kills = false;
         for (var op : ins.getPcode()) {
@@ -826,23 +880,6 @@ public final class DartAbiAnalyzer {
         } else {
           return false;
         }
-      }
-      return false;
-    }
-
-    private static boolean isZeroingIdiom(Instruction ins, ghidra.program.model.lang.Register wordReg) {
-      if (wordReg == null) return false;
-      String m = ins.getMnemonicString();
-      if (("XOR".equals(m) || "SUB".equals(m)) && ins.getNumOperands() == 2) {
-        var r0 = ins.getRegister(0);
-        return r0 != null && r0.equals(ins.getRegister(1))
-            && r0.getBaseRegister().equals(wordReg);
-      }
-      if (("eor".equals(m) || "sub".equals(m)) && ins.getNumOperands() == 3) {
-        var r0 = ins.getRegister(0);
-        var r1 = ins.getRegister(1);
-        return r0 != null && r1 != null && r1.equals(ins.getRegister(2))
-            && r0.getBaseRegister().equals(wordReg) && r1.getBaseRegister().equals(wordReg);
       }
       return false;
     }

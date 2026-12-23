@@ -38,11 +38,14 @@ import java.util.Set;
  */
 final class DartObjectUses {
   record Result(List<ObjectUse> uses, Map<Varnode, String> names, Map<Varnode, DataType> types,
-      Set<Varnode> splitLocals) {
+      Set<Varnode> splitLocals, List<ghidra.program.model.pcode.HighSymbol> mixedStackLocals) {
     // Ghidra may reuse one register for the object and the field loaded from
     // it. Prefer the proved object type over a cosmetic field name. Break
     // ties in instruction order, independent of Varnode identity hash codes.
     void publishNames(DartFunctionFacts writer, HighFunction high) {
+      for (var stackSlot : mixedStackLocals) {
+        writer.guardMixedStackLocal(stackSlot);
+      }
       var locals = new ArrayList<>(names.keySet());
       locals.removeIf(node -> node.isInput() || node.getDef() == null);
       locals.sort(java.util.Comparator.comparing((Varnode node) -> !types.containsKey(node))
@@ -529,6 +532,35 @@ final class DartObjectUses {
       types.put(node, old == null ? manager.addDataType(pointer, null) : old);
       if (needsSplit) splitLocals.add(node);
     }
+    var mixedStackLocals = new ArrayList<ghidra.program.model.pcode.HighSymbol>();
+    if (!types.isEmpty()) {
+      for (var it = high.getLocalSymbolMap().getSymbols(); it.hasNext();) {
+        var symbol = it.next();
+        if (symbol.isParameter() || symbol.isGlobal() || symbol.getSize() != 8) continue;
+        var highVar = symbol.getHighVariable();
+        if (highVar == null || highVar.getInstances().length < 2) continue;
+        var storage = symbol.getStorage();
+        if (storage == null || !storage.isStackStorage() || storage.getStackOffset() >= 0) continue;
+        if (symbol.isTypeLocked()
+            || symbol.getDataType() instanceof ghidra.program.model.data.TypeDef) continue;
+        Address provedClass = null;
+        boolean hasProved = false;
+        boolean hasMismatch = false;
+        for (var instance : highVar.getInstances()) {
+          var obj = value(instance, high, values, 0, monitor);
+          Address cls = (obj != null && obj != CYCLE && !obj.compressed && obj.displacement == 1)
+              ? obj.type() : null;
+          if (cls != null) {
+            if (provedClass == null) provedClass = cls;
+            else if (!provedClass.equals(cls)) hasMismatch = true;
+            hasProved = true;
+          } else {
+            hasMismatch = true;
+          }
+        }
+        if (hasProved && hasMismatch) mixedStackLocals.add(symbol);
+      }
+    }
     var receiver = index.receiver(function.getEntryPoint());
     var input = receiverStorage(function, receiver);
     if (input != null) {
@@ -536,7 +568,7 @@ final class DartObjectUses {
       uses.add(new ObjectUse(function.getEntryPoint().toString(), "receiver-input",
           receiver.owner().toString(), reg == null ? input.toString() : reg.getName()));
     }
-    return new Result(List.copyOf(uses), names, types, splitLocals);
+    return new Result(List.copyOf(uses), names, types, splitLocals, List.copyOf(mixedStackLocals));
   }
 
   private String name(Address identity) {

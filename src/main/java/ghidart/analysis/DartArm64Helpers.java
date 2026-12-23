@@ -476,33 +476,114 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
    * The compiler chooses the FPU-saving variant whenever FPU values are live,
    * so this call-site contract preserves live FPU values for either variant.
    */
+  private record StackOverflowSlow(Instruction entry, Instruction ldrLr, Instruction call,
+      Address resume) {}
+
+  /** Match a Dart ARM64 CheckStackOverflowSlowPath starting at {@code entry}:
+   * either direct framed {@code (bl stub | ldr LR,[THR,#off]; blr LR); b resume}
+   * or frameless {@code stp FP,LR,[VMSP,#-16]!; mov FP,VMSP; (bl|ldr+blr); [mov VMSP,FP;] ldp FP,LR,[VMSP],#16; b resume}.
+   */
+  private static StackOverflowSlow matchStackOverflowSlow(Program program, Instruction entry,
+      Function optionalCaller) {
+    if (entry == null) return null;
+    if (optionalCaller != null && !optionalCaller.getBody().contains(entry.getAddress())) return null;
+    var frame = List.of(program.getRegister("FP"), program.getRegister("LR"));
+    boolean frameless = false;
+    Instruction cur = entry;
+    if (mnemonic(cur, "stp") && stackSave(program, cur, frame, true)) {
+      var movFp = cur.getNext();
+      if (!contiguous(cur, movFp) || hasIncoming(program, movFp)
+          || !DartRuntimeCalls.copy(program, movFp, "x29", "x15")) return null;
+      cur = movFp.getNext();
+      if (!contiguous(movFp, cur) || hasIncoming(program, cur)) return null;
+      frameless = true;
+    }
+    Instruction ldrLr = null;
+    Instruction call;
+    if (mnemonic(cur, "ldr") && DartRuntimeCalls.threadLoad(program, List.of(cur), "x30") != null) {
+      ldrLr = cur;
+      call = cur.getNext();
+      if (!contiguous(ldrLr, call) || hasIncoming(program, call)
+          || !mnemonic(call, "blr") || !registerOperand(call, 0, program, "x30")) return null;
+    } else if (mnemonic(cur, "bl") && !cur.getFlowType().isComputed() && cur.getFlows().length == 1) {
+      call = cur;
+    } else {
+      return null;
+    }
+    Instruction after = call.getNext();
+    if (!contiguous(call, after)) return null;
+    if (frameless) {
+      if (DartRuntimeCalls.copy(program, after, "x15", "x29")) {
+        var next = after.getNext();
+        if (!contiguous(after, next) || hasIncoming(program, next)) return null;
+        after = next;
+      }
+      if (!mnemonic(after, "ldp") || !stackSave(program, after, frame, false)) return null;
+      var next = after.getNext();
+      if (!contiguous(after, next) || hasIncoming(program, next)) return null;
+      after = next;
+    }
+    if (!mnemonic(after, "b") || after.getFlows().length != 1) return null;
+    Address resume = after.getFlows()[0];
+    if (optionalCaller != null
+        && (!optionalCaller.getBody().contains(call.getAddress())
+            || !optionalCaller.getBody().contains(after.getAddress())
+            || !optionalCaller.getBody().contains(resume))) return null;
+    return new StackOverflowSlow(entry, ldrLr, call, resume);
+  }
+
+  /** Find the slow-path entry wrapping an indirect {@code ldr LR,[THR,#off]; blr LR} stack guard. */
+  private static StackOverflowSlow slowFromIndirectCall(Program program, Instruction call,
+      Function optionalCaller) {
+    var ldrLr = call.getPrevious();
+    if (ldrLr == null || !contiguous(ldrLr, call) || hasIncoming(program, call)
+        || DartRuntimeCalls.threadLoad(program, List.of(ldrLr), "x30") == null) return null;
+    var entry = ldrLr;
+    if (ldrLr.getFallFrom() != null) {
+      var movFp = ldrLr.getPrevious();
+      var stp = movFp == null ? null : movFp.getPrevious();
+      if (stp != null && contiguous(stp, movFp, ldrLr)
+          && mnemonic(stp, "stp") && DartRuntimeCalls.copy(program, movFp, "x29", "x15")) {
+        entry = stp;
+      }
+    }
+    var slow = matchStackOverflowSlow(program, entry, optionalCaller);
+    return slow != null && slow.call().getAddress().equals(call.getAddress()) ? slow : null;
+  }
+
+  /** True iff {@code cmpAddr} is a proved ARM64 {@code ldr TMP,[THR,#off]; cmp VMSP,TMP; b.ls slow}
+   * stack-overflow check whose slow path calls a stack-overflow stub and rejoins {@code b.ls}'s fallthrough.
+   */
+  public static boolean isProvedStackLimitCompare(Program program, Address cmpAddr) {
+    if (program == null || cmpAddr == null) return false;
+    var cmp = program.getListing().getInstructionAt(cmpAddr);
+    if (cmp == null || !mnemonic(cmp, "cmp") || !registerOperand(cmp, 0, program, "x15")) return false;
+    var limit = cmp.getRegister(1);
+    if (limit == null) return false;
+    var load = cmp.getPrevious();
+    var branch = cmp.getNext();
+    if (!contiguous(load, cmp, branch) || !mnemonic(branch, "b.ls")
+        || branch.getFlows().length != 1 || branch.getFallThrough() == null) return false;
+    if (!limit.equals(load.getRegister(0))
+        || DartRuntimeCalls.threadLoad(program, List.of(load), limit.getName()) == null) return false;
+    var slow = matchStackOverflowSlow(program,
+        program.getListing().getInstructionAt(branch.getFlows()[0]), null);
+    return slow != null && branch.getFallThrough().equals(slow.resume());
+  }
+
   private static Contract guardAt(Program program, Function caller, Instruction call,
       TaskMonitor monitor) throws CancelledException {
-    var continuation = call.getNext();
-    if (!mnemonic(continuation, "b") || continuation.getFlows().length != 1) {
-      return null;
-    }
-    Address resume = continuation.getFlows()[0];
-    if (!caller.getBody().contains(resume)) {
-      return null;
-    }
-    var prefix = call.getPrevious();
-    if (prefix == null || !contiguous(prefix, call, continuation)
-        || DartRuntimeCalls.threadLoad(program, List.of(prefix), "x30") == null) {
-      return null;
-    }
-    if (hasIncoming(program, call) || !caller.getBody().contains(prefix.getAddress())) {
-      return null;
-    }
+    var slow = slowFromIndirectCall(program, call, caller);
+    if (slow == null) return null;
     var incoming = program.getListing().getInstructions(caller.getBody(), true);
     boolean found = false;
     while (incoming.hasNext()) {
       monitor.checkCancelled();
       var branch = incoming.next();
-      if (!List.of(branch.getFlows()).contains(prefix.getAddress())) {
+      if (!List.of(branch.getFlows()).contains(slow.entry().getAddress())) {
         continue;
       }
-      if (!mnemonic(branch, "b.ls") || !resume.equals(branch.getFallThrough())) {
+      if (!mnemonic(branch, "b.ls") || !slow.resume().equals(branch.getFallThrough())) {
         return null;
       }
       var compare = branch.getPrevious();
@@ -934,16 +1015,16 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
   }
 
   private static boolean isArm64StackOverflowLoad(Program program, Instruction ldr, Instruction blr) {
-    var cont = blr.getNext();
-    if (!mnemonic(cont, "b") || !cont.getAddress().equals(blr.getFallThrough())
-        || cont.getFlows().length != 1) return false;
-    Address resume = cont.getFlows()[0];
-    var refs = program.getReferenceManager().getReferencesTo(ldr.getAddress());
-    if (!refs.hasNext() || ldr.getFallFrom() != null) return false;
+    var slow = slowFromIndirectCall(program, blr, null);
+    if (slow == null || slow.ldrLr() == null || !slow.ldrLr().getAddress().equals(ldr.getAddress())) {
+      return false;
+    }
+    var refs = program.getReferenceManager().getReferencesTo(slow.entry().getAddress());
+    if (!refs.hasNext() || slow.entry().getFallFrom() != null) return false;
     var listing = program.getListing();
     var branch = listing.getInstructionAt(refs.next().getFromAddress());
     if (refs.hasNext() || !mnemonic(branch, "b.ls")
-        || !resume.equals(branch.getFallThrough())) return false;
+        || !slow.resume().equals(branch.getFallThrough())) return false;
     var cmp = branch.getPrevious();
     var limLoad = cmp == null ? null : cmp.getPrevious();
     if (!contiguous(limLoad, cmp, branch) || !mnemonic(cmp, "cmp")

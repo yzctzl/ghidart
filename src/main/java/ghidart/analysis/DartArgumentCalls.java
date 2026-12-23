@@ -197,13 +197,13 @@ final class DartArgumentCalls {
     var base = program.getRegister(arm ? "x0" : "RAX");
     var mem = load.getOpObjects(1);
     if (mem.length != 2 || !base.equals(mem[0]) || !(mem[1] instanceof Scalar field)
-        || field.getSignedValue() < 0 || (field.getSignedValue() + 1) % 8 != 0) return null;
-    var descriptor = previous(caller, load);
+        || field.getSignedValue() < 0 || (field.getSignedValue() + 1) % 4 != 0) return null;
+    var descriptor = definition(caller, load, args);
     if (descriptor == null || !args.equals(descriptor.getRegister(0))
         || !(arm ? "ldr" : "MOV").equals(descriptor.getMnemonicString())) return null;
     var desc = DartArguments.read(facts, descriptor.getAddress());
     if (desc == null || desc.stackReceiverSlot() < 0) return null;
-    if (!stores(caller, descriptor, desc.stack().size(), null, base, desc.stackReceiverSlot())) return null;
+    if (!stores(caller, load, desc.stack().size(), null, base, desc.stackReceiverSlot())) return null;
     return stackLayout(desc, "closure");
   }
 
@@ -644,11 +644,78 @@ final class DartArgumentCalls {
   private static final int STORE_UNKNOWN = -2;
   private static final int STORE_INVALID = -3;
 
+  private record SlotOrigin(Register base, long displacement) {}
+
+  private SlotOrigin loadOrigin(Instruction at, Register dst) {
+    if (dst == null || dst.getMinimumByteSize() != 8 || !dst.equals(at.getRegister(0))) return null;
+    boolean arm = DartTarget.of(program) == DartTarget.ARM64;
+    String mnem = at.getMnemonicString();
+    if (arm ? (!"ldr".equals(mnem) && !"ldur".equals(mnem)) : !"MOV".equals(mnem)) return null;
+    var fp = program.getRegister(arm ? "FP" : "RBP");
+    var pp = program.getRegister("PP");
+    Register base = null;
+    long disp = 0;
+    for (var part : at.getOpObjects(1)) {
+      if (part instanceof Register r) {
+        if (base != null) return null;
+        base = r;
+      } else if (part instanceof Scalar s) {
+        disp = s.getSignedValue();
+      } else {
+        return null;
+      }
+    }
+    if (base == null || (!base.equals(fp) && !base.equals(pp))) return null;
+    // Reject writeback loads that also modify the base register.
+    for (var out : at.getResultObjects()) {
+      if (out instanceof Register r && r.getBaseRegister().equals(base)) return null;
+    }
+    return new SlotOrigin(base, disp);
+  }
+
+  private boolean clobbersOrigin(Instruction at, SlotOrigin origin) {
+    for (var out : at.getResultObjects()) {
+      if (out instanceof Register r && r.getBaseRegister().equals(origin.base())) return true;
+    }
+    if (origin.base().equals(program.getRegister("PP"))) return false;
+    int dest = storeDestOperand(at);
+    if (dest < 0) {
+      for (var op : at.getPcode()) {
+        if (op.getOpcode() == ghidra.program.model.pcode.PcodeOp.STORE) return true;
+      }
+      return false;
+    }
+    if (at.getRegister(dest) != null) return false;
+    Long spOff = spStoreOffset(at, dest);
+    if (spOff != null && spOff >= 0) return false;
+    Register base = null;
+    long disp = 0;
+    for (var part : at.getOpObjects(dest)) {
+      if (part instanceof Register r) {
+        if (base != null) return true;
+        base = r;
+      } else if (part instanceof Scalar s) {
+        disp = s.getSignedValue();
+      } else {
+        return true;
+      }
+    }
+    if (!origin.base().equals(base)) return true;
+    int width = dest == 2 ? 16 : 8;
+    return disp < origin.displacement() + 8 && origin.displacement() < disp + width;
+  }
+
   // Record 8-byte outgoing stack stores [SP + slot*8] into `slots`.
-  // When expectedReceiverSlot >= 0, verifies that slot holds `receiver`.
+  // When expectedReceiverSlot >= 0, verifies that slot holds `receiver` (or
+  // captures the stored register into `capturedReceiver[0]` when `receiver == null`).
   // Otherwise returns the slot index where `receiver` was stored (or STORE_NONE).
   private int recordStackStore(Instruction at, java.util.BitSet slots, int maxWords,
       Register receiver, int expectedReceiverSlot) {
+    return recordStackStore(at, slots, maxWords, receiver, expectedReceiverSlot, null);
+  }
+
+  private int recordStackStore(Instruction at, java.util.BitSet slots, int maxWords,
+      Register receiver, int expectedReceiverSlot, Register[] capturedReceiver) {
     int dest = storeDestOperand(at);
     if (dest < 0) {
       for (var op : at.getPcode()) {
@@ -668,15 +735,20 @@ final class DartArgumentCalls {
       if (slot >= maxWords || slots.get(slot)) return STORE_INVALID;
       if (reg != null) {
         if (reg.getMinimumByteSize() != 8) return STORE_INVALID;
-        if (receiver != null) {
-          if (expectedReceiverSlot >= 0) {
-            if (slot == expectedReceiverSlot && !receiver.equals(reg)) return STORE_INVALID;
-          } else if (receiver.equals(reg) && foundReceiverSlot == STORE_NONE) {
-            foundReceiverSlot = slot;
+        if (expectedReceiverSlot >= 0) {
+          if (slot == expectedReceiverSlot) {
+            if (receiver != null) {
+              if (!receiver.equals(reg)) return STORE_INVALID;
+            } else if (capturedReceiver != null) {
+              capturedReceiver[0] = reg;
+            }
           }
+        } else if (receiver != null && receiver.equals(reg) && foundReceiverSlot == STORE_NONE) {
+          foundReceiverSlot = slot;
         }
       } else if (dest == 0 && isEightByteImmediateStore(at)) {
-        if (receiver != null && expectedReceiverSlot >= 0 && slot == expectedReceiverSlot) {
+        if (expectedReceiverSlot >= 0 && slot == expectedReceiverSlot
+            && (receiver != null || capturedReceiver != null)) {
           return STORE_INVALID;
         }
       } else {
@@ -693,27 +765,59 @@ final class DartArgumentCalls {
     if (words == 0) return true;
     var slots = new java.util.BitSet();
     boolean sawHeader = header == null;
+    SlotOrigin receiverOrigin = null;
+    Register pendingOriginReg = null;
     for (int i = 0; i < BLOCK_LIMIT; i++) {
       at = previous(caller, at);
       if (at == null) return false;
       boolean readsHeader = header != null && at.getAddress().equals(header.getAddress());
+      if (receiverOrigin != null && clobbersOrigin(at, receiverOrigin)) return false;
       for (var out : at.getResultObjects()) {
         if (!(out instanceof Register reg)) continue;
         if (reg.getBaseRegister().equals(sp)) return false;
+        if (pendingOriginReg != null && reg.getBaseRegister().equals(pendingOriginReg)) {
+          var origin = loadOrigin(at, pendingOriginReg);
+          if (receiverOrigin != null && receiverOrigin.equals(origin)) {
+            pendingOriginReg = null;
+            receiverOrigin = null;
+          } else if (pendingOriginReg.equals(at.getRegister(0))
+              && List.of("mov", "MOV").contains(at.getMnemonicString())
+              && at.getRegister(1) != null && at.getRegister(1).getMinimumByteSize() == 8) {
+            pendingOriginReg = at.getRegister(1);
+          } else {
+            return false;
+          }
+          continue;
+        }
         if (receiver == null || !reg.getBaseRegister().equals(receiver)) continue;
         if (sawHeader == slots.get(receiverSlot) && !(readsHeader && slots.get(receiverSlot))) continue;
-        // A closure can be copied into x0/RAX after its stack slot was written.
-        if (header != null || !receiver.equals(at.getRegister(0))
-            || !List.of("mov", "MOV").contains(at.getMnemonicString())
-            || at.getRegister(1) == null || at.getRegister(1).getMinimumByteSize() != 8) return false;
-        receiver = at.getRegister(1);
+        // A closure can be copied into x0/RAX or reloaded from the same frame/pool
+        // slot after its stack argument slot was written via a scratch register.
+        if (header != null) return false;
+        if (receiver.equals(at.getRegister(0))
+            && List.of("mov", "MOV").contains(at.getMnemonicString())
+            && at.getRegister(1) != null && at.getRegister(1).getMinimumByteSize() == 8) {
+          receiver = at.getRegister(1);
+        } else if (!slots.get(receiverSlot)) {
+          var origin = loadOrigin(at, receiver);
+          if (origin == null) return false;
+          receiverOrigin = origin;
+          receiver = null;
+        } else {
+          return false;
+        }
       }
       sawHeader |= readsHeader;
-      // Unknown stores (including narrow writes) can invalidate an older
-      // outgoing word. Do not look through them to find a better match.
-      int status = recordStackStore(at, slots, words, receiver, receiverSlot);
-      if (status == STORE_UNKNOWN || status == STORE_INVALID) return false;
-      if (slots.cardinality() == words && sawHeader) return true;
+      if (slots.cardinality() == words && sawHeader && pendingOriginReg == null) return true;
+      if (slots.cardinality() < words) {
+        // Unknown stores (including narrow writes) can invalidate an older
+        // outgoing word. Do not look through them to find a better match.
+        Register[] captured = receiver == null && receiverOrigin != null ? new Register[1] : null;
+        int status = recordStackStore(at, slots, words, receiver, receiverSlot, captured);
+        if (status == STORE_UNKNOWN || status == STORE_INVALID) return false;
+        if (captured != null && captured[0] != null) pendingOriginReg = captured[0];
+        if (slots.cardinality() == words && sawHeader && pendingOriginReg == null) return true;
+      }
     }
     return false;
   }

@@ -116,10 +116,12 @@ final class DartSnapshotSymbols {
       String pretty = objects.functionNameByCodeSlot.get(code.clusterIndex);
       String generated = "dart_" + Long.toUnsignedString(function.getEntryPoint().subtract(program.getImageBase()), 16);
       Namespace parent;
-      String name = clean(pretty);
+      String rawName = pretty;
+      String name = fnName(pretty);
       if (declaration != null && declaration.cid == objects.profile.cids.function) {
         parent = owner(declaration.ownerRefId, new HashSet<>());
-        name = clean(string(declaration.nameRefId, "function_" + declaration.refId));
+        rawName = string(declaration.nameRefId, "function_" + declaration.refId);
+        name = fnName(rawName);
       } else if (declaration != null && declaration.cid == objects.profile.cids.clazz) {
         parent = owner(declaration.refId, new HashSet<>());
       } else if (declaration != null && declaration.cid == objects.profile.cids.field) {
@@ -134,6 +136,7 @@ final class DartSnapshotSymbols {
         if (pretty != null) label(function.getEntryPoint(), name, parent);
         continue;
       }
+      String legacyRaw = rawName == null ? null : clean(rawName);
       String legacyPretty = pretty == null ? null
           : ghidra.program.model.symbol.SymbolUtilities.replaceInvalidChars(pretty, true);
       boolean legacyDropped = "Mint".equals(objects.ownerKindByCodeSlot.get(code.clusterIndex))
@@ -141,6 +144,7 @@ final class DartSnapshotSymbols {
       boolean legacyNumberedStub = "Stub".equals(objects.ownerKindByCodeSlot.get(code.clusterIndex))
           && old.matches("stub\\[[0-9]+\\]");
       if (!old.equals(generated) && !old.equals(clean(pretty)) && !old.equals(legacyPretty)
+          && !old.equals(legacyRaw)
           && !legacyDropped && !legacyNumberedStub
           && !(old.equals(name) && function.getParentNamespace().equals(parent))) continue;
       function.setParentNamespace(parent);
@@ -340,7 +344,8 @@ final class DartSnapshotSymbols {
       var function = program.getFunctionManager().getFunctionContaining(target);
       if (function == null || function.getSymbol().getSource() == SourceType.USER_DEFINED) continue;
       Namespace parent = owner(declaration.ownerRefId, new HashSet<>());
-      String name = clean(string(declaration.nameRefId, "function_" + declaration.refId));
+      String rawName = string(declaration.nameRefId, "function_" + declaration.refId);
+      String name = fnName(rawName);
       // A loader or b4a may already provide the physical symbol. Keep it and
       // its ownership intact; the retained declaration remains a scoped alias.
       // A normal/unchecked entry can sit inside the one physical payload owner.
@@ -351,12 +356,12 @@ final class DartSnapshotSymbols {
         continue;
       }
       String generated = "dart_" + Long.toUnsignedString(target.subtract(program.getImageBase()), 16);
-      if (!function.getName().equals(generated)) {
+      if (!function.getName().equals(generated) && !function.getName().equals(clean(rawName))) {
         label(target, name, parent);
         continue;
       }
       Namespace previous = function.getParentNamespace();
-      if (!previous.isGlobal()
+      if (!previous.isGlobal() && !previous.equals(parent)
           && !ghidart.listing.DartNamespaces.unresolvedScope(previous, snapshot.scope())) {
         label(target, name, parent);
         continue;
@@ -396,7 +401,7 @@ final class DartSnapshotSymbols {
       if (!name.equals("::")) {
         parent = named.cid == objects.profile.cids.clazz && cls != null
             ? ghidart.listing.DartNamespaces.clazz(program, cls.classId, parent, name, SourceType.ANALYSIS)
-            : namespace(parent, named.cid == objects.profile.cids.function ? name + "$closures" : name,
+            : namespace(parent, named.cid == objects.profile.cids.function ? fnName(name) + "$closures" : name,
                 named.cid == objects.profile.cids.clazz);
       }
     }
@@ -425,6 +430,10 @@ final class DartSnapshotSymbols {
 
   private static String clean(String value) {
     return ghidart.listing.DartNamespaces.clean(value);
+  }
+
+  private static String fnName(String value) {
+    return ghidart.listing.DartNamespaces.functionName(value);
   }
 
   private static String preview(String value) {

@@ -286,6 +286,50 @@ public final class DartNamespaces {
     return existing == null || existing.getID() == owner.getID() ? clean : clean + "_cid" + cid;
   }
 
+  private static final java.util.Map<String, String> OPERATOR_NAMES = java.util.Map.ofEntries(
+      java.util.Map.entry("+", "operator_add"),
+      java.util.Map.entry("-", "operator_sub"),
+      java.util.Map.entry("unary-", "operator_neg"),
+      java.util.Map.entry("*", "operator_mul"),
+      java.util.Map.entry("/", "operator_div"),
+      java.util.Map.entry("~/", "operator_trunc_div"),
+      java.util.Map.entry("%", "operator_mod"),
+      java.util.Map.entry("<<", "operator_shl"),
+      java.util.Map.entry(">>", "operator_shr"),
+      java.util.Map.entry(">>>", "operator_ushr"),
+      java.util.Map.entry("&", "operator_bitand"),
+      java.util.Map.entry("|", "operator_bitor"),
+      java.util.Map.entry("^", "operator_bitxor"),
+      java.util.Map.entry("~", "operator_bitnot"),
+      java.util.Map.entry("==", "operator_eq"),
+      java.util.Map.entry("<", "operator_lt"),
+      java.util.Map.entry("<=", "operator_le"),
+      java.util.Map.entry(">", "operator_gt"),
+      java.util.Map.entry(">=", "operator_ge"),
+      java.util.Map.entry("[]", "operator_index"),
+      java.util.Map.entry("[]=", "operator_index_set"));
+
+  /** Disambiguate Dart operator names so Ghidra's C decompiler does not collapse
+   * distinct operators ({@code +}, {@code -}, {@code []}, {@code ==}, etc.) into
+   * identical {@code _}/{@code __} identifiers. Preserves prefixes like {@code dyn:}
+   * and extension scopes like {@code ExtName|+}.
+   */
+  public static String functionName(String name) {
+    if (name == null || name.isBlank()) return clean(name);
+    String mapped = OPERATOR_NAMES.get(name);
+    if (mapped != null) return mapped;
+    if (name.startsWith("dyn:")) {
+      String tail = OPERATOR_NAMES.get(name.substring(4));
+      if (tail != null) return clean("dyn:" + tail);
+    }
+    int bar = name.lastIndexOf('|');
+    if (bar > 0 && bar + 1 < name.length()) {
+      String tail = OPERATOR_NAMES.get(name.substring(bar + 1));
+      if (tail != null) return clean(name.substring(0, bar + 1) + tail);
+    }
+    return clean(name);
+  }
+
   public static String clean(String name) {
     String value = SymbolUtilities.replaceInvalidChars(name == null || name.isBlank() ? "unnamed" : name, true);
     return value.length() <= 180 ? value : value.substring(0, 160)

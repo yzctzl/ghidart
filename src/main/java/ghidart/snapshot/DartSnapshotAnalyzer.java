@@ -1182,13 +1182,13 @@ public final class DartSnapshotAnalyzer {
     STRING_DATA("stringData", 1, "string data"),
     SEMANTIC_FACTS("semanticFacts", 8, "semantic facts"),
     POOL_FACTS("poolFacts", 2, "PP slot facts"),
-    SYMBOLS("presentation", 15, "symbol hierarchy"),
+    SYMBOLS("presentation", 16, "symbol hierarchy"),
     STUB_PROTOTYPES("stubPrototypes", 2, "stub prototypes"),
     STUB_RETURNS("stubReturns", 1, "stub return contracts"),
     CLASS_TYPES("classTypes", 7, "class types"),
     FUNCTION_CODES("functionCodes", 1, "Function/Code relationships"),
     SLOT_VIEWS("slotViews", 6, "PP views"),
-    THREAD_REFERENCES("threadReferences", 10, "THR references"),
+    THREAD_REFERENCES("threadReferences", 11, "THR references"),
     POOL_REFERENCES("poolReferences", 8, "PP references");
 
     final String suffix;

@@ -55,6 +55,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
       verifyFallback();
       verifySuspendCalls();
       verifyLeafCalls();
+      verifyBooleansAndOperators();
       verifyThrowExit();
       verifyTails();
       verifyPair();
@@ -880,6 +881,41 @@ public class VerifyDartTaskFlow extends GhidraScript {
     require(preserved != null && preserved.getArguments().length == 0
         && preserved.getReturnType().getLength() == 4,
         "ARM64 manual leaf override replaced during reanalysis");
+  }
+
+  // ARM64 Bool singletons (NULL+0x20/0x30) lift to true/false via CPOOLREF,
+  // unrelated NULL/GPR adds stay untouched, and Dart operators disambiguate.
+  private void verifyBooleansAndOperators() throws Exception {
+    var retBool = fn(0x4b00, "ret_bool",
+        "cbz x1,0x4b0c", "add x0,x22,#0x20", "ret", "add x0,x22,#0x30", "ret");
+    var otherAdd = fn(0x4b40, "non_bool_add",
+        "add x0,x22,#0x40", "add x1,x1,#0x20", "add x0,x0,x1", "ret");
+    var dc = new ghidra.app.decompiler.DecompInterface();
+    try {
+      require(dc.openProgram(p), dc.getLastMessage());
+      String boolC = dc.decompileFunction(retBool, 20, monitor).getDecompiledFunction().getC();
+      require(boolC.contains("true") && boolC.contains("false")
+          && !boolC.contains("NULL + 0x20") && !boolC.contains("NULL + 0x30"),
+          "ARM64 Bool singletons must lift to true/false:\n" + boolC);
+      String otherC = dc.decompileFunction(otherAdd, 20, monitor).getDecompiledFunction().getC();
+      require(!otherC.contains("true") && !otherC.contains("false")
+          && otherC.contains("NULL") && otherC.contains("0x60"),
+          "Non-bool ARM64 adds must not lift to true/false:\n" + otherC);
+    } finally {
+      dc.dispose();
+    }
+
+    require("operator_add".equals(ghidart.listing.DartNamespaces.functionName("+"))
+        && "operator_sub".equals(ghidart.listing.DartNamespaces.functionName("-"))
+        && "operator_neg".equals(ghidart.listing.DartNamespaces.functionName("unary-"))
+        && "operator_index".equals(ghidart.listing.DartNamespaces.functionName("[]"))
+        && "operator_index_set".equals(ghidart.listing.DartNamespaces.functionName("[]="))
+        && "operator_eq".equals(ghidart.listing.DartNamespaces.functionName("=="))
+        && "operator_trunc_div".equals(ghidart.listing.DartNamespaces.functionName("~/"))
+        && "dyn:operator_index".equals(ghidart.listing.DartNamespaces.functionName("dyn:[]"))
+        && "MyExt|operator_add".equals(ghidart.listing.DartNamespaces.functionName("MyExt|+"))
+        && "normalMethod".equals(ghidart.listing.DartNamespaces.functionName("normalMethod")),
+        "Dart operator disambiguation mismatch");
   }
 
   private ghidra.program.model.listing.FunctionSignature readOverride(Address site) {

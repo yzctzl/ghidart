@@ -140,6 +140,7 @@ public class VerifyDartX64 extends GhidraScript {
     helperRoles();
     autoStubPrototypes();
     leafCalls();
+    boolRoles();
     namespaceMigration();
     verifyStackDispatch();
     verifyUnresolvedRegisterDispatch();
@@ -650,6 +651,30 @@ public class VerifyDartX64 extends GhidraScript {
     require(preserved != null && preserved.getArguments().length == 0
         && preserved.getReturnType().getLength() == 4,
         "x64 manual leaf override replaced during reanalysis");
+  }
+
+  private void boolRoles() throws Exception {
+    var p = currentProgram;
+    // Positive: SubtypeTestCache 3-way dispatch proves bool_true (0x90) and bool_false (0x98).
+    var stc = discover(0x2500,
+        "554889e54d3b8680000000740841f6c010740feb0431c05dc3"
+        + "498b8698000000eb07498b86900000005dc3");
+    // Negative: bare TEST AL,0x10 diamond without preceding CMP [THR+null]; JZ must NOT
+    // claim bool_true/bool_false (if it did, 0xb0/0xb8 would conflict with 0x90/0x98).
+    var bare = discover(0x2540,
+        "554889e5a810740beb00498b86b8000000eb07498b86b00000005dc3");
+
+    var set = new AddressSet();
+    set.add(stc.getBody());
+    set.add(bare.getBody());
+    ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(p, set, monitor);
+    require(ghidart.analysis.DartThreadAnalyzer.provedThreadOffset(p, "bool_true") == 0x90L
+        && ghidart.analysis.DartThreadAnalyzer.provedThreadOffset(p, "bool_false") == 0x98L,
+        "x64 SubtypeTestCache must prove bool_true=0x90 and bool_false=0x98 without conflict");
+
+    String stcC = decompile(stc);
+    require(stcC.contains("THR->bool_true") && stcC.contains("THR->bool_false"),
+        "x64 decompilation must display THR->bool_true and THR->bool_false:\n" + stcC);
   }
 
   private void namespaceMigration() throws Exception {

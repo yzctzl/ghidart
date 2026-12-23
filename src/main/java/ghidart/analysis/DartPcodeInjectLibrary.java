@@ -44,6 +44,9 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
     if (type == InjectPayload.CALLOTHERFIXUP_TYPE && "dart_pool_value".equals(name)) {
       return new PoolValue(source);
     }
+    if (type == InjectPayload.CALLOTHERFIXUP_TYPE && "dart_bool_const".equals(name)) {
+      return new BoolConst(source);
+    }
     if (type == InjectPayload.CALLOTHERFIXUP_TYPE && "dart_barrier_mask".equals(name)) {
       return new BarrierMask(source);
     }
@@ -77,6 +80,8 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
     }
     String name = program.getLanguage().getUserDefinedOpName((int) op.getInput(0).getOffset());
     return ("dart_pool_value".equals(name) && op.getNumInputs() == 2
+            && op.getOutput().equals(op.getInput(1)))
+        || ("dart_bool_const".equals(name) && op.getNumInputs() == 2
             && op.getOutput().equals(op.getInput(1)))
         || ("dart_barrier_mask".equals(name) && op.getNumInputs() == 2)
         || ("dart_cframe_align".equals(name) && op.getNumInputs() == 2)
@@ -118,6 +123,25 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
         }
       }
       return false;
+    }
+  }
+
+  private static final class BoolConst extends ghidra.program.model.lang.InjectPayloadCallother {
+    BoolConst(String source) { super(source); }
+
+    @Override
+    public PcodeOp[] getPcode(Program program, InjectContext context) {
+      Boolean value = DartConstantPool.arm64BoolConstant(program, context.baseAddr);
+      var output = context.output.getFirst();
+      if (value == null) {
+        return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.COPY,
+            new Varnode[] {context.inputlist.getFirst()}, output)};
+      }
+      var constants = program.getAddressFactory().getConstantSpace();
+      long key = value ? DartConstantPool.BOOL_TRUE_KEY : DartConstantPool.BOOL_FALSE_KEY;
+      return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.CPOOLREF,
+          new Varnode[] {new Varnode(constants.getAddress(0), 8),
+              new Varnode(constants.getAddress(key), 8)}, output)};
     }
   }
 

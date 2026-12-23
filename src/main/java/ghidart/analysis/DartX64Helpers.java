@@ -649,7 +649,68 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
             && Long.valueOf(-8L).equals(baseDisp(next, 0, rbp))) {
           return "null_object";
         }
+        String boolRole = proveBoolRole(ins, dst, offset);
+        if (boolRole != null) return boolRole;
       }
+    }
+    return null;
+  }
+
+  /** Structurally prove {@code THR->bool_true} and {@code THR->bool_false} from
+   * Dart's SubtypeTestCache 3-way dispatch ({@code CMP reg, [THR+null]; JZ slow;
+   * TEST reg8, 0x10; JZ L_true; JMP L_false}, where {@code L_true} and {@code L_false}
+   * load {@code [THR+bool_true]} and {@code [THR+bool_false]} into the same register).
+   * Because bit 4 ({@code Bool::kBoolValueBit}) is 0 for {@code true} and 1 for {@code false},
+   * this distinguishes both slots with zero hardcoded offsets across Dart 2.10–3.14+.
+   */
+  private static String proveBoolRole(Instruction mov, Register dst, long offset) {
+    var program = mov.getProgram();
+    var listing = program.getListing();
+    var target = mov.getAddress();
+    var refs = program.getReferenceManager().getReferencesTo(target);
+    while (refs.hasNext()) {
+      var ref = refs.next();
+      if (!ref.getReferenceType().isJump()) continue;
+      var branch = listing.getInstructionAt(ref.getFromAddress());
+      if (branch == null) continue;
+      Instruction jcc;
+      Instruction jmp;
+      boolean fromJcc;
+      if (is(branch, "JZ") || is(branch, "JNZ")) {
+        jcc = branch;
+        jmp = branch.getNext();
+        if (!is(jmp, "JMP") || !jmp.getAddress().equals(jcc.getFallThrough())) continue;
+        fromJcc = true;
+      } else if (is(branch, "JMP")) {
+        jmp = branch;
+        jcc = branch.getPrevious();
+        if (jcc == null || (!is(jcc, "JZ") && !is(jcc, "JNZ"))
+            || !jmp.getAddress().equals(jcc.getFallThrough())) continue;
+        fromJcc = false;
+      } else {
+        continue;
+      }
+      if (jcc.getFlows().length != 1 || jmp.getFlows().length != 1) continue;
+      var test = jcc.getPrevious();
+      if (!is(test, "TEST") || !jcc.getAddress().equals(test.getFallThrough())) continue;
+      var testReg = test.getRegister(0);
+      var testImm = test.getScalar(1);
+      if (testReg == null || testImm == null || testImm.getUnsignedValue() != 0x10L) continue;
+      var nullJcc = test.getPrevious();
+      if (!is(nullJcc, "JZ") || !test.getAddress().equals(nullJcc.getFallThrough())) continue;
+      var nullCmp = nullJcc.getPrevious();
+      if (!is(nullCmp, "CMP") || !nullJcc.getAddress().equals(nullCmp.getFallThrough())) continue;
+      var cmpReg = nullCmp.getRegister(0);
+      long nullOff = threadOffset(nullCmp, 1);
+      if (cmpReg == null || nullOff < 0 || nullOff == offset
+          || !cmpReg.getBaseRegister().equals(testReg.getBaseRegister())) continue;
+      Address otherAddr = fromJcc ? jmp.getFlows()[0] : jcc.getFlows()[0];
+      var otherMov = listing.getInstructionAt(otherAddr);
+      if (!is(otherMov, "MOV") || !dst.equals(otherMov.getRegister(0))) continue;
+      long otherOff = threadOffset(otherMov, 1);
+      if (otherOff < 0 || otherOff == offset || otherOff == nullOff) continue;
+      boolean isZeroBit = fromJcc ? is(jcc, "JZ") : is(jcc, "JNZ");
+      return isZeroBit ? "bool_true" : "bool_false";
     }
     return null;
   }

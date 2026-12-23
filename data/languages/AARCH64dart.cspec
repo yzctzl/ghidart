@@ -335,6 +335,12 @@
       <output name="value" size="8" />
     </pcode>
   </callotherfixup>
+  <callotherfixup targetop="dart_bool_const">
+    <pcode dynamic="true">
+      <input name="value" size="8" />
+      <output name="result" size="8" />
+    </pcode>
+  </callotherfixup>
   <callotherfixup targetop="dart_cframe_save_fp">
     <pcode dynamic="true">
       <input name="fp_in" size="8" />

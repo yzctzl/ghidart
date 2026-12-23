@@ -775,7 +775,7 @@ public final class B4aImporter {
     String name = body.get("name").getAsString();
     int separator = name.indexOf("::");
     if (separator >= 0) name = name.substring(separator + 2);
-    name = clean(name) + "_" + Long.toHexString(offset);
+    name = ghidart.listing.DartNamespaces.functionName(name) + "_" + Long.toHexString(offset);
 
     if (!codeContains(offset)) { record(row); return; }
     Address entry = program.getImageBase().add(offset);

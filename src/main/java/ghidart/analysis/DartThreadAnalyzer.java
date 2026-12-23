@@ -67,7 +67,8 @@ public final class DartThreadAnalyzer {
   private static final List<String> PROVED_THREAD_ROLES = List.of(
       "stack_limit", "write_barrier_mask", "heap_base", "dispatch_table",
       "field_table_values", "shared_field_table_values", "null_object", "sentinel",
-      "top", "end", "vm_tag", "stack_overflow_stub", "stack_overflow_stub_alt",
+      "bool_true", "bool_false", "top", "end", "vm_tag",
+      "stack_overflow_stub", "stack_overflow_stub_alt",
       "write_barrier_entry", "array_write_barrier_entry",
       "write_barrier_wrapper_RAX", "write_barrier_wrapper_RBX",
       "write_barrier_wrapper_RCX", "write_barrier_wrapper_RDX",
@@ -591,7 +592,7 @@ public final class DartThreadAnalyzer {
           ? staticTables.normal() : new PointerDataType(tagged, dtm);
       case "shared_field_table_values" -> staticTables.shared() != null
           ? staticTables.shared() : new PointerDataType(tagged, dtm);
-      case "null_object", "sentinel" -> tagged;
+      case "null_object", "sentinel", "bool_true", "bool_false" -> tagged;
       case "stack_overflow_stub", "stack_overflow_stub_alt" ->
           new PointerDataType(resolvedGuardFn, dtm);
       case "write_barrier_entry" -> {

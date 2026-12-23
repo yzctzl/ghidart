@@ -122,6 +122,22 @@ is Rt=29 & ImmS_ImmR_TestSet=1 & size.ldstr=3 & b_2729=7 & v=0 & b_2425=0 & b_23
  Rt_GPR64 = dart_cframe_restore(Rt_GPR64, CFRAME_FP);
 }
 
+# Dart ARM64 materializes Bool singletons via NULL + 0x20 (true) and NULL + 0x30 (false)
+# across all 64-bit SDK versions (uncompressed and compressed pointers). Keep the exact
+# hardware ADD intact for raw P-code consumers and lift via CPOOLREF in the decompiler.
+define pcodeop dart_bool_const;
+
+:add Rd_GPR64, Rn_GPR64xsp, Imm12_addsubimm_operand_i64_posimm_lsl0
+is ImmS_ImmR_TestSet=1 & sf=1 & op=0 & S=0 & b_2428=0x11 & shift=0
+ & (imm12=0x20 | imm12=0x30) & aa_Xn=22 & Rd!=0x1f
+ & Imm12_addsubimm_operand_i64_posimm_lsl0 & Rn_GPR64xsp & Rd_GPR64
+{
+ tmp_2:8 = Imm12_addsubimm_operand_i64_posimm_lsl0;
+ tmp_1:8 = Rn_GPR64xsp + tmp_2;
+ Rd_GPR64 = tmp_1;
+ Rd_GPR64 = dart_bool_const(Rd_GPR64);
+}
+
 # A decompiler-only observation of a caller slot written by a proved VM helper.
 # The machine decoder does not emit this operation. No heap layout is implied.
 define pcodeop dart_frame_slot_after_call;

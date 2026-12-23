@@ -32,7 +32,10 @@ import ghidra.program.model.symbol.RefType;
 public final class DartConstantPool extends ConstantPool {
   private static final long EXPORTED_SLOT = Long.MIN_VALUE;
   private static final long FLOAT_LOAD = 1L << 62;
-  private static final long KEY_MASK = ~(EXPORTED_SLOT | FLOAT_LOAD);
+  private static final long BOOL_CONST_FLAG = 1L << 61;
+  static final long BOOL_TRUE_KEY = BOOL_CONST_FLAG | 1L;
+  static final long BOOL_FALSE_KEY = BOOL_CONST_FLAG;
+  private static final long KEY_MASK = ~(EXPORTED_SLOT | FLOAT_LOAD | BOOL_CONST_FLAG);
   private final Program program;
 
   DartConstantPool(Program program) { this.program = program; }
@@ -102,7 +105,33 @@ public final class DartConstantPool extends ConstantPool {
       }
       if (slot != null) return exportedString(program, slot);
     }
+    Boolean boolValue = arm64BoolConstant(program, site);
+    if (boolValue != null) {
+      return new Evidence(null, boolValue ? "true" : "false",
+          "Dart ARM64 Bool::" + (boolValue ? "True (NULL + 0x20)" : "False (NULL + 0x30)") + " singleton.",
+          POINTER_FIELD, "bool", boolValue ? 1L : 0L, "DartBoolRef");
+    }
     return notLiftable(null, "No validated pool read is recorded here.");
+  }
+
+  /** Recognize Dart ARM64 Bool singleton materialization ({@code add xD, NULL, #0x20/#0x30}). */
+  static Boolean arm64BoolConstant(Program program, Address site) {
+    if (program == null || site == null
+        || ghidart.target.DartTarget.of(program) != ghidart.target.DartTarget.ARM64) return null;
+    var ins = program.getListing().getInstructionAt(site);
+    if (ins == null || !"add".equalsIgnoreCase(ins.getMnemonicString()) || ins.getNumOperands() != 3) {
+      return null;
+    }
+    var nullReg = program.getRegister("x22");
+    var dst = ins.getRegister(0);
+    if (nullReg == null || dst == null || dst.getMinimumByteSize() != 8
+        || !nullReg.equals(ins.getRegister(1))) return null;
+    var imm = ins.getScalar(2);
+    if (imm == null) return null;
+    long v = imm.getUnsignedValue();
+    if (v == 0x20L) return Boolean.TRUE;
+    if (v == 0x30L) return Boolean.FALSE;
+    return null;
   }
 
   private static Evidence fromSlotRecord(Program program, Address slot) {
@@ -208,6 +237,13 @@ public final class DartConstantPool extends ConstantPool {
           + java.util.Arrays.toString(references));
     }
     long key = references[0];
+    if ((key & BOOL_CONST_FLAG) != 0) {
+      var record = new Record();
+      record.tag = POINTER_FIELD;
+      record.token = key == BOOL_TRUE_KEY ? "true" : "false";
+      record.type = dartRefType("DartBoolRef");
+      return record;
+    }
     boolean floatLoad = (key & FLOAT_LOAD) != 0;
     long rawOffset = key & KEY_MASK;
     Evidence ev;

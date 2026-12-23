@@ -185,7 +185,8 @@ final class DartThreadCalls {
     if (generated == null) return;
     var convention = program.getCompilerSpec().getDefaultCallingConvention().getName();
     removeOwned(program, caller, generated, (site, signature) ->
-        convention.equals(signature.getCallingConventionName()));
+        convention.equals(signature.getCallingConventionName())
+            || "__dart_pair".equals(signature.getCallingConventionName()));
   }
 
   private static void removeOwned(Program program, Function caller,

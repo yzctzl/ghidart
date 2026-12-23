@@ -199,7 +199,9 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 有时候找到了两个 `fetch`，反编译窗口里却只看到一对空括号。比如 `holder.source.fetch(flag)`，两个实现都只检查 `flag`，根本用不到 `this`。单独反编译它们时，Ghidra 能看到的第一个参数在 `w2`。如果把它当成第一个位置参数，调用者就会把 `x1` 中的接收者错当成 `flag`。更麻烦的是，当调用者收到 `flag` 后直接传下去，漏掉这一次读取，连调用者自己的参数表里也看不到它了。
 
-`DartDispatchCalls.commonInputs` 把这两件事分开判断。快照保留的实例方法标志说明这里需要接收者。其余参数看每个实现实际读取的寄存器，再用当前调用约定检查这些位置能否连续排出来。两个实现都读 `w2`，就可以让 Ghidra 在这个调用点按 `x1, w2` 重新分析调用者。此时我们只知道它读了低 32 位，单凭这一点还不能把参数写成 `bool`。如果目标有分歧，或者用户已指定调用原型，就保留原来的调用。这个判断只影响调用点，两个实现的签名仍然各自独立。
+`DartDispatchCalls.commonSignature` 把这两件事分开判断。快照保留的实例方法标志说明这里需要接收者。其余参数看每个实现实际读取的寄存器，再用当前调用约定检查这些位置能否连续排出来。两个实现都读 `w2`，就可以让 Ghidra 在这个调用点按 `x1, w2` 重新分析调用者。此时我们只知道它读了低 32 位，单凭这一点还不能把参数写成 `bool`。如果目标有分歧，或者用户已指定调用原型，就保留原来的调用。这个判断只影响调用点，两个实现的签名仍然各自独立。
+
+同一份样例里的 `price` 把分派结果加上 0.5。如果两个实现都用浮点寄存器返回 `double`，把它们按普通整数返回处理，伪代码就会凭空多出一个 `extraout_XMM0`。这里还要核对参数。整数和浮点参数分别分配寄存器，能确定各自的位置，却未必能还原它们在源码中的先后顺序。`width` 的情况又不同。它从一次调用中取出两个值相减，单看候选方法可能只看得出一个返回值。`DartAbiAnalyzer.pairUseAt` 检查调用后是否紧接着分别取走了两个返回寄存器的值。这个判断只对当前调用有效，不能据此改写所有候选方法。
 
 找到两个 `fetch` 之后，还剩一个问题。它们返回的对象上，同一个偏移是否都指向 `text`？在 **Analyze Functions** 中，[DartDispatchCalls](../src/main/java/ghidart/analysis/DartDispatchCalls.java) 会按需反编译候选方法，单个调用者最多追加 8 个目标，只跟一层。`DartObjectUses.dispatchResult` 检查各自的返回值。两边都返回 `Box` 时，`DartFunctionFacts.name` 可以从调用指令开始把返回寄存器单独定义为 `Box`，这样调用前的 `One` 或 `Two` 不会被一起改成 `Box`。如果方法都找到了，但有一边的返回值还无法解释，交叉引用仍然有效，伪代码会保留原始偏移。跟踪这两种结果可以从 [VerifyDartObjectChain.verifyDispatch](../tests/headless/VerifyDartObjectChain.java) 开始。
 

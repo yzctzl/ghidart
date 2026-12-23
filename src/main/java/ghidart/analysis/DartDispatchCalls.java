@@ -7,6 +7,7 @@ import ghidra.app.util.importer.MessageLog;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.DoubleDataType;
 import ghidra.program.model.data.FunctionDefinitionDataType;
 import ghidra.program.model.data.ParameterDefinition;
 import ghidra.program.model.data.ParameterDefinitionImpl;
@@ -79,13 +80,9 @@ final class DartDispatchCalls {
       var entries = targets.get(site);
       if (entries == null || op.getOpcode() != PcodeOp.CALLIND || op.getNumInputs() != 1
           || !values.dispatchLoad(op.getInput(0)) || DartRuntimeCalls.hasOverride(program, caller, site)) continue;
-      var args = commonInputs(entries, index);
-      if (args == null) continue;
       try {
-        var signature = new FunctionDefinitionDataType("dispatch", program.getDataTypeManager());
-        signature.setCallingConvention(program.getCompilerSpec().getDefaultCallingConvention().getName());
-        signature.setReturnType(Undefined.getUndefinedDataType(8));
-        signature.setArguments(args);
+        var signature = commonSignature(site, entries, index);
+        if (signature == null) continue;
         DartThreadCalls.install(program, caller, site, signature);
         installed.put(site, entries);
       } catch (InvalidInputException e) {
@@ -102,36 +99,68 @@ final class DartDispatchCalls {
     var cmd = new DecompilerParameterIdCmd("Dart dispatch", new AddressSet(caller.getEntryPoint()),
         SourceType.DEFAULT, true, false, timeout);
     if (!cmd.applyTo(program, monitor)) return null;
+    // The caller was entirely automatic before Parameter ID. When a new
+    // argument precedes an existing one, HighFunctionDBUtil can create a
+    // unique non-default name via ParameterImpl with source USER_DEFINED.
+    // Only names produced by this command may be reclassified.
+    for (var parameter : caller.getParameters()) {
+      if (parameter.getSource() == SourceType.USER_DEFINED)
+        parameter.getSymbol().setSource(SourceType.ANALYSIS);
+    }
     decompiler.flushCache();
     var revised = decompiler.decompileFunction(caller, timeout, monitor);
     monitor.checkCancelled();
     return revised.decompileCompleted() ? revised.getHighFunction() : null;
   }
 
+  private record Input(VariableStorage storage, boolean floating) {
+    DataType type() {
+      return floating ? DoubleDataType.dataType : Undefined.getUndefinedDataType(storage.size());
+    }
+  }
+
   // An implementation may never read 'this'. Restore that one implicit
   // position only, including a receiver-only call with no other live inputs.
   // All other inputs must be live in every implementation and match the
   // compiler model without holes or hidden registers.
-  private ParameterDefinition[] commonInputs(Set<Address> entries, DartObjectIndex index)
-      throws CancelledException {
+  private FunctionDefinitionDataType commonSignature(Address site, Set<Address> entries,
+      DartObjectIndex index) throws CancelledException, InvalidInputException {
+    var spec = program.getCompilerSpec();
+    var model = spec.getDefaultCallingConvention();
+    var pair = spec.getCallingConvention("__dart_pair");
+    var result = Undefined.getUndefinedDataType(16);
+    var joined = pair == null ? VariableStorage.UNASSIGNED_STORAGE
+        : pair.getStorageLocations(program, new DataType[] {result}, true, false)[0];
+    var call = program.getListing().getInstructionAt(site);
+    boolean both = joined.isCompoundStorage() && DartAbiAnalyzer.pairUseAt(caller, call,
+        joined.getVarnodes()) == DartAbiAnalyzer.PairUse.BOTH;
+    if (both) model = pair;
+    var word = DartTarget.wordResult(program);
+    var fp = DartTarget.resultStorage(program, DoubleDataType.dataType);
+    VariableStorage output = null;
     var abi = DartTarget.of(program).abi();
     var receiver = program.getRegister(abi.receiver());
-    List<VariableStorage> common = null;
+    List<Input> common = null;
     for (var entry : entries) {
       if (!index.instanceMethod(entry)) return null;
       var body = decompile(entry);
       if (body == null || !DartAbiAnalyzer.automatic(body.getFunction())) return null;
       var prototype = body.getFunctionPrototype();
-      if (!DartTarget.wordResult(program).equals(prototype.getReturnStorage())) return null;
-      var inputs = new ArrayList<VariableStorage>();
-      for (int i = 0; i < prototype.getNumParams(); i++) {
-        var storage = prototype.getParam(i).getStorage();
-        if (!storage.isRegisterStorage() || storage.size() > 8) return null;
-        var register = program.getRegister(storage.getFirstVarnode().getAddress(), 8);
-        if (register == null || !abi.positional().contains(register.getName())) return null;
-        if (register.equals(receiver) && storage.size() == 8) continue;
-        inputs.add(storage);
+      var storageOut = prototype.getReturnStorage();
+      if (both) {
+        // Native Parameter ID can lose a forwarded half or infer void.
+        // Keep this correction local to the consumer of both registers.
+        if (!word.equals(storageOut) && !joined.equals(storageOut) && !storageOut.isVoidStorage())
+          return null;
+        output = joined;
+      } else {
+        if (!word.equals(storageOut) && !(fp.equals(storageOut)
+            && prototype.getReturnType() instanceof DoubleDataType)) return null;
+        if (output != null && !output.equals(storageOut)) return null;
+        output = storageOut;
       }
+      var inputs = explicitInputs(prototype, abi, receiver);
+      if (inputs == null) return null;
       // A method can ignore an explicit argument. Never reduce a known
       // wider signature to just "this" because its body has no live inputs.
       var declared = index.receiver(entry);
@@ -143,21 +172,42 @@ final class DartDispatchCalls {
     }
     if (common == null) return null;
     var types = new DataType[common.size() + 2];
-    types[0] = types[1] = Undefined.getUndefinedDataType(8);
+    types[1] = Undefined.getUndefinedDataType(8);
+    types[0] = both ? result : fp.equals(output) ? DoubleDataType.dataType : types[1];
     for (int i = 0; i < common.size(); i++) {
-      types[i + 2] = Undefined.getUndefinedDataType(common.get(i).size());
+      types[i + 2] = common.get(i).type();
     }
-    var model = program.getCompilerSpec().getDefaultCallingConvention();
     var storage = model.getStorageLocations(program, types, true, false);
+    if (!storage[0].equals(output)) return null;
     var receiverStorage = storage[1];
     if (!receiverStorage.isRegisterStorage() || receiverStorage.size() != 8
         || !receiverStorage.getFirstVarnode().getAddress().equals(receiver.getAddress())) return null;
     var args = new ParameterDefinition[types.length - 1];
     args[0] = new ParameterDefinitionImpl("receiver", types[1], null);
     for (int i = 0; i < common.size(); i++) {
-      if (!common.get(i).equals(storage[i + 2])) return null;
+      if (!common.get(i).storage().equals(storage[i + 2])) return null;
       args[i + 1] = new ParameterDefinitionImpl("arg" + (i + 1), types[i + 2], null);
     }
-    return args;
+    var signature = new FunctionDefinitionDataType("dispatch", program.getDataTypeManager());
+    signature.setCallingConvention(model.getName());
+    signature.setReturnType(types[0]);
+    signature.setArguments(args);
+    return signature;
+  }
+
+  // CPU and floating-point parameters use independent banks. Keep native
+  // order and verify every storage location against the compiler spec.
+  private List<Input> explicitInputs(ghidra.program.model.pcode.FunctionPrototype prototype,
+      DartTarget.ManagedAbi abi, ghidra.program.model.lang.Register receiver) {
+    var inputs = new ArrayList<Input>();
+    for (int i = 0; i < prototype.getNumParams(); i++) {
+      var storage = prototype.getParam(i).getStorage();
+      if (!storage.isRegisterStorage() || storage.size() > 8) return null;
+      var register = program.getRegister(storage.getFirstVarnode().getAddress(), 8);
+      if (register == null || !abi.positional().contains(register.getName())) return null;
+      if (register.equals(receiver) && storage.size() == 8) continue;
+      inputs.add(new Input(storage, prototype.getParam(i).getDataType() instanceof DoubleDataType));
+    }
+    return inputs;
   }
 }

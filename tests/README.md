@@ -112,8 +112,10 @@ In `localNested`, the receiver comes from a field. In `chained`, the
 receiver comes from one of two factory calls. Both callers must pass
 their second argument to `fetch`, even when the compiler spills it across
 `create`. The script checks each site's target set and the native C field
-access twice without analyzing the implementations first. Rebuild both
-fixtures from the current source if `chained` is missing. Inlining or
+access twice without analyzing the implementations first. For `price` and
+`cost`, the floating-point operation must consume the indirect call result.
+For `width`, both halves must come from the same call. Rebuild the images
+if any of these functions are missing. Inlining or
 devirtualization can remove the indirect calls this test needs.
 
 ### Object semantics after an upgrade

@@ -104,7 +104,7 @@ When full object decoding fails, `readForPublication` can retain a valid split V
 
 - [DartValueAnalyzer](../src/main/java/ghidart/analysis/DartValueAnalyzer.java) + [DartObjectIndex](../src/main/java/ghidart/analysis/DartObjectIndex.java): build class/field/dispatch/pool indexes for selected functions.
 - [DartObjectUses](../src/main/java/ghidart/analysis/DartObjectUses.java): identifies receiver entry storage (`receiverStorage`), tracks tagged pointers (`kHeapObjectTag = 1`) and compressed-pointer decompression, resolves virtual dispatch receivers/results (`classIds`, `indirectResult`, `dispatchResult`), and publishes native `Tagged_<Class>` shifted-pointer types via [DartTypeContracts](../src/main/java/ghidart/analysis/DartTypeContracts.java) and [DartFunctionFacts](../src/main/java/ghidart/analysis/DartFunctionFacts.java).
-- [DartDispatchCalls](../src/main/java/ghidart/analysis/DartDispatchCalls.java): resolves common physical call inputs across multi-target virtual dispatch sites and caps per-caller target decompilation.
+- [DartDispatchCalls](../src/main/java/ghidart/analysis/DartDispatchCalls.java): checks candidate inputs and return storage against the compiler spec. CPU and floating-point inputs occupy separate banks. A caller copying both result registers can use a local pair return without changing either implementation. See `price` and `width` in [dispatch.dart](../tests/fixtures/dispatch.dart).
 - [DartMemoryShapes](../src/main/java/ghidart/analysis/DartMemoryShapes.java): summarizes observed byte offsets on parameters in L1-only binaries.
 
 ### Generic analyzer guards

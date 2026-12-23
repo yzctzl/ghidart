@@ -360,7 +360,7 @@ public final class DartAbiAnalyzer {
 
   // Separate callers may read unrelated temporaries. In that case require
   // a matching permutation of two independent inputs in the callee.
-  private enum PairUse { NONE, SPLIT, BOTH }
+  enum PairUse { NONE, LOW, HIGH, SPLIT, BOTH }
 
   private static PairUse pairUse(Function function, Varnode[] parts, TaskMonitor monitor)
       throws CancelledException {
@@ -375,29 +375,36 @@ public final class DartAbiAnalyzer {
           || call.getFallThrough() == null) continue;
       var caller = program.getFunctionManager().getFunctionContaining(call.getAddress());
       if (caller == null) continue;
-      var first = program.getListing().getInstructionAt(call.getFallThrough());
-      if (first == null || !first.getFlowType().isFallthrough()
-          || !caller.getBody().contains(first.getAddress())) continue;
-      var refs = program.getReferenceManager();
-      if (refs.hasReferencesTo(first.getAddress())
-          || DartRuntimeCalls.hasOverride(program, caller, call.getAddress())) continue;
-      var low = copyDestination(first, parts[1]);
-      var high = copyDestination(first, parts[0]);
-      if (low == null && high == null) continue;
-      var dest = low != null ? low : high;
-      var other = low != null ? parts[0] : parts[1];
-      if (dest.intersects(other)) continue;
-      lowUsed |= low != null;
-      highUsed |= high != null;
+      var use = pairUseAt(caller, call, parts);
+      if (use == PairUse.BOTH) return use;
+      lowUsed |= use == PairUse.LOW;
+      highUsed |= use == PairUse.HIGH;
+    }
+    return lowUsed && highUsed ? PairUse.SPLIT : PairUse.NONE;
+  }
 
-      var next = first.getNext();
-      if (next == null || !next.getAddress().equals(first.getFallThrough())
-          || !caller.getBody().contains(next.getAddress())
-          || refs.hasReferencesTo(next.getAddress())) continue;
+  // A computed call can prove both words locally, but cannot combine
+  // separate consumers unless they are known to call the same body.
+  static PairUse pairUseAt(Function caller, Instruction call, Varnode[] parts) {
+    var program = caller.getProgram();
+    if (call.getFallThrough() == null || DartRuntimeCalls.hasOverride(program, caller, call.getAddress()))
+      return PairUse.NONE;
+    var first = program.getListing().getInstructionAt(call.getFallThrough());
+    var refs = program.getReferenceManager();
+    if (first == null || !first.getFlowType().isFallthrough()
+        || !caller.getBody().contains(first.getAddress()) || refs.hasReferencesTo(first.getAddress()))
+      return PairUse.NONE;
+    var low = copyDestination(first, parts[1]);
+    var dest = low != null ? low : copyDestination(first, parts[0]);
+    var other = low != null ? parts[0] : parts[1];
+    if (dest == null || dest.intersects(other)) return PairUse.NONE;
+    var next = first.getNext();
+    if (next != null && next.getAddress().equals(first.getFallThrough())
+        && caller.getBody().contains(next.getAddress()) && !refs.hasReferencesTo(next.getAddress())) {
       var second = copyDestination(next, other);
       if (second != null && !dest.intersects(second)) return PairUse.BOTH;
     }
-    return lowUsed && highUsed ? PairUse.SPLIT : PairUse.NONE;
+    return low != null ? PairUse.LOW : PairUse.HIGH;
   }
 
   private static Varnode copyDestination(Instruction instruction, Varnode source) {

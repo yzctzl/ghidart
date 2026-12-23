@@ -3,6 +3,7 @@ import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.script.GhidraScript;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.program.model.listing.Function;
+import ghidra.program.model.pcode.PcodeOp;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Set;
@@ -11,24 +12,64 @@ import java.util.Set;
 public class VerifyDartDispatch extends GhidraScript {
   @Override
   protected void run() throws Exception {
+    var numeric = new HashMap<String, Function>();
     var fetch = new HashSet<Function>();
     var create = new HashSet<Function>();
     Function chained = null;
     Function root = null;
     for (var f : currentProgram.getFunctionManager().getFunctions(true)) {
       if (!f.getName(true).contains("dispatch.dart::")) continue;
+      if (Set.of("price", "cost", "width").contains(f.getName())) numeric.put(f.getName(), f);
       if (f.getName().equals("localNested")) root = f;
       if (f.getName().equals("chained")) chained = f;
       if (f.getName().equals("fetch")) fetch.add(f);
       if (f.getName().equals("create")) create.add(f);
     }
-    if (root == null || chained == null || fetch.size() != 2 || create.size() != 2)
+    if (numeric.size() != 3 || root == null || chained == null || fetch.size() != 2 || create.size() != 2)
       throw new AssertionError("Rebuild the fixture from tests/fixtures/dispatch.dart");
     for (int pass = 0; pass < 2; pass++) {
       verify(root, fetch, Set.of());
       verify(chained, fetch, create);
+      verifyResult(numeric.get("price"), 3, PcodeOp.FLOAT_ADD);
+      verifyResult(numeric.get("cost"), 2, PcodeOp.FLOAT_MULT);
+      verifyResult(numeric.get("width"), 2, PcodeOp.SUBPIECE);
     }
     println("DISPATCH_PASS " + root.getEntryPoint());
+  }
+
+  private void verifyResult(Function caller, int inputs, int consumer) throws Exception {
+    var log = new MessageLog();
+    if (!new DartValueAnalyzer().analyzeFunction(currentProgram, caller, monitor, log))
+      throw new AssertionError(log.toString());
+    var dc = new DecompInterface();
+    try {
+      if (!dc.openProgram(currentProgram)) throw new AssertionError(dc.getLastMessage());
+      var result = dc.decompileFunction(caller, 20, monitor);
+      if (!result.decompileCompleted()) throw new AssertionError(result.getErrorMessage());
+      var code = result.getDecompiledFunction().getC();
+      println(code);
+      if (code.contains("extraout_") || caller.getParameterCount() != inputs)
+        throw new AssertionError("Lost dispatch input or output: " + code);
+      // Trace the actual SSA edge. Merely losing extraout can also mean
+      // that the decompiler discarded the operation using the result.
+      for (var it = result.getHighFunction().getPcodeOps(); it.hasNext();) {
+        var call = it.next();
+        if (call.getOpcode() != PcodeOp.CALLIND || call.getNumInputs() != inputs + 1
+            || call.getOutput() == null) continue;
+        var offsets = new HashSet<Long>();
+        for (var uses = call.getOutput().getDescendants(); uses.hasNext();) {
+          var op = uses.next();
+          if (op.getOpcode() != consumer) continue;
+          if (consumer != PcodeOp.SUBPIECE && call.getOutput().getSize() == 8) return;
+          if (consumer == PcodeOp.SUBPIECE && call.getOutput().getSize() == 16
+              && op.getOutput().getSize() == 8) offsets.add(op.getInput(1).getOffset());
+        }
+        if (offsets.equals(Set.of(0L, 8L))) return;
+      }
+      throw new AssertionError("Missing dispatch result consumption: " + code);
+    } finally {
+      dc.dispose();
+    }
   }
 
   private void verify(Function caller, Set<Function> fetch, Set<Function> create) throws Exception {

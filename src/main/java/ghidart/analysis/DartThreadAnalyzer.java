@@ -67,7 +67,7 @@ public final class DartThreadAnalyzer {
   private static final List<String> PROVED_THREAD_ROLES = List.of(
       "stack_limit", "write_barrier_mask", "heap_base", "dispatch_table",
       "field_table_values", "shared_field_table_values", "null_object", "sentinel",
-      "top", "end", "stack_overflow_stub", "stack_overflow_stub_alt",
+      "top", "end", "vm_tag", "stack_overflow_stub", "stack_overflow_stub_alt",
       "write_barrier_entry", "array_write_barrier_entry",
       "write_barrier_wrapper_RAX", "write_barrier_wrapper_RBX",
       "write_barrier_wrapper_RCX", "write_barrier_wrapper_RDX",
@@ -329,6 +329,9 @@ public final class DartThreadAnalyzer {
               if (role != null) {
                 roleCandidates.computeIfAbsent(role, unused -> new LinkedHashSet<>()).add(offset);
               }
+            } else if (opcode == PcodeOp.STORE
+                && DartLeafCalls.isProvedVmTagStore(program, instruction, offset)) {
+              roleCandidates.computeIfAbsent("vm_tag", unused -> new LinkedHashSet<>()).add(offset);
             }
             length = Math.max(length, offset + width);
           }

@@ -28,6 +28,7 @@ final class DartThreadCalls {
   interface Contract {
     String name();
     List<String> parameters();
+    default List<DataType> parameterTypes() { return null; }
     DataType returnType();
     boolean noReturn();
     String prototype(Program program);
@@ -111,10 +112,12 @@ final class DartThreadCalls {
           continue;
         }
         String name = contract.name();
+        var paramTypes = contract.parameterTypes();
         if (owned && name.equals(existing.getCallingConventionName())
             && contract.parameters().equals(java.util.Arrays.stream(existing.getArguments())
                 .map(ghidra.program.model.data.ParameterDefinition::getName).toList())
-            && contract.noReturn() == existing.hasNoReturn()) {
+            && contract.noReturn() == existing.hasNoReturn()
+            && sameTypes(existing, contract.returnType(), paramTypes)) {
           continue;
         }
         if (owned) {
@@ -144,9 +147,11 @@ final class DartThreadCalls {
           signature.setNoReturn(contract.noReturn());
           signature.setReturnType(contract.returnType());
           var parameters = new ArrayList<ghidra.program.model.data.ParameterDefinition>();
-          for (String parameter : arguments) {
+          for (int i = 0; i < arguments.size(); i++) {
+            DataType type = paramTypes != null && i < paramTypes.size()
+                ? paramTypes.get(i) : ghidra.program.model.data.Undefined8DataType.dataType;
             parameters.add(new ghidra.program.model.data.ParameterDefinitionImpl(
-                parameter, ghidra.program.model.data.Undefined8DataType.dataType, null));
+                arguments.get(i), type, null));
           }
           signature.setArguments(
               parameters.toArray(ghidra.program.model.data.ParameterDefinition[] ::new));
@@ -160,6 +165,24 @@ final class DartThreadCalls {
       }
     }
     return recovered;
+  }
+
+  private static boolean sameTypes(ghidra.program.model.listing.FunctionSignature existing,
+      DataType expectedReturn, List<DataType> expectedParams) {
+    if (!sameDataType(existing.getReturnType(), expectedReturn)) return false;
+    var actual = existing.getArguments();
+    for (int i = 0; i < actual.length; i++) {
+      DataType expected = expectedParams != null && i < expectedParams.size()
+          ? expectedParams.get(i) : ghidra.program.model.data.Undefined8DataType.dataType;
+      if (!sameDataType(actual[i].getDataType(), expected)) return false;
+    }
+    return true;
+  }
+
+  private static boolean sameDataType(DataType a, DataType b) {
+    if (a == b) return true;
+    if (a == null || b == null) return false;
+    return a.isEquivalent(b);
   }
 
   static void install(Program program, Function caller, Address site,

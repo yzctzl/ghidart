@@ -54,6 +54,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
       verifyTarget();
       verifyFallback();
       verifySuspendCalls();
+      verifyLeafCalls();
       verifyThrowExit();
       verifyTails();
       verifyPair();
@@ -783,6 +784,114 @@ public class VerifyDartTaskFlow extends GhidraScript {
       found++;
     }
     require(found == 1, "lost manual override");
+  }
+
+  // Inline C-leaf transitions (EnterCFrame .. CALL .. LeaveCFrame) must stay
+  // affine, preserve FP/LR across addrTied frames, install C-ABI overrides, and
+  // prove THR->vm_tag without affecting unrelated stack alignments.
+  private void verifyLeafCalls() throws Exception {
+    var leafDouble = fn(0x4800, "leaf_double",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "sub x15,x15,#16",
+        "ldur x3,[x4,#0x17]", "add x3,x29,x3,LSL #2", "ldr x19,[x3,#0x10]",
+        "stur x19,[x29,#-8]", "scvtf d0,x1",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "and x15,x15,#-16", "mov sp,x15",
+        "ldr x16,[x26,#0x730]", "str x16,[x26,#0x6b8]", "blr x16",
+        "mov x16,#8", "str x16,[x26,#0x6b8]",
+        "ldr x16,[x26,#0x680]", "sub sp,x16,#0x1,LSL #12",
+        "mov x15,x29", "ldp x29,x30,[x15],#16",
+        "ldur x19,[x29,#-8]", "fcvtzs x0,d0", "add x0,x0,x19",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var leafFfi = fn(0x4900, "leaf_ffi",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "mov x0,x1", "mov x1,x2",
+        "str x29,[x15,#-8]!", "mov x29,x15", "and x15,x15,#-16", "mov sp,x15",
+        "blr x16",
+        "ldr x16,[x26,#0x680]", "sub sp,x16,#0x1,LSL #12",
+        "mov x15,x29", "ldr x29,[x15],#8",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var standaloneAlign = fn(0x4a00, "standalone_align",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "sub x15,x15,x1", "and x15,x15,#-16", "mov x0,x15",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+
+    require(ghidart.analysis.DartLeafCalls.isProvedEnter(p, a(0x4824))
+        && ghidart.analysis.DartLeafCalls.isProvedAlign(p, a(0x4828))
+        && ghidart.analysis.DartLeafCalls.isProvedLeave(p, a(0x4850)),
+        "ARM64 CallLeafRuntime EnterCFrame/Align/LeaveCFrame must be proved");
+    require(ghidart.analysis.DartLeafCalls.isProvedEnter(p, a(0x4914))
+        && ghidart.analysis.DartLeafCalls.isProvedAlign(p, a(0x4918))
+        && ghidart.analysis.DartLeafCalls.isProvedLeave(p, a(0x4930)),
+        "ARM64 inline FFI str FP leaf bracket must be proved");
+    require(!ghidart.analysis.DartLeafCalls.isProvedEnter(p, a(0x4a04))
+        && !ghidart.analysis.DartLeafCalls.isProvedAlign(p, a(0x4a0c))
+        && !ghidart.analysis.DartLeafCalls.isProvedLeave(p, a(0x4a18)),
+        "standalone and x15, #-16 outside C-leaf bracket must NOT be proved");
+
+    var set = new AddressSet();
+    set.add(leafDouble.getBody());
+    set.add(leafFfi.getBody());
+    set.add(standaloneAlign.getBody());
+    ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(p, set, monitor);
+    require(Long.valueOf(0x6b8L).equals(ghidart.analysis.DartThreadAnalyzer.provedThreadOffset(p, "vm_tag")),
+        "ARM64 C-leaf call must prove THR->vm_tag offset");
+
+    var log = new MessageLog();
+    var abi = new ghidart.analysis.DartAbiAnalyzer();
+    var entries = new AddressSet();
+    entries.add(leafDouble.getEntryPoint());
+    entries.add(leafFfi.getEntryPoint());
+    for (int pass = 0; pass < 2; pass++) {
+      require(abi.added(p, entries, monitor, log), log.toString());
+      var dblSig = readOverride(a(0x4838));
+      require(dblSig != null && "__dart_arm64_leaf_c".equals(dblSig.getCallingConventionName())
+          && dblSig.getArguments().length == 1
+          && dblSig.getArguments()[0].getDataType() instanceof ghidra.program.model.data.DoubleDataType
+          && dblSig.getReturnType() instanceof ghidra.program.model.data.DoubleDataType,
+          "ARM64 double leaf contract mismatch: " + dblSig);
+      var ffiSig = readOverride(a(0x4920));
+      require(ffiSig != null && "__dart_arm64_leaf_c".equals(ffiSig.getCallingConventionName())
+          && ffiSig.getArguments().length == 2
+          && ffiSig.getReturnType().getLength() == 8,
+          "ARM64 FFI leaf contract mismatch: " + ffiSig);
+    }
+
+    var dc = new ghidra.app.decompiler.DecompInterface();
+    try {
+      require(dc.openProgram(p), dc.getLastMessage());
+      String dblC = dc.decompileFunction(leafDouble, 20, monitor).getDecompiledFunction().getC();
+      require(dblC.contains("param_1") && dblC.contains("param_2")
+          && !dblC.contains("unaff_LR") && !dblC.contains("auStack")
+          && !dblC.contains("extraout_"),
+          "ARM64 addrTied leaf caller lost parameters or leaked CFrame corruption:\n" + dblC);
+      String alignC = dc.decompileFunction(standaloneAlign, 20, monitor).getDecompiledFunction().getC();
+      require(alignC.contains("0xfffffffffffffff0") || alignC.contains("-0x10"),
+          "standalone alignment outside C-leaf bracket lost bitwise mask:\n" + alignC);
+    } finally {
+      dc.dispose();
+    }
+
+    // Preserve USER_DEFINED override across reanalysis.
+    var manual = new ghidra.program.model.data.FunctionDefinitionDataType(
+        "manual_leaf", p.getDataTypeManager());
+    manual.setReturnType(ghidra.program.model.data.IntegerDataType.dataType);
+    ghidra.program.model.pcode.HighFunctionDBUtil.writeOverride(leafDouble, a(0x4838), manual);
+    require(abi.added(p, entries, monitor, log), log.toString());
+    var preserved = readOverride(a(0x4838));
+    require(preserved != null && preserved.getArguments().length == 0
+        && preserved.getReturnType().getLength() == 4,
+        "ARM64 manual leaf override replaced during reanalysis");
+  }
+
+  private ghidra.program.model.listing.FunctionSignature readOverride(Address site) {
+    ghidra.program.model.listing.FunctionSignature found = null;
+    for (var symbol : p.getSymbolTable().getSymbols(site)) {
+      var override = ghidra.program.model.pcode.HighFunctionDBUtil.readOverride(symbol);
+      if (override != null && override.getDataType() instanceof ghidra.program.model.listing.FunctionSignature sig) {
+        require(found == null, "duplicate override at " + site);
+        found = sig;
+      }
+    }
+    return found;
   }
 
   // Only a bounded instruction image is available. Its header and adjacent

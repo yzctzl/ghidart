@@ -104,6 +104,26 @@
       <output name="value" size="4" />
     </pcode>
   </callotherfixup>
+  <callotherfixup targetop="dart_cframe_save_fp">
+    <pcode dynamic="true">
+      <input name="fp_in" size="8" />
+      <input name="prev_saved" size="8" />
+      <output name="saved_out" size="8" />
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="dart_cframe_align">
+    <pcode dynamic="true">
+      <input name="sp_in" size="8" />
+      <output name="sp_out" size="8" />
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="dart_cframe_restore">
+    <pcode dynamic="true">
+      <input name="loaded" size="8" />
+      <input name="saved" size="8" />
+      <output name="reg_out" size="8" />
+    </pcode>
+  </callotherfixup>
   <callfixup name="dart_caller_frame_effect">
     <pcode dynamic="true" />
   </callfixup>

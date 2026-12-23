@@ -209,6 +209,7 @@ final class DartObjectUses {
           if (it.hasNext() || !instruction.getMaxAddress().equals(callee.getBody().getMaxAddress())) return -1;
           return origins.getOrDefault(new Storage(returned[0].getAddress(), 8), -1);
         }
+        if (DartPcodeInjectLibrary.isPoolIdentity(program, op)) continue;
         if (op.getOpcode() == PcodeOp.CALLOTHER || op.getOpcode() == PcodeOp.BRANCH
             || op.getOpcode() == PcodeOp.CBRANCH || op.getOpcode() == PcodeOp.BRANCHIND
             || op.getOpcode() == PcodeOp.CALL || op.getOpcode() == PcodeOp.CALLIND) return -1;

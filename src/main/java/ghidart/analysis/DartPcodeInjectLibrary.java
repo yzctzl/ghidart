@@ -47,6 +47,16 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
     if (type == InjectPayload.CALLOTHERFIXUP_TYPE && "dart_barrier_mask".equals(name)) {
       return new BarrierMask(source);
     }
+    if (type == InjectPayload.CALLOTHERFIXUP_TYPE
+        && ("dart_cframe_save_fp".equals(name) || "dart_cframe_save_lr".equals(name))) {
+      return new CFrameSave(source);
+    }
+    if (type == InjectPayload.CALLOTHERFIXUP_TYPE && "dart_cframe_align".equals(name)) {
+      return new CFrameAlign(source);
+    }
+    if (type == InjectPayload.CALLOTHERFIXUP_TYPE && "dart_cframe_restore".equals(name)) {
+      return new CFrameRestore(source);
+    }
     if (type == InjectPayload.CALLFIXUP_TYPE && FRAME_EFFECT.equals(name)) {
       long base = uniqueBase;
       uniqueBase += 32;
@@ -62,12 +72,16 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
 
   /** The decoder markers are identities for all machine-only consumers. */
   static boolean isPoolIdentity(Program program, PcodeOp op) {
-    if (op.getOpcode() != PcodeOp.CALLOTHER || op.getNumInputs() != 2 || op.getOutput() == null) {
+    if (op.getOpcode() != PcodeOp.CALLOTHER || op.getNumInputs() < 2 || op.getOutput() == null) {
       return false;
     }
     String name = program.getLanguage().getUserDefinedOpName((int) op.getInput(0).getOffset());
-    return ("dart_pool_value".equals(name) && op.getOutput().equals(op.getInput(1)))
-        || "dart_barrier_mask".equals(name);
+    return ("dart_pool_value".equals(name) && op.getNumInputs() == 2
+            && op.getOutput().equals(op.getInput(1)))
+        || ("dart_barrier_mask".equals(name) && op.getNumInputs() == 2)
+        || ("dart_cframe_align".equals(name) && op.getNumInputs() == 2)
+        || (("dart_cframe_save_fp".equals(name) || "dart_cframe_save_lr".equals(name)
+            || "dart_cframe_restore".equals(name)) && op.getNumInputs() == 3);
   }
 
   @Override
@@ -125,6 +139,54 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
       var constants = program.getAddressFactory().getConstantSpace();
       return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.INT_AND,
           new Varnode[] {input, new Varnode(constants.getAddress(0x3f), 4)}, output)};
+    }
+  }
+
+  private static final class CFrameSave extends ghidra.program.model.lang.InjectPayloadCallother {
+    CFrameSave(String source) { super(source); }
+
+    @Override
+    public PcodeOp[] getPcode(Program program, InjectContext context) {
+      var src = DartLeafCalls.isProvedEnter(program, context.baseAddr)
+          ? context.inputlist.get(0) : context.inputlist.get(1);
+      return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.COPY,
+          new Varnode[] {src}, context.output.getFirst())};
+    }
+  }
+
+  /** At a proved Dart EnterCFrame..LeaveCFrame transition, 16-byte stack alignment
+   * ({@code and sp, -0x10}) reserves at most 16 bytes below the saved FP/LR frame and
+   * is unconditionally discarded by {@code mov sp, fp} right after the C leaf call.
+   * Keeping it affine ({@code sp - 16}) prevents the decompiler from losing FP/SP
+   * tracking and erasing function parameters. Outside a proved bracket, emit the
+   * exact hardware bitwise AND.
+   */
+  private static final class CFrameAlign extends ghidra.program.model.lang.InjectPayloadCallother {
+    CFrameAlign(String source) { super(source); }
+
+    @Override
+    public PcodeOp[] getPcode(Program program, InjectContext context) {
+      var input = context.inputlist.getFirst();
+      var output = context.output.getFirst();
+      var constants = program.getAddressFactory().getConstantSpace();
+      if (DartLeafCalls.isProvedAlign(program, context.baseAddr)) {
+        return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.INT_SUB,
+            new Varnode[] {input, new Varnode(constants.getAddress(16), 8)}, output)};
+      }
+      return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.INT_AND,
+          new Varnode[] {input, new Varnode(constants.getAddress(0xfffffffffffffff0L), 8)}, output)};
+    }
+  }
+
+  private static final class CFrameRestore extends ghidra.program.model.lang.InjectPayloadCallother {
+    CFrameRestore(String source) { super(source); }
+
+    @Override
+    public PcodeOp[] getPcode(Program program, InjectContext context) {
+      var src = DartLeafCalls.isProvedLeave(program, context.baseAddr)
+          ? context.inputlist.get(1) : context.inputlist.get(0);
+      return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.COPY,
+          new Varnode[] {src}, context.output.getFirst())};
     }
   }
 

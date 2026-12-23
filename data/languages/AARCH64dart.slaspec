@@ -76,6 +76,52 @@ is b_3031=0b11 & b_2429=0b111100 & b_2223=0b01 & b_21=0 & b_10=1 & Rt_FPR64 & ad
  zext_zd(Zt);
 }
 
+# Dart EnterCFrame..LeaveCFrame saves FP (and LR) on the stack before switching
+# VMSP to an aligned C stack. When the caller frame is addrTied (e.g. generic
+# [FP + count*4 + 0x10]), Ghidra guards the saved FP slot with INDIRECT across
+# the C leaf call, losing FP and erasing function parameters. Outside a proved
+# C-frame bracket, these userops evaluate exact original hardware semantics.
+define register offset=0x10000 size=8 [ CFRAME_FP CFRAME_LR ];
+define pcodeop dart_cframe_save_fp;
+define pcodeop dart_cframe_save_lr;
+define pcodeop dart_cframe_align;
+define pcodeop dart_cframe_restore;
+
+:mov Rd_GPR64, RegShift64Log
+is ImmS_ImmR_TestSet=1 & b_31=1 & b_2430=0b0101010 & b_21=0 & Rm=15 & b_1015=0
+ & b_0509=0b11111 & Rd=29 & RegShift64Log & Rd_GPR64
+{
+ CFRAME_FP = dart_cframe_save_fp(Rd_GPR64, CFRAME_FP);
+ CFRAME_LR = dart_cframe_save_lr(x30, CFRAME_LR);
+ tmp_1:8 = RegShift64Log;
+ Rd_GPR64 = tmp_1;
+}
+
+:and Rd_GPR64xsp, Rn_GPR64, DecodeWMask64
+is ImmS_ImmR_TestSet=1 & sf=1 & opc=0 & b_2428=0x12 & b_2323=0 & n=1 & ImmR=60 & ImmS=59
+ & aa_Xn=15 & aa_Xd=15 & DecodeWMask64 & Rn_GPR64 & Rd_GPR64xsp
+{
+ Rd_GPR64xsp = dart_cframe_align(Rn_GPR64);
+}
+
+:ldp Rt_GPR64, Rt2_GPR64, addrPairIndexed
+is ImmS_ImmR_TestSet=1 & b_3031=0b10 & b_2529=0b10100 & b_24=0 & b_23=1 & b_22=1
+ & aa_imm7=2 & Rt2=30 & aa_Xn=15 & Rt=29 & Rt2_GPR64 & addrPairIndexed & Rt_GPR64
+{
+ local addrval1:8 = *addrPairIndexed;
+ local addrval2:8 = *(addrPairIndexed + 8);
+ Rt_GPR64 = dart_cframe_restore(addrval1, CFRAME_FP);
+ Rt2_GPR64 = dart_cframe_restore(addrval2, CFRAME_LR);
+}
+
+:ldr Rt_GPR64, addrIndexed
+is Rt=29 & ImmS_ImmR_TestSet=1 & size.ldstr=3 & b_2729=7 & v=0 & b_2425=0 & b_23=0
+ & b_2222=1 & b_2121=0 & b_1220=8 & opc.indexmode=1 & aa_Xn=15 & addrIndexed & Rt_GPR64
+{
+ Rt_GPR64 = *addrIndexed;
+ Rt_GPR64 = dart_cframe_restore(Rt_GPR64, CFRAME_FP);
+}
+
 # A decompiler-only observation of a caller slot written by a proved VM helper.
 # The machine decoder does not emit this operation. No heap layout is implied.
 define pcodeop dart_frame_slot_after_call;

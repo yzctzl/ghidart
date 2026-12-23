@@ -782,6 +782,9 @@ final class DartRuntimeCalls {
     try {
       for (Instruction instruction : setup) {
         for (PcodeOp op : instruction.getPcode()) {
+          if (DartPcodeInjectLibrary.isPoolIdentity(program, op)) {
+            continue;
+          }
           if (op.getOpcode() == PcodeOp.CALLOTHER || op.getOpcode() == PcodeOp.LOAD) {
             return false;
           }
@@ -871,10 +874,15 @@ final class DartRuntimeCalls {
     if (instruction == null) {
       return false;
     }
-    PcodeOp[] ops = instruction.getPcode();
-    return ops.length == 1 && ops[0].getOpcode() == PcodeOp.COPY
-        && register(program, to).equals(ops[0].getOutput())
-        && register(program, from).equals(ops[0].getInput(0));
+    PcodeOp copy = null;
+    for (var op : instruction.getPcode()) {
+      if (DartPcodeInjectLibrary.isPoolIdentity(program, op)) continue;
+      if (copy != null) return false;
+      copy = op;
+    }
+    return copy != null && copy.getOpcode() == PcodeOp.COPY
+        && register(program, to).equals(copy.getOutput())
+        && register(program, from).equals(copy.getInput(0));
   }
 
   private static Varnode register(Program program, String name) {

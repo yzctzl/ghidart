@@ -44,5 +44,36 @@ define pcodeop dart_barrier_mask;
  resultflags(Reg32);
 }
 
+# Dart EnterCFrame..LeaveCFrame saves RBP on the stack before aligning RSP to
+# 16 bytes for a C-ABI leaf call. Outside a proved C-frame bracket, these
+# userops evaluate exact original hardware semantics.
+define register offset=0x4000 size=8 [ CFRAME_FP ];
+define pcodeop dart_cframe_save_fp;
+define pcodeop dart_cframe_align;
+define pcodeop dart_cframe_restore;
+
+:MOV Rmr64,Reg64 is longMode=1 & lockprefx=0 & vexMode=0 & opsize=2 & rexRprefix=0 & rexBprefix=0
+ & byte=0x89; mod=3 & reg_opcode=4 & r_m=5 & Rmr64 & Reg64
+{
+ CFRAME_FP = dart_cframe_save_fp(Rmr64, CFRAME_FP);
+ Rmr64 = Reg64;
+}
+
+:AND Rmr64,usimm8_64 is longMode=1 & lockprefx=0 & vexMode=0 & opsize=2 & rexBprefix=0
+ & byte=0x83; mod=3 & r_m=4 & Rmr64 & reg_opcode=4; usimm8_64 & imm8=0xf0
+{
+ logicalflags();
+ Rmr64 = dart_cframe_align(Rmr64);
+ resultflags(Rmr64);
+}
+
+:POP Rmr64 is longMode=1 & lockprefx=0 & vexMode=0 & opsize!=0 & rexBprefix=0
+ & row=5 & page=1 & r_m=5 & Rmr64
+{
+ local val:8 = 0;
+ pop88(val);
+ Rmr64 = dart_cframe_restore(val, CFRAME_FP);
+}
+
 # A decompiler-only observation of a caller slot written by a proved VM helper.
 define pcodeop dart_frame_slot_after_call;

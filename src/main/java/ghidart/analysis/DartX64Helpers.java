@@ -121,7 +121,11 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
       var owner = program.getFunctionManager().getFunctionContaining(call.getAddress());
       var tail = owner == null ? null : suspendReturn(program, owner);
       if (tail != null) return tail;
-      return stackCheckAt(caller, call);
+      var guard = stackCheckAt(caller, call);
+      if (guard != null) return guard;
+    }
+    if (call.getFlowType().isComputed()) {
+      return DartLeafCalls.recognize(program, caller, call);
     }
     return null;
   }

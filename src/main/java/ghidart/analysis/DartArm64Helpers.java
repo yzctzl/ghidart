@@ -98,6 +98,7 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
     if (contract == null && call.getFlowType().isComputed()) {
       var owner = program.getFunctionManager().getFunctionContaining(call.getAddress());
       contract = owner == null ? null : suspendReturn(program, owner);
+      if (contract == null) contract = DartLeafCalls.recognize(program, caller, call);
       if (contract == null) contract = unlinkedIndex(program, caller, call);
     }
     return contract;
@@ -1244,6 +1245,9 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
     int accesses = 0;
     long offset = push ? expected : 0;
     for (var op : instruction.getPcode()) {
+      if (DartPcodeInjectLibrary.isPoolIdentity(program, op)) {
+        continue;
+      }
       if (op.getOpcode() == PcodeOp.STORE || op.getOpcode() == PcodeOp.LOAD) {
         if (accesses >= registers.size() || push != (op.getOpcode() == PcodeOp.STORE)
             || !Long.valueOf(offset).equals(values.get(op.getInput(1)))) {

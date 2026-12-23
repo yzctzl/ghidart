@@ -228,8 +228,6 @@ final class DartDispatchCalls {
     return inputs;
   }
 
-  private enum RegState { DEFINED, ABSENT, UNKNOWN }
-
   // When a polymorphic GDT dispatch cannot be narrowed to a finite target set,
   // Ghidra's untyped CALLIND heuristic drops x1/RDI whenever [recv - 1] read
   // the receiver directly, and can pick up dead registers after ABI holes.
@@ -251,9 +249,9 @@ final class DartDispatchCalls {
     for (int i = 1; i < abi.cpuPositional().size(); i++) {
       var reg = program.getRegister(abi.cpuPositional().get(i));
       if (reg == null) return null;
-      var state = preparedArg(call, reg.getBaseRegister());
-      if (state == RegState.UNKNOWN) return null;
-      if (state == RegState.ABSENT) break;
+      var state = DartRegisterLiveness.preparedArg(program, caller, call, reg.getBaseRegister());
+      if (state == DartRegisterLiveness.State.UNKNOWN) return null;
+      if (state == DartRegisterLiveness.State.ABSENT) break;
       cpuCount++;
       argTypes.add(Undefined.getUndefinedDataType(8));
       argNames.add("arg" + cpuCount);
@@ -262,9 +260,9 @@ final class DartDispatchCalls {
     for (var name : abi.fpPositional()) {
       var reg = program.getRegister(name);
       if (reg == null) return null;
-      var state = preparedArg(call, reg.getBaseRegister());
-      if (state == RegState.UNKNOWN) return null;
-      if (state == RegState.ABSENT) break;
+      var state = DartRegisterLiveness.preparedArg(program, caller, call, reg.getBaseRegister());
+      if (state == DartRegisterLiveness.State.UNKNOWN) return null;
+      if (state == DartRegisterLiveness.State.ABSENT) break;
       fpCount++;
       argTypes.add(DoubleDataType.dataType);
       argNames.add("fpArg" + fpCount);
@@ -354,124 +352,6 @@ final class DartDispatchCalls {
       }
       if (!fpLive) return false;
       cur = cur.getNext();
-    }
-    return false;
-  }
-
-  // All-paths backwards liveness for a non-receiver positional register:
-  // DEFINED iff every non-cyclic path reaching `call` writes `targetBase`
-  // without subsequently reading it (or hitting a killing call or entry).
-  private RegState preparedArg(Instruction call, Register targetBase) {
-    var preds = predecessors(call);
-    if (preds == null) return RegState.UNKNOWN;
-    if (preds.isEmpty()) return RegState.ABSENT;
-    var memo = new HashMap<Address, RegState>();
-    var visiting = new HashSet<Address>();
-    int[] budget = {256};
-    boolean sawDefined = false;
-    for (var pred : preds) {
-      var state = walkBack(pred, targetBase, visiting, memo, budget);
-      if (state == RegState.UNKNOWN || state == RegState.ABSENT) return state;
-      sawDefined = true;
-    }
-    return sawDefined ? RegState.DEFINED : RegState.ABSENT;
-  }
-
-  private RegState walkBack(Instruction start, Register targetBase,
-      Set<Address> visiting, Map<Address, RegState> memo, int[] budget) {
-    var startAddr = start.getAddress();
-    var cached = memo.get(startAddr);
-    if (cached != null) return cached;
-    if (visiting.contains(startAddr)) return null; // Back-edge cycle; ignore unless all paths cycle.
-    if (--budget[0] < 0) return RegState.UNKNOWN;
-    visiting.add(startAddr);
-    try {
-      var cur = start;
-      while (cur != null) {
-        if (--budget[0] < 0) return RegState.UNKNOWN;
-        if (cur.getFlowType().isCall()) {
-          if (!callPreserves(cur, targetBase)) {
-            memo.put(startAddr, RegState.ABSENT);
-            return RegState.ABSENT;
-          }
-        } else {
-          // Check writes before reads: an instruction reads inputs before writing outputs.
-          for (var out : cur.getResultObjects()) {
-            if (out instanceof Register r && r.getBaseRegister().equals(targetBase)) {
-              memo.put(startAddr, RegState.DEFINED);
-              return RegState.DEFINED;
-            }
-          }
-          for (var in : cur.getInputObjects()) {
-            if (in instanceof Register r && r.getBaseRegister().equals(targetBase)) {
-              memo.put(startAddr, RegState.ABSENT);
-              return RegState.ABSENT;
-            }
-          }
-        }
-        var preds = predecessors(cur);
-        if (preds == null) return RegState.UNKNOWN;
-        if (preds.isEmpty()) {
-          memo.put(startAddr, RegState.ABSENT);
-          return RegState.ABSENT;
-        }
-        if (preds.size() == 1 && !visiting.contains(preds.get(0).getAddress())
-            && !memo.containsKey(preds.get(0).getAddress())) {
-          cur = preds.get(0);
-          continue;
-        }
-        boolean sawDefined = false;
-        for (var pred : preds) {
-          var state = walkBack(pred, targetBase, visiting, memo, budget);
-          if (state == null) continue; // Cycle edge
-          if (state == RegState.UNKNOWN || state == RegState.ABSENT) {
-            memo.put(startAddr, state);
-            return state;
-          }
-          sawDefined = true;
-        }
-        var res = sawDefined ? RegState.DEFINED : RegState.ABSENT;
-        memo.put(startAddr, res);
-        return res;
-      }
-      return RegState.ABSENT;
-    } finally {
-      visiting.remove(startAddr);
-    }
-  }
-
-  private List<Instruction> predecessors(Instruction at) {
-    if (at.getAddress().equals(caller.getEntryPoint())) return List.of();
-    var result = new ArrayList<Instruction>();
-    var prev = at.getPrevious();
-    if (prev != null && caller.getBody().contains(prev.getAddress())
-        && prev.getFlowType().hasFallthrough() && at.getAddress().equals(prev.getFallThrough())) {
-      result.add(prev);
-    }
-    for (var ref : program.getReferenceManager().getReferencesTo(at.getAddress())) {
-      if (!ref.getReferenceType().isFlow() || ref.getReferenceType().isCall()) continue;
-      var src = program.getListing().getInstructionAt(ref.getFromAddress());
-      if (src == null || !caller.getBody().contains(src.getAddress())) return null;
-      if (!result.contains(src)) result.add(src);
-    }
-    return result;
-  }
-
-  private boolean callPreserves(Instruction call, Register targetBase) {
-    String ccName = null;
-    var sig = DartRuntimeCalls.callSignature(program, caller, call.getAddress());
-    if (sig != null) {
-      ccName = sig.getCallingConventionName();
-    } else if (!call.getFlowType().isComputed() && call.getFlows().length == 1) {
-      var target = program.getFunctionManager().getFunctionAt(call.getFlows()[0]);
-      if (target != null) ccName = target.getCallingConventionName();
-    }
-    if (ccName == null) return false;
-    var model = program.getCompilerSpec().getCallingConvention(ccName);
-    if (model == null) return false;
-    for (var vn : model.getUnaffectedList()) {
-      var reg = program.getRegister(vn.getAddress(), vn.getSize());
-      if (reg != null && reg.getBaseRegister().equals(targetBase)) return true;
     }
     return false;
   }

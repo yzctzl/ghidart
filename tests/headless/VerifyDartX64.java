@@ -51,7 +51,7 @@ public class VerifyDartX64 extends GhidraScript {
     require(pair.isCompoundStorage() && pair.getVarnodes()[0].getAddress().equals(p.getRegister("RDX").getAddress())
         && pair.getVarnodes()[1].getAddress().equals(p.getRegister("RAX").getAddress()), "Record result " + pair);
     require(slots[9].isStackStorage() && slots[9].getStackOffset() == 8, "stack return address");
-    var block = p.getMemory().createInitializedBlock("managed", toAddr(0x1000), 0x1400, (byte) 0, monitor, false);
+    var block = p.getMemory().createInitializedBlock("managed", toAddr(0x1000), 0x1800, (byte) 0, monitor, false);
     block.setExecute(true);
 
     // Unaligned frame; load [PP+0x17] then return. The slot is at 0x18.
@@ -139,6 +139,7 @@ public class VerifyDartX64 extends GhidraScript {
         "DartValueAnalyzer did not preserve DartThread typing: " + guardC);
     helperRoles();
     autoStubPrototypes();
+    leafCalls();
     namespaceMigration();
     verifyStackDispatch();
     verifyUnresolvedRegisterDispatch();
@@ -579,6 +580,76 @@ public class VerifyDartX64 extends GhidraScript {
     require(!autoC.contains("extraout_") && autoC.contains("THR->stack_overflow_stub")
         && autoC.contains("allocate_mint_without_fpu_regs_stub()"),
         "Auto-Analysis must eliminate extraout_ across stack_overflow_stub and AllocateMint: " + autoC);
+  }
+
+  private void leafCalls() throws Exception {
+    var p = currentProgram;
+    // Generic addrTied function calling CallLeafRuntime (double -> double) with THR->vm_tag:
+    // 0x2400: 55 48 89 e5             PUSH RBP; MOV RBP, RSP
+    // 0x2404: 49 8b 42 17             MOV RAX, [R10 + 0x17]
+    // 0x2408: 48 8b 5c 45 10          MOV RBX, [RBP + RAX*2 + 0x10]
+    // 0x240d: f2 48 0f 2a c7          CVTSI2SD XMM0, RDI
+    // 0x2412: 55 48 89 e5 48 83 e4 f0 PUSH RBP; MOV RBP, RSP; AND RSP, -0x10
+    // 0x241a: 49 8b 86 30 07 00 00    MOV RAX, [R14 + 0x730]
+    // 0x2421: 49 89 86 b8 06 00 00    MOV [R14 + 0x6b8], RAX
+    // 0x2428: ff d0                   CALL RAX
+    // 0x242a: 49 c7 86 b8 06 00 00 08 00 00 00 MOV qword ptr [R14 + 0x6b8], 8
+    // 0x2435: 48 89 ec 5d             MOV RSP, RBP; POP RBP
+    // 0x2439: f2 48 0f 2c c0          CVTTSD2SI RAX, XMM0
+    // 0x243e: 48 01 d8 c9 c3          ADD RAX, RBX; LEAVE; RET
+    var leafDouble = discover(0x2400,
+        "554889e5498b4217488b5c4510f2480f2ac7554889e54883e4f0"
+        + "498b8630070000498986b8060000ffd049c786b806000008000000"
+        + "4889ec5df2480f2cc04801d8c9c3");
+    // Negative counterexample: dynamic alloca + AND RSP, -0x10 outside a C-leaf bracket.
+    // 0x2480: 55 48 89 e5 48 29 cc 48 83 e4 f0 48 89 e0 c9 c3
+    var dynamicAlign = discover(0x2480, "554889e54829cc4883e4f04889e0c9c3");
+
+    require(ghidart.analysis.DartLeafCalls.isProvedEnter(p, toAddr(0x2413))
+        && ghidart.analysis.DartLeafCalls.isProvedAlign(p, toAddr(0x2416))
+        && ghidart.analysis.DartLeafCalls.isProvedLeave(p, toAddr(0x2438)),
+        "x64 CallLeafRuntime EnterCFrame/Align/LeaveCFrame must be proved");
+    require(!ghidart.analysis.DartLeafCalls.isProvedAlign(p, toAddr(0x2487)),
+        "x64 dynamic SUB RSP,RCX; AND RSP,-0x10 must NOT be proved as C-leaf alignment");
+
+    var set = new AddressSet();
+    set.add(leafDouble.getBody());
+    set.add(dynamicAlign.getBody());
+    ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(p, set, monitor);
+    require(Long.valueOf(0x6b8L).equals(ghidart.analysis.DartThreadAnalyzer.provedThreadOffset(p, "vm_tag")),
+        "x64 C-leaf call must prove THR->vm_tag offset");
+
+    var log = new MessageLog();
+    var abi = new DartAbiAnalyzer();
+    var entries = new AddressSet(leafDouble.getEntryPoint());
+    for (int pass = 0; pass < 2; pass++) {
+      require(abi.added(p, entries, monitor, log), log.toString());
+      var sig = overrideSignature(0x2428);
+      require(sig != null && "__dart_leaf_c".equals(sig.getCallingConventionName())
+          && sig.getArguments().length == 1
+          && sig.getArguments()[0].getDataType() instanceof DoubleDataType
+          && sig.getReturnType() instanceof DoubleDataType,
+          "x64 double leaf contract mismatch: " + sig);
+    }
+
+    String dblC = decompile(leafDouble);
+    require(dblC.contains("param_1") && dblC.contains("param_2")
+        && !dblC.contains("unaff_RBP") && !dblC.contains("auStack"),
+        "x64 addrTied leaf caller lost parameters or leaked CFrame corruption:\n" + dblC);
+    String alignC = decompile(dynamicAlign);
+    require(alignC.contains("0xfffffffffffffff0") || alignC.contains("-0x10"),
+        "x64 standalone alignment lost bitwise mask:\n" + alignC);
+
+    // Preserve USER_DEFINED override across reanalysis.
+    var manual = new ghidra.program.model.data.FunctionDefinitionDataType(
+        "manual_leaf", p.getDataTypeManager());
+    manual.setReturnType(ghidra.program.model.data.IntegerDataType.dataType);
+    HighFunctionDBUtil.writeOverride(leafDouble, toAddr(0x2428), manual);
+    require(abi.added(p, entries, monitor, log), log.toString());
+    var preserved = overrideSignature(0x2428);
+    require(preserved != null && preserved.getArguments().length == 0
+        && preserved.getReturnType().getLength() == 4,
+        "x64 manual leaf override replaced during reanalysis");
   }
 
   private void namespaceMigration() throws Exception {

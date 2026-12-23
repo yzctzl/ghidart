@@ -94,6 +94,40 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
         managedCall('__dart_call_suspend_value', ['RAX'])
         managedCall('__dart_call_suspend_typed', ['RAX', 'RDX'])
         managedCall('__dart_call_suspend_return', [], [16, 8])
+        // Inline C-ABI leaf runtime / FFI calls (SysV and Win64).
+        def x64Leaf = { name, cpuInputs, fpCount, savedRegs, killedRegs ->
+            def model = x64.appendNode('prototype', [name: name, extrapop: 8, stackshift: 8,
+                strategy: 'register'])
+            def inp = model.appendNode('input')
+            (0..<fpCount).each { i ->
+                inp.appendNode('pentry', [minsize: 1, maxsize: 16, storage: 'float'])
+                    .appendNode('register', [name: 'XMM' + i])
+            }
+            cpuInputs.each { r ->
+                inp.appendNode('pentry', [minsize: 1, maxsize: 8])
+                    .appendNode('register', [name: r])
+            }
+            inp.appendNode('pentry', [minsize: 1, maxsize: 500, align: 8])
+                .appendNode('addr', [offset: 8, space: 'stack'])
+            def out = model.appendNode('output')
+            out.appendNode('pentry', [minsize: 1, maxsize: 8, storage: 'float'])
+                .appendNode('register', [name: 'XMM0_Qa'])
+            out.appendNode('pentry', [minsize: 1, maxsize: 8])
+                .appendNode('register', [name: 'RAX'])
+            def saved = model.appendNode('unaffected')
+            savedRegs.each { r -> saved.appendNode('register', [name: r]) }
+            def killed = model.appendNode('killedbycall')
+            killedRegs.each { r -> killed.appendNode('register', [name: r]) }
+        }
+        x64Leaf('__dart_leaf_c', ['RDI', 'RSI', 'RDX', 'RCX', 'R8', 'R9'], 8,
+            ['RSP', 'RBP', 'RBX', 'R12', 'R13', 'THR', 'PP', 'CFRAME_FP'],
+            ['RAX', 'RCX', 'RDX', 'RSI', 'RDI', 'R8', 'R9', 'R10', 'R11']
+                + (0..15).collect { 'XMM' + it })
+        x64Leaf('__dart_leaf_c_win64', ['RCX', 'RDX', 'R8', 'R9'], 4,
+            ['RSP', 'RBP', 'RBX', 'RDI', 'RSI', 'R12', 'R13', 'THR', 'PP', 'CFRAME_FP']
+                + (6..15).collect { 'XMM' + it },
+            ['RAX', 'RCX', 'RDX', 'R8', 'R9', 'R10', 'R11']
+                + (0..5).collect { 'XMM' + it })
         // ArgumentsDescriptor counts stack words separately. The normal model
         // would consume every unused CPU register before reaching those words.
         def callLayouts = { spec, firstHidden, descriptor ->
@@ -161,6 +195,33 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
             }
             arm.append(model)
         }
+        // Inline C-ABI leaf runtime / FFI calls (AAPCS64).
+        // x15 is Ghidra's managed stackpointer; LeaveCFrame restores x15 from FP/saved-SP.
+        def armLeaf = arm.appendNode('prototype', [name: '__dart_arm64_leaf_c',
+            extrapop: 0, stackshift: 0, strategy: 'register'])
+        def armLeafIn = armLeaf.appendNode('input')
+        (0..7).each { i ->
+            armLeafIn.appendNode('pentry', [minsize: 1, maxsize: 16, storage: 'float'])
+                .appendNode('register', [name: 'q' + i])
+        }
+        (0..7).each { i ->
+            armLeafIn.appendNode('pentry', [minsize: 1, maxsize: 8, extension: 'zero'])
+                .appendNode('register', [name: 'x' + i])
+        }
+        armLeafIn.appendNode('pentry', [minsize: 1, maxsize: 500, align: 8])
+            .appendNode('addr', [offset: 0, space: 'stack'])
+        def armLeafOut = armLeaf.appendNode('output')
+        armLeafOut.appendNode('pentry', [minsize: 1, maxsize: 8, storage: 'float'])
+            .appendNode('register', [name: 'd0'])
+        armLeafOut.appendNode('pentry', [minsize: 1, maxsize: 8, extension: 'zero'])
+            .appendNode('register', [name: 'x0'])
+        def armLeafSaved = armLeaf.appendNode('unaffected')
+        (['x15', 'sp', 'CFRAME_FP', 'CFRAME_LR'] + (19..29).collect { 'x' + it } + (8..15).collect { 'd' + it })
+            .each { r -> armLeafSaved.appendNode('register', [name: r]) }
+        def armLeafKilled = armLeaf.appendNode('killedbycall')
+        ((0..14).collect { 'x' + it } + ['x16', 'x17', 'x18', 'x30']
+            + (0..7).collect { 'q' + it } + (16..31).collect { 'q' + it })
+            .each { r -> armLeafKilled.appendNode('register', [name: r]) }
         def current = arm.clone()
         callLayouts(current, 'x0', 'x4')
         write('AARCH64dart-managed', current)

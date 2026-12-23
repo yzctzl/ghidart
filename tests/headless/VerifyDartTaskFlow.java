@@ -55,6 +55,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
       verifyFallback();
       verifySuspendCalls();
       verifyThrowExit();
+      verifyTails();
       verifyPair();
       var target = fn(0x1800, "real_target", "mov x0,x1", "ret");
       target.setReturn(ghidra.program.model.data.Undefined8DataType.dataType,
@@ -230,6 +231,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
                   new ghidra.program.model.listing.VariableStorage(p, p.getRegister("x0"))),
           "user return changed");
       verifyArguments(root);
+      verifyClosure(root);
       verifyStackDispatch();
       println("DART_TASK_FLOW_PASS: dispatch, unknown/clobbered rejection, field readers/writers, "
               + "query, warnings, rerun/revocation");
@@ -353,6 +355,28 @@ public class VerifyDartTaskFlow extends GhidraScript {
     require(!hasSignature(0x3a88), "overrode a real pair with a word");
   }
 
+  private void verifyClosure(Address root) throws Exception {
+    // Reuse the immutable descriptor fixture with two positional stack words.
+    var facts = p.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    var list = root.add(24);
+    facts.add(list, "{\"serialized\":{\"cid\":42,\"references\":[4,5,6,6,6,4]}}");
+    var valid = fn(0x3200, "callback", "stp x1,x2,[x15]", "mov x0,x2", "ldr x4,[x27,#16]",
+        "ldur x2,[x0,#55]", "blr x2", "ret");
+    var wrong = fn(0x3240, "other_callback", "stp x1,x2,[x15]", "mov x0,x3", "ldr x4,[x27,#16]",
+        "ldur x2,[x0,#55]", "blr x2", "ret");
+    for (var f : java.util.List.of(valid, wrong))
+      DartObjectGraph.link(p, f.getEntryPoint().add(8), root.add(16), RefType.READ);
+    var abi = new ghidart.analysis.DartAbiAnalyzer();
+    var entries = new AddressSet(valid.getEntryPoint());
+    entries.add(wrong.getEntryPoint());
+    var log = new MessageLog();
+    require(abi.added(p, entries, monitor, log), log.toString());
+    require(hasSignature(0x3210) && !hasSignature(0x3250), "closure source mismatch");
+    facts.remove(list);
+    require(abi.added(p, entries, monitor, log), log.toString());
+    require(!hasSignature(0x3210), "closure survived descriptor removal");
+  }
+
   private boolean hasSignature(long site) {
     for (var symbol : p.getSymbolTable().getSymbols(a(site)))
       if (ghidra.program.model.pcode.HighFunctionDBUtil.readOverride(symbol) != null) return true;
@@ -457,6 +481,36 @@ public class VerifyDartTaskFlow extends GhidraScript {
         "user signature replaced by pair contract: " + pinned.getPrototypeString(false, true)
             + " sig=" + pinned.getSignatureSource() + " store="
             + pinned.getReturn().getVariableStorage() + " word=" + wordResult);
+  }
+
+  private void verifyTails() throws Exception {
+    var target = fn(0x3100, "tail_word", "add x0,x1,#7", "ret");
+    var word = ghidra.program.model.data.Undefined8DataType.dataType;
+    target.addParameter(new ghidra.program.model.listing.ParameterImpl("value", word, p),
+        SourceType.USER_DEFINED);
+    target.setReturnType(word, SourceType.USER_DEFINED);
+    var direct = fn(0x3140, "direct_tail", "mov x1,x2", "b 0x3100");
+    var indirect = fn(0x3180, "unknown_tail", "br x3");
+    p.getListing().getInstructionAt(a(0x3180)).setFlowOverride(
+        ghidra.program.model.listing.FlowOverride.CALL_RETURN);
+    var local = fn(0x31c0, "internal", "b 0x31c8", "nop", "mov x0,x1", "ret");
+    var entries = new AddressSet();
+    for (var f : java.util.List.of(direct, indirect, local)) entries.add(f.getEntryPoint());
+    var log = new MessageLog();
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, entries, monitor, log), log.toString());
+    require(!direct.hasNoReturn() && !indirect.hasNoReturn() && !local.hasNoReturn()
+        && local.getBody().contains(a(0x31c8)) && !direct.getBody().contains(target.getEntryPoint()),
+        "tail transfer changed ownership or implied no-return");
+    var dc = new ghidra.app.decompiler.DecompInterface();
+    try {
+      require(dc.openProgram(p), dc.getLastMessage());
+      var code = dc.decompileFunction(direct, 20, monitor).getDecompiledFunction().getC();
+      require((code.contains("tail_word(param_1)") || code.contains("return param_1 + 7;"))
+          && !code.contains("return;") && direct.getReturn().getVariableStorage().equals(DartTarget.wordResult(p)),
+          "Lost ARM64 tail arguments or result: " + code);
+    } finally {
+      dc.dispose();
+    }
   }
 
   private void verifyThrowExit() throws Exception {

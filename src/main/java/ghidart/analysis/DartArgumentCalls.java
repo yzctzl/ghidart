@@ -51,7 +51,12 @@ final class DartArgumentCalls {
 
   DartThreadCalls.Contract recognize(Function caller, Instruction call) {
     if (facts == null || !DartAbiAnalyzer.automatic(caller)) return null;
-    if (call.getFlowType().isComputed()) return stackDispatch(caller, call);
+    if (call.getFlowType().isComputed()) {
+      var load = previous(caller, call);
+      if (load == null) return null;
+      var closure = closure(caller, call, load);
+      return closure != null ? closure : stackDispatch(caller, call, load);
+    }
     if (call.getFlows().length != 1) return null;
     var target = program.getFunctionManager().getFunctionAt(call.getFlows()[0]);
     if (target == null || target.isExternal() || target.hasNoReturn()
@@ -180,13 +185,39 @@ final class DartArgumentCalls {
     return false;
   }
 
+  // ClosureCallInstr::EmitNativeCode (il_arm64.cc, il_x64.cc). The cached
+  // entry moves between SDKs. Require a tagged field of the closure register
+  // and the same value as positional argument zero on the outgoing stack.
+  private Layout closure(Function caller, Instruction call, Instruction load) {
+    boolean arm = DartTarget.of(program) == DartTarget.ARM64;
+    if (!(arm ? "ldur" : "MOV").equals(load.getMnemonicString())
+        || !java.util.Objects.equals(call.getRegister(0), load.getRegister(0))
+        || !program.getRegister(arm ? "x2" : "RCX").equals(load.getRegister(0))) return null;
+    var base = program.getRegister(arm ? "x0" : "RAX");
+    var mem = load.getOpObjects(1);
+    if (mem.length != 2 || !base.equals(mem[0]) || !(mem[1] instanceof Scalar field)
+        || field.getSignedValue() < 0 || (field.getSignedValue() + 1) % 8 != 0) return null;
+    var descriptor = previous(caller, load);
+    if (descriptor == null || !args.equals(descriptor.getRegister(0))
+        || !(arm ? "ldr" : "MOV").equals(descriptor.getMnemonicString())) return null;
+    var desc = DartArguments.read(facts, descriptor.getAddress());
+    if (desc == null || desc.stackReceiverSlot() < 0) return null;
+    if (!stores(caller, descriptor, desc.stack().size(), null, base, desc.stackReceiverSlot())) return null;
+    return stackLayout(desc, "closure");
+  }
+
+  private static Layout stackLayout(DartArguments desc, String receiver) {
+    var names = new ArrayList<>(desc.stack());
+    names.set(desc.stackReceiverSlot(), receiver);
+    names.add(0, "descriptor");
+    return new Layout("__dart_args_0", names);
+  }
+
   // Follow the actual index of a GDT load. The post-call test checks the
   // boolean bit (pointer_tagging.h: word_size_log2 + 1), not a method name.
-  private Layout stackDispatch(Function caller, Instruction call) {
+  private Layout stackDispatch(Function caller, Instruction call, Instruction load) {
     var test = call.getNext();
     if (test == null || !test.getAddress().equals(call.getFallThrough())) return null;
-    var load = previous(caller, call);
-    if (load == null) return null;
     if (program.getCompilerSpec().getCallingConvention("__dart_stack_args") == null) return null;
     int bits = facts.classIdBits();
     if (bits != 16 && bits != 20) return null;
@@ -220,13 +251,10 @@ final class DartArgumentCalls {
     if (descriptor != null && args.equals(descriptor.getRegister(0))
         && List.of("ldr", "MOV").contains(descriptor.getMnemonicString())) {
       var desc = DartArguments.read(facts, descriptor.getAddress());
-      if (desc == null || desc.genericReceiverSlot() < 0) return null;
-      int receiverSlot = desc.genericReceiverSlot();
+      if (desc == null || !desc.hasTypeVector() || desc.stackReceiverSlot() < 0) return null;
+      int receiverSlot = desc.stackReceiverSlot();
       if (!stackReceiver(caller, load, index, bits, desc.stack().size(), receiverSlot)) return null;
-      var names = new ArrayList<>(desc.stack());
-      names.set(receiverSlot, "receiver");
-      names.add(0, "descriptor");
-      return new Layout("__dart_args_0", names);
+      return stackLayout(desc, "receiver");
     }
     if (!booleanTest || !stackReceiver(caller, load, index, bits, 2, 1)) return null;
     return new Layout("__dart_stack_args", List.of("argument", "receiver"));
@@ -310,8 +338,13 @@ final class DartArgumentCalls {
       for (var out : at.getResultObjects()) {
         if (!(out instanceof Register reg)) continue;
         if (reg.getBaseRegister().equals(sp)) return false;
-        if (receiver != null && reg.getBaseRegister().equals(receiver)
-            && (sawHeader != slots.get(receiverSlot) || readsHeader && slots.get(receiverSlot))) return false;
+        if (receiver == null || !reg.getBaseRegister().equals(receiver)) continue;
+        if (sawHeader == slots.get(receiverSlot) && !(readsHeader && slots.get(receiverSlot))) continue;
+        // A closure can be copied into x0/RAX after its stack slot was written.
+        if (header != null || !receiver.equals(at.getRegister(0))
+            || !List.of("mov", "MOV").contains(at.getMnemonicString())
+            || at.getRegister(1) == null || at.getRegister(1).getMinimumByteSize() != 8) return false;
+        receiver = at.getRegister(1);
       }
       sawHeader |= readsHeader;
       int dest = switch (at.getMnemonicString()) {

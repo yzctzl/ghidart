@@ -613,6 +613,10 @@ public final class DartAbiAnalyzer {
           var storage = model.getStorageLocations(program,
               new ghidra.program.model.data.DataType[] {override.getReturnType()}, true, false)[0];
           result = new ParameterImpl(Parameter.RETURN_NAME, override.getReturnType(), storage, program);
+        } else if (instruction.getFlowType().isComputed()) {
+          if (!contracts.forwardsWord(function, instruction)) return null;
+          result = new ParameterImpl(Parameter.RETURN_NAME, Undefined8DataType.dataType,
+              contracts.word, program);
         } else {
           Address[] targets = instruction.getFlows();
           Function callee = targets.length == 1
@@ -732,6 +736,34 @@ public final class DartAbiAnalyzer {
       var signature = DartRuntimeCalls.callSignature(program, caller, at);
       return signature != null && DartThreadCalls.blocksResult(program, caller, at, signature)
           ? signature : null;
+    }
+
+    // An input override alone proves no return. Require independent use:
+    // a direct caller passes the untouched word on as its first CPU argument.
+    // resultBefore already excludes overwritten registers and conflicting exits.
+    boolean forwardsWord(Function wrapper, Instruction call) throws CancelledException {
+      var signature = DartRuntimeCalls.callSignature(program, wrapper, call.getAddress());
+      if (signature == null || DartThreadCalls.blocksResult(program, wrapper, call.getAddress(), signature)
+          || !"__dart_args_0".equals(signature.getCallingConventionName())) return false;
+      var first = program.getRegister(DartTarget.of(program).abi().receiver());
+      var refs = program.getReferenceManager();
+      for (var ref : refs.getReferencesTo(wrapper.getEntryPoint())) {
+        monitor.checkCancelled();
+        if (!ref.getReferenceType().isCall()) continue;
+        var site = program.getListing().getInstructionAt(ref.getFromAddress());
+        if (site == null || site.getFlowType().isComputed() || site.getFallThrough() == null) continue;
+        var move = program.getListing().getInstructionAt(site.getFallThrough());
+        if (move == null || refs.hasReferencesTo(move.getAddress())) continue;
+        var dest = copyDestination(move, word.getFirstVarnode());
+        if (dest == null || !dest.getAddress().equals(first.getAddress()) || dest.getSize() != 8) continue;
+        var next = move.getNext();
+        var owner = program.getFunctionManager().getFunctionContaining(site.getAddress());
+        if (owner != null && next != null && next.getAddress().equals(move.getFallThrough())
+            && owner.getBody().contains(move.getAddress()) && owner.getBody().contains(next.getAddress())
+            && next.getFlowType().isCall() && !next.getFlowType().isComputed()
+            && !refs.hasReferencesTo(next.getAddress())) return true;
+      }
+      return false;
     }
 
     boolean noReturn(Function caller, Instruction call) {

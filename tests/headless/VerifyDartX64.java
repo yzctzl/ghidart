@@ -142,7 +142,29 @@ public class VerifyDartX64 extends GhidraScript {
     namespaceMigration();
     verifyStackDispatch();
     verifyPair();
+    verifyTails();
     println("X64_PASS managed ABI, bounded CFG, PP literals, stack checks and SDK helper roles");
+  }
+
+  private void verifyTails() throws Exception {
+    var p = currentProgram;
+    var target = synthetic(0x1b00, "tail_word", "488d4707c3"); // lea rax,[rdi+7]; ret
+    var word = Undefined8DataType.dataType;
+    target.addParameter(new ghidra.program.model.listing.ParameterImpl("value", word, p),
+        SourceType.USER_DEFINED);
+    target.setReturnType(word, SourceType.USER_DEFINED);
+    var direct = synthetic(0x1b40, "direct_tail", "4889f7ebbb"); // mov rdi,rsi; jmp tail_word
+    var indirect = synthetic(0x1b80, "unknown_tail", "ffe0"); // jmp rax
+    var log = new MessageLog();
+    var entries = new AddressSet(direct.getEntryPoint());
+    entries.add(indirect.getEntryPoint());
+    require(new DartAbiAnalyzer().added(p, entries, monitor, log), log.toString());
+    var code = decompile(direct);
+    require(!direct.hasNoReturn() && !indirect.hasNoReturn()
+        && !direct.getBody().contains(target.getEntryPoint())
+        && (code.contains("tail_word(param_1)") || code.contains("return param_1 + 7;")) && !code.contains("return;")
+        && direct.getReturn().getVariableStorage().equals(DartTarget.wordResult(p)),
+        "Lost x64 tail arguments or result: " + code);
   }
 
   private void verifyPair() throws Exception {

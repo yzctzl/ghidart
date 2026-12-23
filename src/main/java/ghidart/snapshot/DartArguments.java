@@ -7,7 +7,7 @@ import java.util.List;
 
 /** dart_entry.h ArgumentsDescriptor. Logical positions exclude the optional
  * type vector. Named entries are sorted by name, not by stack position. */
-public record DartArguments(int registers, List<String> stack, int genericReceiverSlot) {
+public record DartArguments(int registers, List<String> stack, int stackReceiverSlot, boolean hasTypeVector) {
   // Both managed cspecs reserve 500 bytes for outgoing stack parameters.
   private static final int STACK_WORDS = 500 / Long.BYTES;
   private static final int HEADER = 4;
@@ -86,7 +86,7 @@ public record DartArguments(int registers, List<String> stack, int genericReceiv
     }
     // The receiver is positional argument zero at a dispatch site. Compute
     // its location from the descriptor, never from user-supplied names.
-    int receiver = types > 0 && positional > 0 ? size.intValue() - 1 : -1;
-    return new DartArguments(registers, List.copyOf(stack), receiver);
+    int receiver = registers == 0 && positional > 0 ? size.intValue() - 1 : -1;
+    return new DartArguments(registers, List.copyOf(stack), receiver, types > 0);
   }
 }

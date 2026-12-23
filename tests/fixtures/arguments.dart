@@ -66,8 +66,21 @@ bool usesResult<T, U>(Lookup lookup, Object data, Object other) =>
 Object forward<T, U>(Lookup lookup, Object data, Object other) =>
     lookup.apply<T, U>(data, other);
 
+@pragma('vm:never-inline')
+Object viaClosure(Object Function(Object) callback, Object data) =>
+    callback(data);
+
+@pragma('vm:never-inline')
+void discard(Object Function(Object) callback, Object data) {
+  callback(data);
+}
+
 void main(List<String> args) {
   abiProbe(args.length > 1 ? A() : B(), args.first, args.length, double.parse(args.first));
+  Object callback(Object data) => '$data:${args.length}';
+  final fn = args.isEmpty ? callback : (Object data) => data;
+  print(viaClosure(fn, args));
+  discard(fn, args);
   final lookup = args.isEmpty ? Left() : Right();
   print(usesResult<String, int>(lookup, args, args.length));
   print(usesResult<int, bool>(lookup, args.length, args.isEmpty));

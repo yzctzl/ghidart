@@ -155,6 +155,10 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 [DartArgumentCalls](../src/main/java/ghidart/analysis/DartArgumentCalls.java) 再核对调用者写入的栈槽和被调函数入口实际读取的寄存器。参数总数减去栈上参数数量，只能算出用了多少个寄存器。浮点数可能通过另一组寄存器传递，所以仅凭调用前给 x1 赋过值，无法认定 x1 是实参。入口直接读取 x1 时，即使调用者原样传递了这个值，也能保留它。两边吻合时，才在这个调用点告诉 Ghidra 哪些值会被读取。这样反编译器不会把准备实参的栈写入当成无用赋值删掉。有些函数会先分支判断可选参数，再读取寄存器。这时要等 Ghidra 完成 Parameter ID，核对寄存器参数总数、各个输入位置、描述符和返回位置。全部吻合后，才能把漏掉的栈参数补到调用点。两组寄存器里各自的顺序还在，原来在源码里怎么穿插却未必能确定。另一次调用可以省略某个命名参数，所以不能把这组输入写成整个函数的固定原型。原生伪代码按物理位置显示实参，Dart 面板里的输入名称用来对照各个值。对于部分通过分发表调用、紧随布尔测试的双栈参数形式，即使还不知道会执行哪个方法，也能从提取类 ID 的对象和栈写入确认接收者。如果只能确定用哪个对象的类 ID 查表，可以在调用目标的来源中查看 dispatch receiver。此时仍保留间接调用。插件写入的参数签名只描述输入。分析返回对象时，仍会独立检查候选目标的返回值。用户编辑过的签名则会受到保护。
 
+如果伪代码里的回调只有一个常量数组参数，先看 [arguments.dart](../tests/fixtures/arguments.dart) 中的 `viaClosure`。这个数组是参数描述符。真正传给回调的数据和闭包对象都在栈上。SDK 的 `ClosureCallInstr` 从闭包对象读取入口地址，所以 `DartArgumentCalls.closure` 会核对取入口的对象和写入第一个位置参数的对象是否相同。两者一致且所有栈槽都有写入时，Ghidra 才能把这些值连到间接调用上。
+
+`discard` 也调用了同一个回调，却丢弃了结果。怎样区分它们？先从包装函数的正常出口往回看，检查返回寄存器有没有被覆盖。再看谁调用了这个包装函数。`ReturnContracts.forwardsWord` 识别一种常见用法，调用者把返回的整字值直接放进下一次调用的第一个参数寄存器。只有参数描述符时，仍然无法判断返回值。
+
 检查返回值时，要区分正常返回和调用抛错 Stub 后的终止路径。Ghidra 在后者也可能生成一条不带返回值的 `RETURN`。如果调用约定或目标函数能确认该调用不会返回，`ReturnContracts` 就只合并其余正常出口。否则，单个异常分支就可能让整个序列化函数看起来返回 `void`。
 
 看 [dispatch.dart](../tests/fixtures/dispatch.dart) 里的 `localNested`，第二个参数从函数入口一直留在 RSI 中。x64 的栈检查慢路径也有一次间接调用。如果把它当作普通函数，反编译器就会认为 RSI 可能被改写，后面调用 `fetch` 时便找不到原来的参数。[DartX64Helpers](../src/main/java/ghidart/analysis/DartX64Helpers.java) 检查 RSP 和 THR 槽位的比较、进入慢路径的条件，以及返回后是否跳回原来的继续执行点。只有这条路径成立，才会为这个调用点应用 `__dart_stack_check`。至于 `fetch` 实际读的是 SIL 的一个字节，两个实现都必须给出一致的物理位置，才能让 [DartDispatchCalls](../src/main/java/ghidart/analysis/DartDispatchCalls.java) 把这个参数交还给反编译器。

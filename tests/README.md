@@ -90,8 +90,11 @@ one passes `unit` on the stack. Counting the descriptor, the native calls
 must have six and five inputs. The final call uses a runtime receiver.
 The test checks which object selects the method without assuming its class.
 For generic dispatch, `forward` and `usesResult` must pass the descriptor, two
-values, the receiver and one type vector. Only `usesResult` tests consumption
-of the result. The descriptor alone cannot prove a return type.
+values, the receiver and one type vector. `forward` and `viaClosure` must
+return the actual indirect call output in High P-code. `discard` invokes
+the same closure but overwrites its result. Recompile the fixture if any
+of those functions are missing. The integration suite also checks a
+mismatched closure, descriptor removal and direct ARM64/x64 tail jumps.
 
 ### Floating-point results
 

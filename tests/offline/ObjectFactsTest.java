@@ -49,9 +49,9 @@ public final class ObjectFactsTest {
     require(mixed.registers() == 3 && mixed.stack().equals(List.of("b", "a")),
         "named arguments must follow physical stack order");
     var generic = DartArguments.decode(List.of(2L, 2L, 2L, 2L));
-    require(generic.genericReceiverSlot() == 1, "receiver immediately below the type vector");
-    require(DartArguments.decode(List.of(0L, 2L, 2L, 1L, "typeArguments", 1L))
-        .genericReceiverSlot() == -1, "a named argument is not a type vector");
+    require(generic.hasTypeVector() && generic.stackReceiverSlot() == 1, "receiver immediately below the type vector");
+    var named = DartArguments.decode(List.of(0L, 2L, 2L, 1L, "typeArguments", 1L));
+    require(!named.hasTypeVector() && named.stackReceiverSlot() == 1, "a named argument is not a type vector");
     require(generic.stack().equals(List.of("arg1", "arg0", "typeArguments")),
         "type vector occupies one word");
     require(DartArguments.decode(List.of(0L, 2L, 2L, 0L, "a", 1L, "b", 1L)) == null,

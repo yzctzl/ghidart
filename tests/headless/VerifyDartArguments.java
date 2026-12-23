@@ -4,6 +4,8 @@ import ghidra.app.script.GhidraScript;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.listing.Function;
+import ghidra.program.model.pcode.HighFunction;
+import ghidra.program.model.pcode.PcodeOp;
 import java.util.HashMap;
 import java.util.Set;
 
@@ -13,7 +15,8 @@ public class VerifyDartArguments extends GhidraScript {
   protected void run() throws Exception {
     var selected = new AddressSet();
     var functions = new HashMap<String, Function>();
-    var names = Set.of("abiProbe", "abiNamed", "abiMix", "abiWide", "abiGen", "forward", "usesResult");
+    var names = Set.of("abiProbe", "abiNamed", "abiMix", "abiWide", "abiGen",
+        "forward", "usesResult", "viaClosure", "discard");
     for (var f : currentProgram.getFunctionManager().getFunctions(true)) {
       if (!names.contains(f.getName())) continue;
       selected.add(f.getEntryPoint());
@@ -60,8 +63,21 @@ public class VerifyDartArguments extends GhidraScript {
           if (!inputs.stream().map(DartValueAnalyzer.CallInput::argumentName).toList().equals(
               java.util.List.of("descriptor", "arg2", "arg1", "receiver", "typeArguments"))
               || inputs.stream().map(DartValueAnalyzer.CallInput::site).distinct().count() != 1
-              || body.contains("extraout_") || name.equals("usesResult") && body.contains("return;"))
+              || body.contains("extraout_") || body.contains("return;")
+              || name.equals("forward") && !returnsIndirect(generic.getHighFunction(), 5))
             throw new AssertionError("Lost generic dispatch: " + inputs + body);
+        }
+        for (var name : Set.of("viaClosure", "discard")) {
+          var f = functions.get(name);
+          var inputs = DartValueAnalyzer.callInputs(currentProgram, f).stream()
+              .map(DartValueAnalyzer.CallInput::argumentName).filter(java.util.Objects::nonNull).toList();
+          var closure = dc.decompileFunction(f, 30, monitor);
+          if (!closure.decompileCompleted()) throw new AssertionError(closure.getErrorMessage());
+          var code = closure.getDecompiledFunction().getC();
+          if (!inputs.equals(java.util.List.of("descriptor", "arg1", "closure"))
+              || code.contains("extraout_")
+              || returnsIndirect(closure.getHighFunction(), 3) != name.equals("viaClosure"))
+            throw new AssertionError("Closure flow: " + inputs + code);
         }
         var result = dc.decompileFunction(caller, 30, monitor);
         if (!result.decompileCompleted()) throw new AssertionError(result.getErrorMessage());
@@ -74,5 +90,19 @@ public class VerifyDartArguments extends GhidraScript {
       }
     }
     println("ARGUMENTS_PASS " + caller.getEntryPoint());
+  }
+
+  // A non-void prototype alone does not prove that the right value survived.
+  private boolean returnsIndirect(HighFunction high, int arity) {
+    for (var it = high.getPcodeOps(); it.hasNext();) {
+      var ret = it.next();
+      if (ret.getOpcode() != PcodeOp.RETURN || ret.getNumInputs() != 2) continue;
+      var op = ret.getInput(1).getDef();
+      while (op != null && (op.getOpcode() == PcodeOp.COPY || op.getOpcode() == PcodeOp.CAST))
+        op = op.getInput(0).getDef();
+      if (op != null && op.getOpcode() == PcodeOp.CALLIND && op.getNumInputs() == arity + 1)
+        return true;
+    }
+    return false;
   }
 }

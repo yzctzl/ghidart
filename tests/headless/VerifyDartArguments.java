@@ -13,7 +13,7 @@ public class VerifyDartArguments extends GhidraScript {
   protected void run() throws Exception {
     var selected = new AddressSet();
     var functions = new HashMap<String, Function>();
-    var names = Set.of("abiProbe", "abiNamed", "abiMix", "abiWide", "abiGen");
+    var names = Set.of("abiProbe", "abiNamed", "abiMix", "abiWide", "abiGen", "forward", "usesResult");
     for (var f : currentProgram.getFunctionManager().getFunctions(true)) {
       if (!names.contains(f.getName())) continue;
       selected.add(f.getEntryPoint());
@@ -45,6 +45,24 @@ public class VerifyDartArguments extends GhidraScript {
       var dc = new DecompInterface();
       try {
         dc.openProgram(currentProgram);
+        for (var name : Set.of("forward", "usesResult")) {
+          var forward = functions.get(name);
+          var generic = dc.decompileFunction(forward, 30, monitor);
+          if (!generic.decompileCompleted()) throw new AssertionError(generic.getErrorMessage());
+          var body = generic.getDecompiledFunction().getC();
+          var thr = currentProgram.getRegister("THR");
+          var source = thr.equals(currentProgram.getRegister("x26")) ? "x26" : "R14";
+          if (!body.contains("->type_args_len_smi") || !body.contains("->stack_words_smi")
+              || !body.contains("DartThread_in_" + source + " THR;") || !body.contains("THR->stack_limit"))
+            throw new AssertionError("Missing ABI inputs: " + body);
+          var inputs = DartValueAnalyzer.callInputs(currentProgram, forward).stream()
+              .filter(c -> c.argumentName() != null).toList();
+          if (!inputs.stream().map(DartValueAnalyzer.CallInput::argumentName).toList().equals(
+              java.util.List.of("descriptor", "arg2", "arg1", "receiver", "typeArguments"))
+              || inputs.stream().map(DartValueAnalyzer.CallInput::site).distinct().count() != 1
+              || body.contains("extraout_") || name.equals("usesResult") && body.contains("return;"))
+            throw new AssertionError("Lost generic dispatch: " + inputs + body);
+        }
         var result = dc.decompileFunction(caller, 30, monitor);
         if (!result.decompileCompleted()) throw new AssertionError(result.getErrorMessage());
         var code = result.getDecompiledFunction().getC();

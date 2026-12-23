@@ -18,6 +18,8 @@ import ghidra.program.model.data.ParameterDefinitionImpl;
 import ghidra.program.model.data.PointerDataType;
 import ghidra.program.model.data.Structure;
 import ghidra.program.model.data.StructureDataType;
+import ghidra.program.model.data.TypeDef;
+import ghidra.program.model.data.TypedefDataType;
 import ghidra.program.model.data.Undefined8DataType;
 import ghidra.program.model.data.UnsignedIntegerDataType;
 import ghidra.program.model.data.UnsignedLongLongDataType;
@@ -682,7 +684,17 @@ public final class DartThreadAnalyzer {
     if (!(type instanceof Structure struct) || struct.getNumDefinedComponents() == 0) {
       return null;
     }
-    return new PointerDataType(struct, dtm);
+    // A typed register local otherwise looks like an uninitialized C local.
+    // Keep THR out of the explicit parameter list and show its physical source.
+    var pointer = new PointerDataType(struct, dtm);
+    for (var alias : program.getRegister("THR").getAliases()) {
+      var name = "DartThread_in_" + alias;
+      var old = dtm.getDataType(DART_CATEGORY, name);
+      if (old != null) return old instanceof TypeDef def
+          && def.getDataType().isEquivalent(pointer) ? old : pointer;
+      return new TypedefDataType(DART_CATEGORY, name, pointer, dtm);
+    }
+    return pointer;
   }
 
   /** Return dart_dispatch_fn** for typing ARM64 GDT and x64 THR->dispatch_table. */
@@ -708,6 +720,14 @@ public final class DartThreadAnalyzer {
     try {
       var storage = new VariableStorage(program, register);
       for (var existing : function.getAllVariables()) {
+        // Older databases already have a plain DartThread* local at entry.
+        if (type instanceof TypeDef alias && !(existing instanceof ghidra.program.model.listing.Parameter)
+            && existing.getSource() == SourceType.ANALYSIS && existing.getFirstUseOffset() == 0
+            && existing.getVariableStorage().equals(storage) && existing.getName().equals(register.getName())
+            && existing.getDataType().isEquivalent(alias.getDataType())) {
+          existing.setDataType(type, SourceType.ANALYSIS);
+          return null;
+        }
         if (existing.getVariableStorage().equals(storage)
             || existing.getName().equals(register.getName())) return null;
       }

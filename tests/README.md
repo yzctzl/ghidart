@@ -89,6 +89,9 @@ Both calls to `abiMix` use two double registers and two CPU registers. Only
 one passes `unit` on the stack. Counting the descriptor, the native calls
 must have six and five inputs. The final call uses a runtime receiver.
 The test checks which object selects the method without assuming its class.
+For generic dispatch, `forward` and `usesResult` must pass the descriptor, two
+values, the receiver and one type vector. Only `usesResult` tests consumption
+of the result. The descriptor alone cannot prove a return type.
 
 ### Floating-point results
 

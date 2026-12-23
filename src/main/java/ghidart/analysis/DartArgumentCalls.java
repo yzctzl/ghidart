@@ -61,7 +61,7 @@ final class DartArgumentCalls {
         || !List.of("ldr", "MOV").contains(load.getMnemonicString())) return null;
     var desc = DartArguments.read(facts, load.getAddress());
     if (desc == null || DartFunctionAnalyzer.incomplete(target)) return null;
-    if (!stores(caller, load, desc.stack().size(), null, null)) return null;
+    if (!stores(caller, load, desc.stack().size(), null, null, -1)) return null;
     var layout = wordLayout(target, desc);
     if (layout == null && !desc.stack().isEmpty()) {
       pending.add(new Pending(caller, call, target, desc));
@@ -191,11 +191,12 @@ final class DartArgumentCalls {
     int bits = facts.classIdBits();
     if (bits != 16 && bits != 20) return null;
     Register index;
+    boolean booleanTest;
     switch (DartTarget.of(program)) {
       case ARM64 -> {
-        if (!List.of("tbz", "tbnz").contains(test.getMnemonicString())
-            || !program.getRegister("w0").equals(test.getRegister(0)) || !immediate(test, 1, 4)
-            || !"ldr".equals(load.getMnemonicString()) || load.getRegister(0) == null
+        booleanTest = List.of("tbz", "tbnz").contains(test.getMnemonicString())
+            && program.getRegister("w0").equals(test.getRegister(0)) && immediate(test, 1, 4);
+        if (!"ldr".equals(load.getMnemonicString()) || load.getRegister(0) == null
             || !load.getRegister(0).equals(call.getRegister(0))) return null;
         var mem = load.getOpObjects(1);
         if (mem.length != 3 || !program.getRegister("GDT").equals(mem[0])
@@ -204,21 +205,37 @@ final class DartArgumentCalls {
         index = reg;
       }
       case X64 -> {
-        if (dispatchOffset < 0 || !"TEST".equals(test.getMnemonicString())
-            || !program.getRegister("AL").equals(test.getRegister(0)) || !immediate(test, 1, 16)
-            || !"dispatch_table".equals(DartX64Helpers.proveThreadRole(load, dispatchOffset))) return null;
+        booleanTest = "TEST".equals(test.getMnemonicString())
+            && program.getRegister("AL").equals(test.getRegister(0)) && immediate(test, 1, 16);
+        if (dispatchOffset < 0 || !"dispatch_table".equals(DartX64Helpers.proveThreadRole(load, dispatchOffset))) return null;
         index = (Register) call.getOpObjects(0)[1];
         if (index.equals(load.getRegister(0))) return null;
       }
       default -> throw new AssertionError();
     }
-    if (!pair(caller, load, index, bits)) return null;
+    // EmitDispatchTableCall loads ARGS before indexing GDT. For a generic
+    // all-stack call the type vector occupies one word above the receiver,
+    // independent of the number of types it contains (dart_entry.h).
+    var descriptor = definition(caller, load, args);
+    if (descriptor != null && args.equals(descriptor.getRegister(0))
+        && List.of("ldr", "MOV").contains(descriptor.getMnemonicString())) {
+      var desc = DartArguments.read(facts, descriptor.getAddress());
+      if (desc == null || desc.genericReceiverSlot() < 0) return null;
+      int receiverSlot = desc.genericReceiverSlot();
+      if (!stackReceiver(caller, load, index, bits, desc.stack().size(), receiverSlot)) return null;
+      var names = new ArrayList<>(desc.stack());
+      names.set(receiverSlot, "receiver");
+      names.add(0, "descriptor");
+      return new Layout("__dart_args_0", names);
+    }
+    if (!booleanTest || !stackReceiver(caller, load, index, bits, 2, 1)) return null;
     return new Layout("__dart_stack_args", List.of("argument", "receiver"));
   }
 
   // Track reaching definitions, so independent work can move across either
   // store. Both uses of the receiver must see the same register value.
-  private boolean pair(Function caller, Instruction load, Register index, int bits) {
+  private boolean stackReceiver(Function caller, Instruction load, Register index, int bits,
+      int words, int receiverSlot) {
     boolean arm = DartTarget.of(program) == DartTarget.ARM64;
     var at = load;
     if (arm) {
@@ -236,6 +253,11 @@ final class DartArgumentCalls {
       index = at.getRegister(1);
     }
     var shift = definition(caller, at, index);
+    // The register allocator can copy the class ID to the dispatch ABI register.
+    if (shift != null && (arm ? "mov" : "MOV").equals(shift.getMnemonicString())
+        && shift.getRegister(1) != null && index.equals(shift.getRegister(0))) {
+      shift = definition(caller, shift, shift.getRegister(1));
+    }
     if (shift == null || !(arm ? "ubfx" : "SHR").equals(shift.getMnemonicString())
         || !immediate(shift, arm ? 2 : 1, Integer.SIZE - bits)) return false;
     if (arm) {
@@ -250,7 +272,7 @@ final class DartArgumentCalls {
     var mem = header.getOpObjects(1);
     if (mem.length != 2 || !(mem[0] instanceof Register receiver)
         || !(mem[1] instanceof Scalar offset) || offset.getSignedValue() != -1) return false;
-    return stores(caller, load, 2, header, receiver);
+    return stores(caller, load, words, header, receiver, receiverSlot);
   }
 
   private Instruction definition(Function caller, Instruction at, Register register) {
@@ -276,7 +298,8 @@ final class DartArgumentCalls {
   }
 
   // Inspect stores before the decompiler deletes unused outgoing slots.
-  private boolean stores(Function caller, Instruction at, int words, Instruction header, Register receiver) {
+  private boolean stores(Function caller, Instruction at, int words, Instruction header,
+      Register receiver, int receiverSlot) {
     if (words == 0) return true;
     var slots = new java.util.BitSet();
     boolean sawHeader = header == null;
@@ -288,7 +311,7 @@ final class DartArgumentCalls {
         if (!(out instanceof Register reg)) continue;
         if (reg.getBaseRegister().equals(sp)) return false;
         if (receiver != null && reg.getBaseRegister().equals(receiver)
-            && (sawHeader != slots.get(1) || readsHeader && slots.get(1))) return false;
+            && (sawHeader != slots.get(receiverSlot) || readsHeader && slots.get(receiverSlot))) return false;
       }
       sawHeader |= readsHeader;
       int dest = switch (at.getMnemonicString()) {
@@ -318,7 +341,7 @@ final class DartArgumentCalls {
             var reg = at.getRegister(dest == 0 ? 1 : j);
             int slot = (int) (offset / 8) + j;
             if (reg == null || reg.getMinimumByteSize() != 8 || slot >= words || slots.get(slot)) return false;
-            if (receiver != null && slot == 1 && !receiver.equals(reg)) return false;
+            if (receiver != null && slot == receiverSlot && !receiver.equals(reg)) return false;
             slots.set(slot);
           }
         }

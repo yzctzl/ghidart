@@ -2,7 +2,12 @@
 package ghidart.analysis;
 
 import com.google.gson.Gson;
+import ghidra.program.model.data.CategoryPath;
 import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.IntegerDataType;
+import ghidra.program.model.data.LongLongDataType;
+import ghidra.program.model.data.PointerTypedef;
+import ghidra.program.model.data.StructureDataType;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Parameter;
 import ghidra.program.model.pcode.HighFunction;
@@ -85,6 +90,12 @@ final class DartTypeContracts {
         apply(function, nativeParameter, ordinal, entry.getValue(), saved);
       }
     }
+    for (var parameter : function.getParameters()) {
+      if (!function.getProgram().getRegister("ARGS").equals(parameter.getRegister())) continue;
+      if (saved.stream().anyMatch(s -> s.ordinal() == parameter.getOrdinal())) continue;
+      var descriptor = descriptorType(function, high, parameter);
+      if (descriptor != null) apply(function, parameter, parameter.getOrdinal(), descriptor, saved);
+    }
     // Every reachable native RETURN must carry the same proved Class. A
     // declaration's logical return type alone does not establish physical ABI.
     DataType result = null;
@@ -117,6 +128,49 @@ final class DartTypeContracts {
       facts.add(function.getEntryPoint(), JSON.toJson(new State(source, saved.toArray(Saved[]::new))));
     }
     return saved.size();
+  }
+
+  // prologue_builder.cc reads both the type argument length and the stack
+  // size from the incoming ArgumentsDescriptor. A later reuse of ARGS or
+  // a lone array access does not establish the descriptor layout.
+  private static DataType descriptorType(Function function, HighFunction high, Parameter parameter) {
+    var inputs = high.getVarnodes(Long.BYTES, parameter.getRegister().getAddress());
+    while (inputs.hasNext()) {
+      var input = inputs.next();
+      if (!input.isInput() || !(input.getHigh() instanceof HighParam param)
+          || param.getSymbol().getCategoryIndex() != parameter.getOrdinal()) continue;
+      int width = 0;
+      boolean length = false, size = false;
+      for (var uses = input.getDescendants(); uses.hasNext();) {
+        var add = uses.next();
+        if (add.getOpcode() != PcodeOp.INT_ADD || !add.getInput(1).isConstant()) continue;
+        var load = add.getOutput().getLoneDescend();
+        if (load != null && load.getOpcode() == PcodeOp.CAST)
+          load = load.getOutput().getLoneDescend();
+        if (load == null || load.getOpcode() != PcodeOp.LOAD) continue;
+        int bytes = load.getOutput().getSize();
+        if (bytes != 4 && bytes != 8) continue;
+        // UntaggedArray: tags, type_arguments, length, then elements.
+        long offset = add.getInput(1).getOffset() + 1 - (8 + 2 * bytes);
+        if (offset != 0 && offset != 2 * bytes) continue;
+        if (width != 0 && width != bytes) return null;
+        width = bytes;
+        length |= offset == 0;
+        size |= offset == 2 * bytes;
+      }
+      if (!length || !size) continue;
+      var manager = function.getProgram().getDataTypeManager();
+      var layout = new StructureDataType(new CategoryPath("/Dart"),
+          "ArgumentsDescriptor" + width * 8, 8 + 2 * width, manager);
+      DataType smi = width == 4 ? IntegerDataType.dataType : LongLongDataType.dataType;
+      for (var name : new String[]{"type_args_len_smi", "count_smi", "stack_words_smi", "positional_count_smi"})
+        layout.add(smi, name, null);
+      var pointer = new PointerTypedef("Tagged_" + layout.getName(), layout, 8, manager, 1L);
+      var old = manager.getDataType(pointer.getCategoryPath(), pointer.getName());
+      if (old != null) return old.isEquivalent(pointer) ? old : null;
+      return manager.addDataType(pointer, null);
+    }
+    return null;
   }
 
   private static void apply(Function function, Parameter parameter, int ordinal, DataType type,

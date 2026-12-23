@@ -44,9 +44,33 @@ void abiProbe(Check c, String k, int n, double x) {
   print(c.accepts(k, note: "ok"));
 }
 
-void main(List<String> args) => abiProbe(
-  args.length > 1 ? A() : B(),
-  args.first,
-  args.length,
-  double.parse(args.first),
-);
+abstract class Lookup {
+  Object apply<T, U>(Object data, Object other);
+}
+
+class Left implements Lookup {
+  @pragma('vm:never-inline')
+  Object apply<T, U>(Object data, Object other) => '$T:$U:$data:$other';
+}
+
+class Right implements Lookup {
+  @pragma('vm:never-inline')
+  Object apply<T, U>(Object data, Object other) => '$other:$data:$U:$T';
+}
+
+@pragma('vm:never-inline')
+bool usesResult<T, U>(Lookup lookup, Object data, Object other) =>
+    identical(lookup.apply<T, U>(data, other), data);
+
+@pragma('vm:never-inline')
+Object forward<T, U>(Lookup lookup, Object data, Object other) =>
+    lookup.apply<T, U>(data, other);
+
+void main(List<String> args) {
+  abiProbe(args.length > 1 ? A() : B(), args.first, args.length, double.parse(args.first));
+  final lookup = args.isEmpty ? Left() : Right();
+  print(usesResult<String, int>(lookup, args, args.length));
+  print(usesResult<int, bool>(lookup, args.length, args.isEmpty));
+  print(forward<String, int>(lookup, args, args.length));
+  print(forward<int, bool>(lookup, args.length, args.isEmpty));
+}

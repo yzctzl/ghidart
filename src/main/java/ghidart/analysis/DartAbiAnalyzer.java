@@ -238,7 +238,6 @@ public final class DartAbiAnalyzer {
     // Resolve the output bank before validating descriptor overrides.
     int floating = recoverFloatingReturns(program, bottomUp, monitor, log);
     if (floating != 0) log.appendMsg(getName(), floating + " managed double returns recovered.");
-    arguments.completeLayouts(safeEntries, monitor, log);
 
     // Native liveness recovery can discard CALL results and invariant NULL_REG
     // values. Supplement only locally proved managed return contracts, after
@@ -273,6 +272,9 @@ public final class DartAbiAnalyzer {
       }
     }
     int restored = DartStubContracts.provedReturns(program, bottomUp, monitor);
+    // Complete deferred descriptor layouts after return contracts settle so
+    // callees whose word result came from ReturnContracts match the model.
+    arguments.completeLayouts(safeEntries, monitor, log);
     if (allocations != 0) {
       log.appendMsg(getName(), allocations + " L2-proved allocation return locations restored.");
     }
@@ -615,7 +617,10 @@ public final class DartAbiAnalyzer {
           result = new ParameterImpl(Parameter.RETURN_NAME, override.getReturnType(), storage, program);
         } else if (instruction.getFlowType().isComputed()) {
           if (!contracts.forwardsWord(function, instruction)) return null;
-          result = new ParameterImpl(Parameter.RETURN_NAME, Undefined8DataType.dataType,
+          // Lock the proved word return so F5 does not drop an untyped CALLIND
+          // result back to void when re-decompiling the function.
+          result = new ParameterImpl(Parameter.RETURN_NAME,
+              ghidra.program.model.data.UnsignedLongLongDataType.dataType,
               contracts.word, program);
         } else {
           Address[] targets = instruction.getFlows();
@@ -693,11 +698,13 @@ public final class DartAbiAnalyzer {
     private final java.util.List<VariableStorage> results;
     private final AddressSet scalar = new AddressSet();
     private final Varnode nullValue;
+    private final ghidart.snapshot.DartObjectFacts facts;
 
     ReturnContracts(Program program, int timeoutSeconds, TaskMonitor monitor) {
       this.program = program;
       this.timeoutSeconds = timeoutSeconds;
       this.monitor = monitor;
+      this.facts = ghidart.snapshot.DartObjectFacts.open(program);
       blocks = new BasicBlockModel(program);
       word = DartTarget.wordResult(program);
       var floating = DartTarget.resultStorage(program, DoubleDataType.dataType);
@@ -738,30 +745,104 @@ public final class DartAbiAnalyzer {
           ? signature : null;
     }
 
-    // An input override alone proves no return. Require independent use:
-    // a direct caller passes the untouched word on as its first CPU argument.
-    // resultBefore already excludes overwritten registers and conflicting exits.
+    // An indirect tail call alone proves no return (void functions with unused
+    // results can omit `mov x0, NULL`). Require either independent machine-level
+    // consumption of x0/RAX by a direct caller (up to bounded tail-forwarding),
+    // or — when no direct callers exist — L2 proof that every ClosureFunction
+    // owning this Code has a non-void FunctionType.
     boolean forwardsWord(Function wrapper, Instruction call) throws CancelledException {
       var signature = DartRuntimeCalls.callSignature(program, wrapper, call.getAddress());
-      if (signature == null || DartThreadCalls.blocksResult(program, wrapper, call.getAddress(), signature)
-          || !"__dart_args_0".equals(signature.getCallingConventionName())) return false;
-      var first = program.getRegister(DartTarget.of(program).abi().receiver());
-      var refs = program.getReferenceManager();
-      for (var ref : refs.getReferencesTo(wrapper.getEntryPoint())) {
+      if (signature != null && DartThreadCalls.blocksResult(program, wrapper, call.getAddress(), signature)) {
+        return false;
+      }
+      if (callerReadsWord(wrapper, 3, new HashSet<>())) return true;
+      return facts != null && !hasDirectCaller(wrapper)
+          && facts.isNonVoidClosureCode(wrapper.getEntryPoint());
+    }
+
+    private boolean hasDirectCaller(Function function) {
+      for (var ref : program.getReferenceManager().getReferencesTo(function.getEntryPoint())) {
+        if (!ref.getReferenceType().isCall()) continue;
+        var site = program.getListing().getInstructionAt(ref.getFromAddress());
+        if (site != null && site.getFlowType().isCall() && !site.getFlowType().isComputed()) return true;
+      }
+      return false;
+    }
+
+    private boolean callerReadsWord(Function callee, int depth, HashSet<Address> seen)
+        throws CancelledException {
+      if (depth <= 0 || !seen.add(callee.getEntryPoint())) return false;
+      var wordReg = word.getRegister();
+      var wordNode = word.getFirstVarnode();
+      for (var ref : program.getReferenceManager().getReferencesTo(callee.getEntryPoint())) {
         monitor.checkCancelled();
         if (!ref.getReferenceType().isCall()) continue;
         var site = program.getListing().getInstructionAt(ref.getFromAddress());
         if (site == null || site.getFlowType().isComputed() || site.getFallThrough() == null) continue;
-        var move = program.getListing().getInstructionAt(site.getFallThrough());
-        if (move == null || refs.hasReferencesTo(move.getAddress())) continue;
-        var dest = copyDestination(move, word.getFirstVarnode());
-        if (dest == null || !dest.getAddress().equals(first.getAddress()) || dest.getSize() != 8) continue;
-        var next = move.getNext();
         var owner = program.getFunctionManager().getFunctionContaining(site.getAddress());
-        if (owner != null && next != null && next.getAddress().equals(move.getFallThrough())
-            && owner.getBody().contains(move.getAddress()) && owner.getBody().contains(next.getAddress())
-            && next.getFlowType().isCall() && !next.getFlowType().isComputed()
-            && !refs.hasReferencesTo(next.getAddress())) return true;
+        if (owner == null) continue;
+        if (readsWordAfterCall(owner, site.getFallThrough(), wordReg, wordNode, depth, seen)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    private boolean readsWordAfterCall(Function owner, Address start,
+        ghidra.program.model.lang.Register wordReg, Varnode wordNode, int depth,
+        HashSet<Address> seen) throws CancelledException {
+      var visited = new HashSet<Address>();
+      Address cursor = start;
+      for (int step = 0; step < 16 && cursor != null && visited.add(cursor); step++) {
+        monitor.checkCancelled();
+        if (!owner.getBody().contains(cursor)) return false;
+        var ins = program.getListing().getInstructionAt(cursor);
+        if (ins == null) return false;
+        if (isZeroingIdiom(ins, wordReg)) return false;
+        boolean returns = false;
+        boolean kills = false;
+        for (var op : ins.getPcode()) {
+          if (op.getOpcode() == PcodeOp.RETURN) {
+            returns = true;
+            continue;
+          }
+          for (var input : op.getInputs()) {
+            if (input.isRegister() && input.intersects(wordNode)) return true;
+          }
+          var out = op.getOutput();
+          if (out != null && out.isRegister() && out.intersects(wordNode)) {
+            kills = true;
+            break;
+          }
+        }
+        if (kills) return false;
+        if (returns) return callerReadsWord(owner, depth - 1, seen);
+        var flow = ins.getFlowType();
+        if (flow.isCall()) return false;
+        if (flow.isFallthrough()) {
+          cursor = ins.getFallThrough();
+        } else if (flow.isJump() && !flow.isConditional() && ins.getFlows().length == 1) {
+          cursor = ins.getFlows()[0];
+        } else {
+          return false;
+        }
+      }
+      return false;
+    }
+
+    private static boolean isZeroingIdiom(Instruction ins, ghidra.program.model.lang.Register wordReg) {
+      if (wordReg == null) return false;
+      String m = ins.getMnemonicString();
+      if (("XOR".equals(m) || "SUB".equals(m)) && ins.getNumOperands() == 2) {
+        var r0 = ins.getRegister(0);
+        return r0 != null && r0.equals(ins.getRegister(1))
+            && r0.getBaseRegister().equals(wordReg);
+      }
+      if (("eor".equals(m) || "sub".equals(m)) && ins.getNumOperands() == 3) {
+        var r0 = ins.getRegister(0);
+        var r1 = ins.getRegister(1);
+        return r0 != null && r1 != null && r1.equals(ins.getRegister(2))
+            && r0.getBaseRegister().equals(wordReg) && r1.getBaseRegister().equals(wordReg);
       }
       return false;
     }

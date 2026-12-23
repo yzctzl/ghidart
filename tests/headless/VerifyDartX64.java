@@ -51,7 +51,7 @@ public class VerifyDartX64 extends GhidraScript {
     require(pair.isCompoundStorage() && pair.getVarnodes()[0].getAddress().equals(p.getRegister("RDX").getAddress())
         && pair.getVarnodes()[1].getAddress().equals(p.getRegister("RAX").getAddress()), "Record result " + pair);
     require(slots[9].isStackStorage() && slots[9].getStackOffset() == 8, "stack return address");
-    var block = p.getMemory().createInitializedBlock("managed", toAddr(0x1000), 0x1000, (byte) 0, monitor, false);
+    var block = p.getMemory().createInitializedBlock("managed", toAddr(0x1000), 0x1400, (byte) 0, monitor, false);
     block.setExecute(true);
 
     // Unaligned frame; load [PP+0x17] then return. The slot is at 0x18.
@@ -226,6 +226,35 @@ public class VerifyDartX64 extends GhidraScript {
       require("__dart_stack_args".equals(overrideName(entry + 27)) == (i != 1),
           "dispatch receiver must match the class ID source: " + log);
     }
+    // 1-word stack GDT (get:length) and 2-word immediate-store stack GDT (no bool test).
+    var oneWord = discover(0x2000, "554889e54883ec108b4fffc1e90c48893c24498b4660ff54c820c9c3");
+    var twoImm = discover(0x2080, "554889e54883ec108b4fffc1e90c48897c240848c7042420000000498b4660ff14c8c9c3");
+    var extra = new AddressSet(oneWord.getEntryPoint());
+    extra.add(twoImm.getEntryPoint());
+    var log = new MessageLog();
+    require(new DartAbiAnalyzer().added(p, extra, monitor, log), log.toString());
+    require("__dart_stack_args".equals(overrideName(0x2016)), "expected 1-word x64 stack GDT: " + log);
+    require("__dart_stack_args".equals(overrideName(0x209f)), "expected 2-word imm x64 stack GDT: " + log);
+    // x64 Smi-guarded stack GDT where MOV ECX,0x3c sits between TEST DL,1 and JZ.
+    var smiGuard = discover(0x2100,
+        "554889e54883ec10f6c201b93c00000074068b4affc1e90c488954240848c7042400000000498b4660ff14c8c9c3");
+    // x64 callerReadsWord positive (MOV RBX, RAX) vs zeroing-idiom counterexample (XOR EAX, EAX).
+    var indUsed = discover(0x2180, "554889e5ffd0c9c3");
+    discover(0x21a0, "554889e5e8d7ffffff4889c3c9c3");
+    var indZero = discover(0x21c0, "554889e5ffd0c9c3");
+    discover(0x21e0, "554889e5e8d7ffffff31c0c9c3");
+    var more = new AddressSet(smiGuard.getEntryPoint());
+    more.add(indUsed.getEntryPoint());
+    more.add(indZero.getEntryPoint());
+    require(new DartAbiAnalyzer().added(p, more, monitor, log), log.toString());
+    require("__dart_stack_args".equals(overrideName(0x2129)),
+        "expected x64 Smi-guarded stack GDT: " + log);
+    require(indUsed.getReturn().getVariableStorage().equals(DartTarget.wordResult(p)),
+        "x64 caller-consumed indirect tail lost word: " + indUsed.getReturn().getVariableStorage());
+    require(indZero.getReturn().getVariableStorage().isVoidStorage()
+        || indZero.getReturn().getVariableStorage().isUnassignedStorage(),
+        "x64 XOR EAX,EAX zeroing idiom must not prove a word return: "
+            + indZero.getReturn().getVariableStorage());
   }
 
   private Function discover(long start, String hex) throws Exception {

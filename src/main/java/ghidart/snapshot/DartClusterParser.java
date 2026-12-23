@@ -234,12 +234,19 @@ public final class DartClusterParser {
     public final int numFixed;
     public final int numOptional;
     public final boolean hasImplicit;
+    public final int resultTypeRefId;
 
     public FuncTypeInfo(int refId, int numFixed, int numOptional, boolean hasImplicit) {
+      this(refId, numFixed, numOptional, hasImplicit, -1);
+    }
+
+    public FuncTypeInfo(int refId, int numFixed, int numOptional, boolean hasImplicit,
+        int resultTypeRefId) {
       this.refId = refId;
       this.numFixed = numFixed;
       this.numOptional = numOptional;
       this.hasImplicit = hasImplicit;
+      this.resultTypeRefId = resultTypeRefId;
     }
   }
 
@@ -2663,7 +2670,10 @@ public final class DartClusterParser {
           if (hasImplicit && numFixed > 0) {
             numFixed--;
           }
-          funcTypesOut.add(new FuncTypeInfo(ref, numFixed, numOptional, hasImplicit));
+          int resultTypeRef = profile.funcTypeResultRef >= 0
+              && profile.funcTypeResultRef < capturedRefs.length
+              ? capturedRefs[profile.funcTypeResultRef] : -1;
+          funcTypesOut.add(new FuncTypeInfo(ref, numFixed, numOptional, hasImplicit, resultTypeRef));
         } else if (spec.isField && si == 0) {
           fieldKindBits = s.readTagged32();
           capturedScalars[si] = fieldKindBits;

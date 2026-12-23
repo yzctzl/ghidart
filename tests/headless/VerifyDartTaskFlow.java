@@ -48,7 +48,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
     int tx = p.startTransaction("Task fixtures");
     try {
       p.getMemory()
-          .createInitializedBlock("code", a(0x1000), 0x3000, (byte) 0, monitor, false)
+          .createInitializedBlock("code", a(0x1000), 0x4000, (byte) 0, monitor, false)
           .setExecute(true);
       require(!ghidart.analysis.DartStartupAnalyzer.hasResults(p), "unexpected initial facts");
       verifyTarget();
@@ -233,6 +233,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
       verifyArguments(root);
       verifyClosure(root);
       verifyStackDispatch();
+      verifyTailIndirectReturns(root);
       println("DART_TASK_FLOW_PASS: dispatch, unknown/clobbered rejection, field readers/writers, "
               + "query, warnings, rerun/revocation");
     } finally {
@@ -269,6 +270,107 @@ public class VerifyDartTaskFlow extends GhidraScript {
       }
       require(found == 1 - i % 2, "dispatch receiver must match the class ID source in case " + i);
     }
+
+    // 1-word stack GDT call with a 32-bit mov+movk selector offset (e.g. get:length).
+    p.getOptions("ghidart.L2").setInt("isolate.cidBits", 20);
+    var oneWord = fn(0x4000, "stack_one_movk",
+        "ldur x0,[x1,#-1]", "ubfx x0,x0,#12,#20", "str x1,[x15]",
+        "mov x17,#0xa97", "movk x17,#1,LSL #16", "add x30,x0,x17",
+        "ldr x30,[x21,x30,LSL #3]", "blr x30", "ret");
+    // 2-word stack GDT call with xzr and no post-call boolean test (e.g. tail ==).
+    var twoWordXzr = fn(0x4040, "stack_two_xzr",
+        "ldur x0,[x2,#-1]", "ubfx x0,x0,#12,#20", "stp xzr,x2,[x15]",
+        "mov x30,x0", "ldr x30,[x21,x30,LSL #3]", "blr x30", "ret");
+    // Smi-guarded 2-word stack GDT call (mov x0,#0x3c; tbz w3,#0,join; ...).
+    var smiGuard = fn(0x4080, "stack_smi_guard",
+        "mov x0,#0x3c", "tbz w3,#0,0x4090", "ldur x0,[x3,#-1]", "ubfx x0,x0,#12,#20",
+        "stp xzr,x3,[x15]", "mov x30,x0", "ldr x30,[x21,x30,LSL #3]", "blr x30", "ret");
+    var log = new MessageLog();
+    var extra = new AddressSet();
+    extra.add(oneWord.getEntryPoint());
+    extra.add(twoWordXzr.getEntryPoint());
+    extra.add(smiGuard.getEntryPoint());
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, extra, monitor, log), log.toString());
+    require(overrideParamCount(0x401c, "__dart_stack_args") == 1, "expected 1-word mov+movk stack GDT");
+    require(overrideParamCount(0x4054, "__dart_stack_args") == 2, "expected 2-word xzr stack GDT");
+    require(overrideParamCount(0x409c, "__dart_stack_args") == 2, "expected 2-word Smi-guarded stack GDT");
+  }
+
+  private void verifyTailIndirectReturns(Address root) throws Exception {
+    var word = ghidart.target.DartTarget.wordResult(p);
+    // 1. Direct caller reads x0 after indirect tail-returning callee -> word return.
+    var indUsed = fn(0x4200, "ind_tail_used",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    fn(0x4240, "ind_tail_used_caller",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "bl 0x4200", "mov x2,x0",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // 2. Tail-forwarding chain (ind_chain_top -> ind_chain_mid -> ind_chain_leaf).
+    var indLeaf = fn(0x4280, "ind_chain_leaf",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    fn(0x42c0, "ind_chain_mid",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "bl 0x4280",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    fn(0x4300, "ind_chain_top",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "bl 0x42c0", "str x0,[x15]",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // 3. Counterexample: direct caller overwrites x0 without reading -> stays void.
+    var indDiscard = fn(0x4340, "ind_tail_discard",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    fn(0x4380, "ind_tail_discard_caller",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "bl 0x4340", "mov x0,xzr",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // 4. Closures with zero direct callers: non-void FunctionType vs void_type.
+    var closureBool = fn(0x43c0, "ind_closure_bool",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var closureVoid = fn(0x4400, "ind_closure_void",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var facts = p.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    // Synthetic Function -> FunctionType -> Type (bool) / void_type in DartObjects_isolate.
+    facts.add(root.add(20 * 8), "{\"type\":{\"refId\":20,\"cid\":49}}");
+    facts.add(root.add(21 * 8), "{\"baseRole\":\"void_type\"}");
+    facts.add(root.add(22 * 8), "{\"signature\":{\"refId\":22,\"numFixed\":1,\"numOptional\":0,\"hasImplicit\":true,\"resultTypeRefId\":20}}");
+    facts.add(root.add(23 * 8), "{\"signature\":{\"refId\":23,\"numFixed\":0,\"numOptional\":0,\"hasImplicit\":true,\"resultTypeRefId\":21}}");
+    facts.add(root.add(24 * 8), "{\"kind\":\"Function\",\"functionInfo\":{\"refId\":24,\"signatureRefId\":22,\"role\":\"ClosureFunction\"}}");
+    facts.add(root.add(25 * 8), "{\"kind\":\"Function\",\"functionInfo\":{\"refId\":25,\"signatureRefId\":23,\"role\":\"ClosureFunction\"}}");
+    DartObjectGraph.link(p, root.add(24 * 8), closureBool.getEntryPoint(), RefType.DATA);
+    DartObjectGraph.link(p, root.add(25 * 8), closureVoid.getEntryPoint(), RefType.DATA);
+
+    var set = new AddressSet();
+    set.add(indUsed.getEntryPoint());
+    set.add(indLeaf.getEntryPoint());
+    set.add(indDiscard.getEntryPoint());
+    set.add(closureBool.getEntryPoint());
+    set.add(closureVoid.getEntryPoint());
+    var log = new MessageLog();
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, set, monitor, log), log.toString());
+    require(indUsed.getReturn().getVariableStorage().equals(word),
+        "caller-consumed indirect tail lost word: " + indUsed.getReturn().getVariableStorage());
+    require(indLeaf.getReturn().getVariableStorage().equals(word),
+        "tail-chained indirect leaf lost word: " + indLeaf.getReturn().getVariableStorage());
+    require(indDiscard.getReturn().getVariableStorage().isVoidStorage()
+        || indDiscard.getReturn().getVariableStorage().isUnassignedStorage(),
+        "discarded indirect tail must stay void: " + indDiscard.getReturn().getVariableStorage());
+    require(closureBool.getReturn().getVariableStorage().equals(word),
+        "non-void closure lost word: " + closureBool.getReturn().getVariableStorage());
+    require(closureVoid.getReturn().getVariableStorage().isVoidStorage()
+        || closureVoid.getReturn().getVariableStorage().isUnassignedStorage(),
+        "void closure must stay void: " + closureVoid.getReturn().getVariableStorage());
+  }
+
+  private int overrideParamCount(long site, String expectedConvention) {
+    for (var symbol : p.getSymbolTable().getSymbols(a(site))) {
+      var override = ghidra.program.model.pcode.HighFunctionDBUtil.readOverride(symbol);
+      if (override == null) continue;
+      var sig = (ghidra.program.model.listing.FunctionSignature) override.getDataType();
+      require(expectedConvention.equals(sig.getCallingConventionName()), "unexpected convention: " + sig);
+      return sig.getArguments().length;
+    }
+    return -1;
   }
 
   private void verifyArguments(Address root) throws Exception {
@@ -353,6 +455,40 @@ public class VerifyDartTaskFlow extends GhidraScript {
     DartObjectGraph.link(p, a(0x3a84), slot, RefType.READ);
     require(abi.added(p, new AddressSet(first.getEntryPoint()), monitor, log), log.toString());
     require(!hasSignature(0x3a88), "overrode a real pair with a word");
+
+    // Direct descriptor call storing xzr (zero) onto the outgoing stack, plus
+    // register+descriptor GDT dispatch (2 regs + 1 stack) and its FPU-write counterexample.
+    var xzrTarget = fn(0x40c0, "xzr_target", "mov x0,x1", "ret");
+    var xzrCall = fn(0x4100, "xzr_stack_call",
+        "str xzr,[x15]", "mov x1,x3", "ldr x4,[x27,#16]", "bl 0x40c0", "ret");
+    p.getReferenceManager().addMemoryReference(a(0x410c), xzrTarget.getEntryPoint(),
+        RefType.UNCONDITIONAL_CALL, SourceType.ANALYSIS, 0);
+    DartObjectGraph.link(p, a(0x4108), slot, RefType.READ);
+    // Descriptor for 2 register args + 1 stack arg: [types=0, count=3, size=1, pos=3, null].
+    var slot2 = root.add(72);
+    var list2 = root.add(80);
+    facts.add(slot2, "{\"poolRef\":1,\"index\":1,\"kind\":\"TAGGED\",\"refId\":10,"
+        + "\"bits\":17,\"stableTaggedBits\":17,\"patchable\":false}");
+    facts.add(root.add(88), "{\"integer\":3}");
+    facts.add(list2, "{\"serialized\":{\"cid\":42,\"references\":[4,5,11,7,11,4]}}");
+    DartObjectGraph.link(p, slot2, list2, RefType.DATA);
+    p.getOptions("ghidart.L2").setInt("isolate.cidBits", 20);
+    var regGdt = fn(0x4140, "reg_desc_gdt",
+        "ldur x0,[x1,#-1]", "ubfx x0,x0,#12,#20", "mov x2,#0", "str x5,[x15]", "ldr x4,[x27,#24]",
+        "add x30,x0,#15", "ldr x30,[x21,x30,LSL #3]", "blr x30", "ret");
+    var regGdtFloat = fn(0x4180, "reg_desc_gdt_fp",
+        "ldur x0,[x1,#-1]", "ubfx x0,x0,#12,#20", "mov x2,#0", "fmov d0,d1", "str x5,[x15]", "ldr x4,[x27,#24]",
+        "add x30,x0,#15", "ldr x30,[x21,x30,LSL #3]", "blr x30", "ret");
+    DartObjectGraph.link(p, a(0x4150), slot2, RefType.READ);
+    DartObjectGraph.link(p, a(0x4194), slot2, RefType.READ);
+    var set = new AddressSet(xzrTarget.getEntryPoint());
+    set.add(xzrCall.getEntryPoint());
+    set.add(regGdt.getEntryPoint());
+    set.add(regGdtFloat.getEntryPoint());
+    require(abi.added(p, set, monitor, log), log.toString());
+    require(overrideParamCount(0x410c, "__dart_args_1") == 3, "xzr stack store lost descriptor layout");
+    require(overrideParamCount(0x415c, "__dart_args_2") == 4, "register+descriptor GDT layout missing");
+    require(!hasSignature(0x41a0), "FPU write must reject CPU-only register+descriptor GDT layout");
   }
 
   private void verifyClosure(Address root) throws Exception {

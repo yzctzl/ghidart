@@ -359,6 +359,69 @@ public final class DartObjectFacts {
         ? obj.get(key).getAsString() : null;
   }
 
+  /** True iff every L2 Function owning {@code entry} is a ClosureFunction whose
+   * FunctionType declares a non-void result. Closures invoked via ClosureCallInstr
+   * always return a boxed tagged word in x0/RAX when non-void. */
+  public boolean isNonVoidClosureCode(Address entry) {
+    if (entry == null) return false;
+    boolean sawFunction = false;
+    for (var ref : DartObjectGraph.to(program, entry)) {
+      var obj = jsonAt(ref.getFromAddress());
+      if (obj == null || !obj.has("functionInfo") || !obj.get("functionInfo").isJsonObject()) continue;
+      sawFunction = true;
+      var info = obj.getAsJsonObject("functionInfo");
+      if (!"ClosureFunction".equals(str(info, "role"))) return false;
+      int sigRef = info.has("signatureRefId") ? info.get("signatureRefId").getAsInt() : -1;
+      if (sigRef <= 0) return false;
+      var sigAddr = refAddress(ref.getFromAddress(), sigRef);
+      var sigObj = jsonAt(sigAddr);
+      if (sigObj == null) return false;
+      int resultRef = functionTypeResultRef(sigAddr, sigObj);
+      if (resultRef <= 0) return false;
+      var res = resolve(refAddress(sigAddr, resultRef));
+      if (res == null || res.json() == null) return false;
+      String role = baseRole(res);
+      if ("void_type".equals(role) || "null".equals(role)) return false;
+      if ("dynamic_type".equals(role)) continue;
+      var rj = res.json();
+      boolean isType = rj.has("type") || rj.has("typeClassRef") || rj.has("signature")
+          || matchesCid(res.cids(), "typeParameter", res.cid())
+          || matchesCid(res.cids(), "recordType", res.cid());
+      if (!isType) return false;
+    }
+    return sawFunction;
+  }
+
+  private int functionTypeResultRef(Address sigAddr, JsonObject sigObj) {
+    if (sigObj.has("signature") && sigObj.get("signature").isJsonObject()) {
+      var sig = sigObj.getAsJsonObject("signature");
+      if (sig.has("resultTypeRefId")) {
+        int ref = sig.get("resultTypeRefId").getAsInt();
+        if (ref > 0) return ref;
+      }
+    }
+    // Pre-existing DB fallback: Dart 2.12-3.0 puts parameter_types (Array) at
+    // references[3] and result_type at [2]; Dart 3.1+ shifts result_type to [3].
+    var refs = serializedRefs(sigObj);
+    if (refs == null || refs.size() < 5) return -1;
+    var r3 = resolve(refAddress(sigAddr, refs.get(3).getAsInt()));
+    if (isArrayObject(r3)) return refs.get(2).getAsInt();
+    var r1 = resolve(refAddress(sigAddr, refs.get(1).getAsInt()));
+    var r4 = resolve(refAddress(sigAddr, refs.get(4).getAsInt()));
+    if ((r1 != null && r1.json() != null && r1.json().has("integer")) || isArrayObject(r4)) {
+      return refs.get(3).getAsInt();
+    }
+    return -1;
+  }
+
+  private boolean isArrayObject(ResolvedObject obj) {
+    if (obj == null) return false;
+    String role = baseRole(obj);
+    return "empty_array".equals(role)
+        || matchesCid(obj.cids(), "array", obj.cid())
+        || matchesCid(obj.cids(), "immutableArray", obj.cid());
+  }
+
   private static String trailingSegment(String qualified) {
     if (qualified == null || qualified.isEmpty()) return "";
     int sep = qualified.lastIndexOf("::");

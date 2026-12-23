@@ -41,6 +41,10 @@ public class SnapshotLayoutTest {
     var current = DartVersionProfile.forVersion("3.14.2").cids;
     require(old.localVarDescriptor == 0 && old.exceptionHandlers == 28, "pre-3.14");
     require(current.localVarDescriptor == 28 && current.exceptionHandlers == 29, "3.14");
+    require(DartVersionProfile.forVersion("2.13.0").funcTypeResultRef == 2
+        && DartVersionProfile.forVersion("3.0.5").funcTypeResultRef == 2
+        && DartVersionProfile.forVersion("3.1.0").funcTypeResultRef == 3
+        && DartVersionProfile.forVersion("3.14.2").funcTypeResultRef == 3, "funcTypeResultRef");
     // Alloc | local payload | references and optional state. Marker 0xc0
     // encodes signed zero, 0x80 unsigned zero. In 3.14 the two helper refs
     // precede the payload and bit 4 replaces bit 3 as the discard flag.

@@ -121,6 +121,7 @@ public final class DartVersionProfile {
   public final boolean typeClassIdIsRef;
   public final boolean typeHasTokenPos;
   public final int funcTypeNumRefs;
+  public final int funcTypeResultRef;
   public final boolean funcTypeOldScalars;
   public final int typeParamNumRefs;
   public final boolean typeParamWideScalars;
@@ -181,6 +182,7 @@ public final class DartVersionProfile {
     this.typeClassIdIsRef = b.typeClassIdIsRef;
     this.typeHasTokenPos = b.typeHasTokenPos;
     this.funcTypeNumRefs = b.funcTypeNumRefs;
+    this.funcTypeResultRef = b.funcTypeResultRef;
     this.funcTypeOldScalars = b.funcTypeOldScalars;
     this.typeParamNumRefs = b.typeParamNumRefs;
     this.typeParamWideScalars = b.typeParamWideScalars;
@@ -242,6 +244,7 @@ public final class DartVersionProfile {
     b.typeClassIdIsRef = this.typeClassIdIsRef;
     b.typeHasTokenPos = this.typeHasTokenPos;
     b.funcTypeNumRefs = this.funcTypeNumRefs;
+    b.funcTypeResultRef = this.funcTypeResultRef;
     b.funcTypeOldScalars = this.funcTypeOldScalars;
     b.typeParamNumRefs = this.typeParamNumRefs;
     b.typeParamWideScalars = this.typeParamWideScalars;
@@ -294,6 +297,7 @@ public final class DartVersionProfile {
     boolean typeClassIdIsRef = false;
     boolean typeHasTokenPos = false;
     int funcTypeNumRefs = 6;
+    int funcTypeResultRef = 2;
     boolean funcTypeOldScalars = false;
     int typeParamNumRefs = 3;
     boolean typeParamWideScalars = false;
@@ -486,6 +490,8 @@ public final class DartVersionProfile {
 
     // SDK 3.1.0: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).
     layout.hasTypeParamClassId = false;
+    // AbstractType::hash_ moves before FunctionType::type_parameters_ in 3.1.
+    layout.funcTypeResultRef = 3;
     register("3.1.0", layout);
 
     // SDK 3.2.5: vm/app_snapshot.cc (older SDKs: clustered_snapshot.cc).

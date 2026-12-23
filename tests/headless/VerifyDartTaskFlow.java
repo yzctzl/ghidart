@@ -99,6 +99,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
       block.setArtificial(true);
       var facts = p.getUsrPropertyManager().createStringPropertyMap("ghidart.L2.objects.v1");
       verifyRc7Regressions(root, facts);
+      verifyTryCatchRecovery();
       facts.add(root,
           "{\"kind\":\"DispatchCodeIndex\",\"name\":\"dispatch[104]\",\"value\":1,\"target\":"
           + "\"00001800\"}");
@@ -1024,6 +1025,87 @@ public class VerifyDartTaskFlow extends GhidraScript {
       String callerC = dc.decompileFunction(loopCaller, 20, monitor).getDecompiledFunction().getC();
       require(callerC.contains("frameless_loop(param_1)") && callerC.contains("+ 1"),
           "Caller of frameless ARM64 loop lost single arg or return:\n" + callerC);
+    } finally {
+      dc.dispose();
+    }
+  }
+
+  private void verifyTryCatchRecovery() throws Exception {
+    // Callee taking 1 arg (x1) and returning x0.
+    var callee = fn(0x4e20, "try_callee",
+        "add x0,x1,#5", "ret");
+    // 1. Returning catch block: try { return callee(x1); } catch (e, st) { return e + st; }
+    //    0x4e40..0x4e5b normal path; 0x4e5c..0x4e6f catch handler (unreached by normal branches).
+    var asm = Assemblers.getAssembler(p);
+    asm.assemble(a(0x4e40),
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "sub x15,x15,#0x10",
+        "bl 0x4e20",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    asm.assemble(a(0x4e5c),
+        "sub x15,x29,#0x10", "add x0,x0,x1",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var retCatch = p.getFunctionManager().createFunction("try_returning_catch", a(0x4e40),
+        new AddressSet(a(0x4e40), a(0x4e6f)), SourceType.ANALYSIS);
+    p.getSymbolTable().createLabel(a(0x4e5c), "entry_catch_p1c", retCatch, SourceType.ANALYSIS);
+    // 2. Rejoining catch block: try { r = callee(x1); } catch (e) { r = e; } return r + 7;
+    //    0x4e80..0x4e9f normal + join; 0x4ea0..0x4eab catch rejoining at 0x4e90.
+    asm.assemble(a(0x4e80),
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "sub x15,x15,#0x10",
+        "bl 0x4e20",
+        "add x0,x0,#7",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    asm.assemble(a(0x4ea0),
+        "sub x15,x29,#0x10", "add x0,x0,#0x20", "b 0x4e90");
+    var joinCatch = p.getFunctionManager().createFunction("try_rejoining_catch", a(0x4e80),
+        new AddressSet(a(0x4e80), a(0x4eab)), SourceType.ANALYSIS);
+    // 3. Negative: ordinary non-try call + out-of-body handler address rejected safely.
+    var nonTry = fn(0x4ec0, "non_try_caller",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "bl 0x4e20",
+        "ldp x29,x30,[x15],#16", "ret");
+
+    var tryRanges = new AddressSet(a(0x4e20), a(0x4eff));
+    var edges = new java.util.LinkedHashMap<Address, Address>();
+    edges.put(a(0x4e4c), a(0x4e5c)); // bl 0x4e20 -> returning catch
+    edges.put(a(0x4e8c), a(0x4ea0)); // bl 0x4e20 -> rejoining catch
+    edges.put(a(0x4ec8), a(0x4e5c)); // out-of-body handler -> must be rejected by handlerForCall
+    ghidart.analysis.DartExceptionEdges.publish(p, tryRanges, edges, monitor);
+
+    require(a(0x4e5c).equals(ghidart.analysis.DartExceptionEdges.handlerForCall(p, a(0x4e4c))),
+        "In-body try edge must resolve");
+    require(ghidart.analysis.DartExceptionEdges.handlerForCall(p, a(0x4ec8)) == null,
+        "Out-of-body try handler must be rejected");
+    require(DartProgramFacts.functionIssues(p, retCatch).stream()
+        .noneMatch(s -> s.contains("Exception entry")),
+        "Wired exception entry must not emit stale omission warning: "
+            + DartProgramFacts.functionIssues(p, retCatch));
+
+    var abi = new ghidart.analysis.DartAbiAnalyzer();
+    var log = new MessageLog();
+    var entries = new AddressSet();
+    for (var f : new Function[] {callee, retCatch, joinCatch, nonTry}) entries.add(f.getEntryPoint());
+    require(abi.added(p, entries, monitor, log), log.toString());
+
+    require(retCatch.getParameterCount() == 1,
+        "Wired catch using x1 must not leak a fake parameter: "
+            + retCatch.getPrototypeString(false, true));
+
+    var dc = new ghidra.app.decompiler.DecompInterface();
+    try {
+      require(dc.openProgram(p), dc.getLastMessage());
+      String retC = dc.decompileFunction(retCatch, 20, monitor).getDecompiledFunction().getC();
+      require(retC.contains("dart_exception_thrown()") && retC.contains("dart_caught_exception()")
+          && retC.contains("dart_caught_stack_trace()") && !retC.contains("param_2")
+          && !retC.contains("Switch with 1 destination"),
+          "ARM64 returning catch decompilation failed:\n" + retC);
+      String joinC = dc.decompileFunction(joinCatch, 20, monitor).getDecompiledFunction().getC();
+      require(joinC.contains("dart_exception_thrown()") && joinC.contains("dart_caught_exception()")
+          && joinC.contains("0x20") && joinC.contains("+ 7"),
+          "ARM64 rejoining catch decompilation failed:\n" + joinC);
+      String nonTryC = dc.decompileFunction(nonTry, 20, monitor).getDecompiledFunction().getC();
+      require(!nonTryC.contains("dart_exception_thrown()")
+          && !nonTryC.contains("dart_caught_exception()"),
+          "Out-of-body/non-try call must stay clean:\n" + nonTryC);
     } finally {
       dc.dispose();
     }

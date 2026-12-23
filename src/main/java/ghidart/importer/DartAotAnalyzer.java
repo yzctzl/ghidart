@@ -377,6 +377,53 @@ public final class DartAotAnalyzer {
     log.appendMsg("Dart boundaries", proved + " machine-proved no-return contracts recovered.");
   }
 
+  /** Restore decoded catch-block instructions stripped from ANALYSIS-owned
+   * function bodies (for example by Ghidra's heuristic no-return analyzer on
+   * databases created before it was disabled). Never overrides user-defined
+   * functions or instructions already claimed by another function.
+   */
+  public static int repairExceptionBodies(Program program,
+      java.util.List<DartCodeIndex.CodeUnit> units, TaskMonitor monitor, MessageLog log)
+      throws CancelledException {
+    Address base = program.getImageBase();
+    var manager = program.getFunctionManager();
+    int repaired = 0;
+    monitor.initialize(units.size(), "Verifying Dart exception handler bodies");
+    for (var unit : units) {
+      monitor.checkCancelled();
+      monitor.increment();
+      if (unit.primaryEntry() == null) continue;
+      boolean hasException = unit.entries().stream()
+          .anyMatch(e -> e.roles().contains("exception"));
+      if (!hasException) continue;
+      Address entry = base.add(unit.primaryEntry());
+      Function fn = manager.getFunctionAt(entry);
+      if (fn == null || fn.getSymbol().getSource() == SourceType.USER_DEFINED) continue;
+      AddressSet payload = new AddressSet(base.add(unit.start()), base.add(unit.end() - 1));
+      if (!payload.contains(fn.getBody())) continue;
+      AddressSet expected = instructionBody(program, base, unit);
+      AddressSet missing = expected.subtract(fn.getBody());
+      if (missing.isEmpty()) continue;
+      boolean missingCatch = unit.entries().stream()
+          .filter(e -> e.roles().contains("exception"))
+          .anyMatch(e -> missing.contains(base.add(e.rva())));
+      if (!missingCatch || manager.getFunctionsOverlapping(missing).hasNext()) continue;
+      try {
+        fn.setBody(fn.getBody().union(missing));
+        ghidart.analysis.DartValueAnalyzer.invalidate(program, fn);
+        repaired++;
+      } catch (ghidra.program.database.function.OverlappingFunctionException ignored) {
+        // Concurrent/overlapping owner wins; leave untouched.
+      }
+    }
+    if (repaired > 0) {
+      shortenEntryLabels(program, monitor);
+      log.appendMsg("Dart boundaries",
+          "Restored stripped exception handler blocks in " + repaired + " functions.");
+    }
+    return repaired;
+  }
+
   /** Complete an unanalysed loader placeholder at the preferred entry.
    * Its entry and name survive; analyzed or conflicting owners always win.
    */

@@ -94,3 +94,32 @@ define pcodeop dart_current_sp;
 
 # A decompiler-only observation of a caller slot written by a proved VM helper.
 define pcodeop dart_frame_slot_after_call;
+
+# Proved Dart try-protected call sites dispatch exceptions via PcDescriptors
+# and ExceptionHandlers without an explicit machine branch. Outside a proved
+# try site, dart_try_edge injects a dead no-op with zero effect on decompilation.
+define pcodeop dart_try_edge;
+define pcodeop dart_exception_thrown;
+define pcodeop dart_caught_exception;
+define pcodeop dart_caught_stack_trace;
+
+:CALL rel32 is longMode=1 & lockprefx=0 & vexMode=0 & (opsize=1 | opsize=2) & addrsize=2 & byte=0xe8; rel32
+{
+ push88(&:8 inst_next);
+ call rel32;
+ dart_try_edge();
+}
+
+:CALL rel32 is longMode=1 & lockprefx=0 & vexMode=0 & (opsize=1 | opsize=2) & addrsize=2 & byte=0xe8; simm32=0 & rel32
+{
+ push88(&:8 inst_next);
+ goto rel32;
+}
+
+:CALL rm64 is longMode=1 & lockprefx=0 & vexMode=0 & (opsize=1 | opsize=2) & addrsize=2 & byte=0xff; rm64 & reg_opcode=2 ...
+{
+ local dest:8 = rm64;
+ push88(&:8 inst_next);
+ call [dest];
+ dart_try_edge();
+}

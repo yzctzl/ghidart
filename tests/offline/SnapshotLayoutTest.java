@@ -57,6 +57,29 @@ public class SnapshotLayoutTest {
     code("3.14.2", "81c880 8181 83 848586878889", 4, 5, 8);
     entries("2.18.0", 16, 20);
     entries("2.19.0", 20, 24);
+    pcDescriptors();
+  }
+
+  private static void pcDescriptors() {
+    // Records: (kind=7, tryIndex=-1 -> km=7, dp=0x10),
+    //          (kind=7, tryIndex=0  -> km=0x0f, dp=0x24 -> pc=0x34),
+    //          (kind=7, tryIndex=2  -> km=0x1f, dp=0x84 (2-byte SLEB: 0x84,0x01) -> pc=0xb8).
+    byte[] raw = new byte[] {
+        0x07, 0x10,
+        0x0f, 0x24,
+        0x1f, (byte) 0x84, 0x01
+    };
+    var sites = DartExceptionHandlers.decodePcDescriptors(raw, 0, raw.length);
+    require(sites.size() == 2, "expected 2 try sites, got " + sites);
+    require(sites.get(0).returnPcOffset() == 0x34 && sites.get(0).tryIndex() == 0,
+        "first try site mismatch: " + sites.get(0));
+    require(sites.get(1).returnPcOffset() == 0xb8 && sites.get(1).tryIndex() == 2,
+        "second try site mismatch: " + sites.get(1));
+    // Malformed / truncated SLEB128 must terminate cleanly without throwing.
+    byte[] truncated = new byte[] {0x0f, (byte) 0x80};
+    require(DartExceptionHandlers.decodePcDescriptors(truncated, 0, truncated.length).isEmpty(),
+        "truncated SLEB128 must yield empty list");
+    require(DartExceptionHandlers.decodePcDescriptors(raw, 2, 0).isEmpty(), "zero length");
   }
 
   private static void code(String version, String bytes, int owner, int exception, int bits)

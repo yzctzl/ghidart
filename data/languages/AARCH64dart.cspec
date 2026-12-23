@@ -374,6 +374,9 @@
       <output name="sp_out" size="8" />
     </pcode>
   </callotherfixup>
+  <callotherfixup targetop="dart_try_edge">
+    <pcode dynamic="true" />
+  </callotherfixup>
   <callfixup name="dart_caller_frame_effect">
     <pcode dynamic="true" />
   </callfixup>

@@ -142,6 +142,7 @@ public class VerifyDartX64 extends GhidraScript {
     leafCalls();
     boolRoles();
     verifyFramelessLoopAndRc7();
+    verifyTryCatchRecovery();
     namespaceMigration();
     verifyStackDispatch();
     verifyUnresolvedRegisterDispatch();
@@ -728,6 +729,61 @@ public class VerifyDartX64 extends GhidraScript {
     String callerC = decompile(caller);
     require(callerC.contains("frameless_loop_x64(param_1)") && callerC.contains("+ 1"),
         "x64 caller of frameless loop lost return value:\n" + callerC);
+  }
+
+  private void verifyTryCatchRecovery() throws Exception {
+    var p = currentProgram;
+    // Callee: LEA RAX,[RDI+5]; RET (48 8d 47 05 c3) at 0x2780.
+    var callee = synthetic(0x2780, "x64_try_callee", "488d4705c3");
+    // 1. Returning catch block at 0x27a0:
+    //    0x27a0: 55 4889e5 4883ec10 (PUSH RBP; MOV RBP,RSP; SUB RSP,0x10)
+    //    0x27a8: e8 d3ffffff        (CALL 0x2780)
+    //    0x27ad: 4889ec 5d c3       (MOV RSP,RBP; POP RBP; RET)
+    //    0x27b2: 488d65f0 4801d0 4889ec 5d c3 (LEA RSP,[RBP-0x10]; ADD RAX,RDX; MOV RSP,RBP; POP RBP; RET)
+    var retCatch = synthetic(0x27a0, "x64_try_returning_catch",
+        "554889e54883ec10e8d3ffffff4889ec5dc3488d65f04801d04889ec5dc3");
+    // 2. Overridden-fallthrough CALL (simulating x64 SuspendStub skipping 5-byte epilogue) at 0x27e0:
+    //    0x27e0: 55 4889e5 4883ec10 (8 bytes)
+    //    0x27e8: e8 93ffffff        (CALL 0x2780, 5 bytes -> next=0x27ed)
+    //    0x27ed: 4889ec 5d c3       (5-byte suspend epilogue: MOV RSP,RBP; POP RBP; RET)
+    //    0x27f2: 4883c009 4889ec 5d c3 (resume: ADD RAX,9; MOV RSP,RBP; POP RBP; RET)
+    //    0x27fb: 488d65f0 4801d0 4889ec 5d c3 (catch: LEA RSP,[RBP-0x10]; ADD RAX,RDX; epilogue)
+    var suspendTry = synthetic(0x27e0, "x64_try_suspend_override",
+        "554889e54883ec10e893ffffff4889ec5dc34883c0094889ec5dc3488d65f04801d04889ec5dc3");
+    // Disassemble catch + resume blocks and override CALL fallthrough to resume (0x27f2).
+    var extraSeeds = new AddressSet();
+    extraSeeds.add(toAddr(0x27b2));
+    extraSeeds.add(toAddr(0x27f2));
+    extraSeeds.add(toAddr(0x27fb));
+    var dis = new ghidra.app.cmd.disassemble.DisassembleCommand(
+        extraSeeds, new AddressSet(toAddr(0x27a0), toAddr(0x2820)), true);
+    dis.enableCodeAnalysis(false);
+    dis.applyTo(p, monitor);
+    p.getListing().getInstructionAt(toAddr(0x27e8)).setFallThrough(toAddr(0x27f2));
+
+    var edges = new java.util.LinkedHashMap<Address, Address>();
+    edges.put(toAddr(0x27a8), toAddr(0x27b2));
+    edges.put(toAddr(0x27e8), toAddr(0x27fb));
+    ghidart.analysis.DartExceptionEdges.publish(
+        p, new AddressSet(toAddr(0x2780), toAddr(0x2820)), edges, monitor);
+
+    var entries = new AddressSet();
+    for (var f : new Function[] {callee, retCatch, suspendTry}) entries.add(f.getEntryPoint());
+    var log = new MessageLog();
+    require(new DartAbiAnalyzer().added(p, entries, monitor, log), log.toString());
+
+    require(retCatch.getParameterCount() == 1,
+        "x64 wired catch using RDX must not leak a fake parameter: "
+            + retCatch.getPrototypeString(false, true));
+    String retC = decompile(retCatch);
+    require(retC.contains("dart_exception_thrown()") && retC.contains("dart_caught_exception()")
+        && retC.contains("dart_caught_stack_trace()") && !retC.contains("param_2")
+        && !retC.contains("Switch with 1 destination"),
+        "x64 returning catch decompilation failed:\n" + retC);
+    String suspC = decompile(suspendTry);
+    require(suspC.contains("dart_exception_thrown()") && suspC.contains("dart_caught_exception()")
+        && suspC.contains("+ 9"),
+        "x64 overridden-fallthrough try decompilation failed:\n" + suspC);
   }
 
   private void namespaceMigration() throws Exception {

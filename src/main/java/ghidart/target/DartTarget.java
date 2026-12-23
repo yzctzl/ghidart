@@ -112,6 +112,21 @@ public enum DartTarget {
     };
   }
 
+  /** Dart VM kExceptionObjectReg / kStackTraceObjectReg (constants_{arm64,x64}.h). */
+  public String exceptionRegister() {
+    return switch (this) {
+      case ARM64 -> "x0";
+      case X64 -> "RAX";
+    };
+  }
+
+  public String stackTraceRegister() {
+    return switch (this) {
+      case ARM64 -> "x1";
+      case X64 -> "RDX";
+    };
+  }
+
   public boolean aligned(long rva) {
     return rva % instructionAlignment == 0;
   }

@@ -159,3 +159,36 @@ is ImmS_ImmR_TestSet=1 & sf=1 & op=1 & S=1 & b_2428=0xb & b_2121=0 & Rn=15 & (Rm
 # A decompiler-only observation of a caller slot written by a proved VM helper.
 # The machine decoder does not emit this operation. No heap layout is implied.
 define pcodeop dart_frame_slot_after_call;
+
+# Proved Dart try-protected call sites dispatch exceptions via PcDescriptors
+# and ExceptionHandlers without an explicit machine branch. Outside a proved
+# try site, dart_try_edge injects a dead no-op with zero effect on decompilation.
+define pcodeop dart_try_edge;
+define pcodeop dart_exception_thrown;
+define pcodeop dart_caught_exception;
+define pcodeop dart_caught_stack_trace;
+
+:bl Addr26
+is ImmS_ImmR_TestSet=1 & b_31=1 & b_2630=0x05 & b_25=0 & Addr26
+{
+ x30 = inst_start + 4;
+ call Addr26;
+ dart_try_edge();
+}
+
+:bl Addr26
+is ImmS_ImmR_TestSet=1 & b_31=1 & b_2630=0x05 & b_25=1 & Addr26
+{
+ x30 = inst_start + 4;
+ call Addr26;
+ dart_try_edge();
+}
+
+:blr Rn_GPR64
+is ImmS_ImmR_TestSet=1 & b_2531=0x6b & b_2324=0 & b_2122=1 & b_1620=0x1f & b_1015=0 & Rn!=0x1f & Rn_GPR64 & b_0004=0
+{
+ pc = Rn_GPR64;
+ x30 = inst_start + 4;
+ call [pc];
+ dart_try_edge();
+}

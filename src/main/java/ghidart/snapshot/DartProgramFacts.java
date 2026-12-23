@@ -63,6 +63,9 @@ public final class DartProgramFacts {
     }
     for (var entry : entries(program, function)) {
       if (!entry.roles().contains("exception") && !entry.roles().contains("catch")) continue;
+      if (ghidart.analysis.DartExceptionEdges.hasWiredEdgeTo(program, function, entry.address())) {
+        continue;
+      }
       issues.add("Exception entry " + entry.address()
           + ": VM exception dispatch; F5 from the primary entry can omit this path. "
           + "Dart > Browse Dart Records opens its navigation links.");

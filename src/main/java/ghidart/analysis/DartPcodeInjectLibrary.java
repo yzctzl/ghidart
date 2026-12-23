@@ -63,6 +63,11 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
     if (type == InjectPayload.CALLOTHERFIXUP_TYPE && "dart_stack_ptr".equals(name)) {
       return new StackPtr(source);
     }
+    if (type == InjectPayload.CALLOTHERFIXUP_TYPE && "dart_try_edge".equals(name)) {
+      long base = uniqueBase;
+      uniqueBase += 32;
+      return new TryEdge(source, base);
+    }
     if (type == InjectPayload.CALLFIXUP_TYPE && FRAME_EFFECT.equals(name)) {
       long base = uniqueBase;
       uniqueBase += 32;
@@ -78,10 +83,16 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
 
   /** The decoder markers are identities for all machine-only consumers. */
   static boolean isPoolIdentity(Program program, PcodeOp op) {
-    if (op.getOpcode() != PcodeOp.CALLOTHER || op.getNumInputs() < 2 || op.getOutput() == null) {
+    if (op.getOpcode() != PcodeOp.CALLOTHER || op.getNumInputs() < 1) {
       return false;
     }
     String name = program.getLanguage().getUserDefinedOpName((int) op.getInput(0).getOffset());
+    if ("dart_try_edge".equals(name) && op.getNumInputs() == 1 && op.getOutput() == null) {
+      return true;
+    }
+    if (op.getNumInputs() < 2 || op.getOutput() == null) {
+      return false;
+    }
     return ("dart_pool_value".equals(name) && op.getNumInputs() == 2
             && op.getOutput().equals(op.getInput(1)))
         || ("dart_bool_const".equals(name) && op.getNumInputs() == 2
@@ -91,6 +102,14 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
         || ("dart_stack_ptr".equals(name) && op.getNumInputs() == 2)
         || (("dart_cframe_save_fp".equals(name) || "dart_cframe_save_lr".equals(name)
             || "dart_cframe_restore".equals(name)) && op.getNumInputs() == 3);
+  }
+
+  private static int userOpIndex(Program program, String name) {
+    var language = program.getLanguage();
+    for (int i = 0; i < language.getNumberOfUserDefinedOpNames(); i++) {
+      if (name.equals(language.getUserDefinedOpName(i))) return i;
+    }
+    return -1;
   }
 
   @Override
@@ -239,13 +258,7 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
         return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.COPY,
             new Varnode[] {input}, output)};
       }
-      int userop = -1;
-      for (int i = 0; i < program.getLanguage().getNumberOfUserDefinedOpNames(); i++) {
-        if ("dart_current_sp".equals(program.getLanguage().getUserDefinedOpName(i))) {
-          userop = i;
-          break;
-        }
-      }
+      int userop = userOpIndex(program, "dart_current_sp");
       if (userop < 0) {
         return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.COPY,
             new Varnode[] {input}, output)};
@@ -253,6 +266,70 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
       var constants = program.getAddressFactory().getConstantSpace();
       return new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.CALLOTHER,
           new Varnode[] {new Varnode(constants.getAddress(userop), 4)}, output)};
+    }
+  }
+
+  /** At a proved Dart try-protected call site (from PcDescriptors + ExceptionHandlers),
+   * expose the conditional exception transfer to its catch handler while supplying
+   * kExceptionObjectReg and kStackTraceObjectReg on the exception edge. Uses a
+   * constant-target BRANCHIND so Ghidra's FlowInfo::generateOps traces the catch
+   * block via recoverJumpTables and RuleSwitchSingle collapses it silently into a
+   * direct BRANCH with zero warnings. Outside a proved try site, emits a dead no-op.
+   */
+  private static final class TryEdge extends ghidra.program.model.lang.InjectPayloadCallother {
+    private final long temporaryBase;
+
+    TryEdge(String source, long temporaryBase) {
+      super(source);
+      this.temporaryBase = temporaryBase;
+    }
+
+    @Override
+    public PcodeOp[] getPcode(Program program, InjectContext context) {
+      var constants = program.getAddressFactory().getConstantSpace();
+      var unique = program.getAddressFactory().getUniqueSpace();
+      var noop = new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.COPY,
+          new Varnode[] {new Varnode(constants.getAddress(0), 1)},
+          new Varnode(unique.getAddress(temporaryBase), 1))};
+      var handler = DartExceptionEdges.handlerForCall(program, context.baseAddr);
+      if (handler == null) return noop;
+      var ins = program.getListing().getInstructionAt(context.baseAddr);
+      if (ins == null) return noop;
+      // Respect instruction fallthrough overrides (e.g. x64 SuspendStub calls
+      // that resume past their 5-byte epilogue) so CBRANCH always targets an
+      // address FlowInfo actually visited.
+      var fallThru = ins.getFallThrough();
+      var owner = program.getFunctionManager().getFunctionContaining(context.baseAddr);
+      if (fallThru == null || owner == null || !owner.getBody().contains(fallThru)
+          || program.getListing().getInstructionAt(fallThru) == null) {
+        return noop;
+      }
+      int thrownOp = userOpIndex(program, "dart_exception_thrown");
+      int excOp = userOpIndex(program, "dart_caught_exception");
+      int stOp = userOpIndex(program, "dart_caught_stack_trace");
+      if (thrownOp < 0 || excOp < 0 || stOp < 0) return noop;
+      var target = ghidart.target.DartTarget.of(program);
+      var excReg = program.getRegister(target.exceptionRegister());
+      var stReg = program.getRegister(target.stackTraceRegister());
+      if (excReg == null || stReg == null) return noop;
+      var cond = new Varnode(unique.getAddress(temporaryBase), 1);
+      var normal = new Varnode(unique.getAddress(temporaryBase + 1), 1);
+      return new PcodeOp[] {
+          new PcodeOp(context.baseAddr, 0, PcodeOp.CALLOTHER,
+              new Varnode[] {new Varnode(constants.getAddress(thrownOp), 4)}, cond),
+          new PcodeOp(context.baseAddr, 1, PcodeOp.BOOL_NEGATE,
+              new Varnode[] {cond}, normal),
+          new PcodeOp(context.baseAddr, 2, PcodeOp.CBRANCH,
+              new Varnode[] {new Varnode(fallThru, 8), normal}),
+          new PcodeOp(context.baseAddr, 3, PcodeOp.CALLOTHER,
+              new Varnode[] {new Varnode(constants.getAddress(excOp), 4)},
+              new Varnode(excReg.getAddress(), 8)),
+          new PcodeOp(context.baseAddr, 4, PcodeOp.CALLOTHER,
+              new Varnode[] {new Varnode(constants.getAddress(stOp), 4)},
+              new Varnode(stReg.getAddress(), 8)),
+          new PcodeOp(context.baseAddr, 5, PcodeOp.BRANCHIND,
+              new Varnode[] {new Varnode(constants.getAddress(handler.getOffset()), 8)})
+      };
     }
   }
 
@@ -282,10 +359,7 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
       var unique = program.getAddressFactory().getUniqueSpace();
       var address = new Varnode(unique.getAddress(temporaryBase), 8);
       var value = new Varnode(unique.getAddress(temporaryBase + 8), 8);
-      int userop = -1;
-      for (int i = 0; i < program.getLanguage().getNumberOfUserDefinedOpNames(); i++) {
-        if ("dart_frame_slot_after_call".equals(program.getLanguage().getUserDefinedOpName(i))) userop = i;
-      }
+      int userop = userOpIndex(program, "dart_frame_slot_after_call");
       if (userop < 0) throw new IllegalStateException("Missing caller-frame observation operation");
       var fp = program.getRegister("FP");
       if (fp == null) fp = program.getRegister("RBP");

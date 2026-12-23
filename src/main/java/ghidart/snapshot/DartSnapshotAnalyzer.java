@@ -1171,7 +1171,36 @@ public final class DartSnapshotAnalyzer {
       int links = DartPoolReferences.publish(program, snapshot, anchor, monitor);
       log.appendMsg("Dart AOT Objects", scope + ": " + links + " PP slot references.");
     }, monitor, log) != StepOutcome.FAILED;
+    complete &= enhance(program, scope, PublishStep.EXCEPTION_HANDLERS, false, () -> {
+      DartAotAnalyzer.repairExceptionBodies(program, snapshot.units(), monitor, log);
+      int edges = publishTryHandlers(program, snapshot, monitor);
+      log.appendMsg("Dart AOT Objects", scope + ": " + edges + " validated try-handler call edges.");
+    }, monitor, log) != StepOutcome.FAILED;
     program.getOptions(OWNER).setBoolean(OWNER + "." + scope + ".partial", !complete);
+  }
+
+  private static int publishTryHandlers(Program program, Snapshot snapshot, TaskMonitor monitor)
+      throws CancelledException {
+    var ranges = new AddressSet();
+    for (var payload : snapshot.table().uniqueRanges) {
+      Address start = snapshot.instructions().add(payload.pcOffset);
+      ranges.add(start, start.add(payload.size - 1));
+    }
+    var resolved = DartExceptionHandlers.resolveTrySites(
+        snapshot.objects(), snapshot.bytes(), snapshot.table(), DartTarget.of(program));
+    var callToHandler = new LinkedHashMap<Address, Address>();
+    var listing = program.getListing();
+    for (var entry : resolved.entrySet()) {
+      monitor.checkCancelled();
+      Address returnPc = snapshot.instructions().add(entry.getKey());
+      Address handlerPc = snapshot.instructions().add(entry.getValue());
+      if (listing.getInstructionAt(handlerPc) == null) continue;
+      var call = listing.getInstructionContaining(returnPc.subtract(1));
+      if (call == null || !call.getFlowType().isCall()) continue;
+      if (!call.getAddress().add(call.getLength()).equals(returnPc)) continue;
+      callToHandler.put(call.getAddress(), handlerPc);
+    }
+    return ghidart.analysis.DartExceptionEdges.publish(program, ranges, callToHandler, monitor);
   }
 
   /** Versioned L2 enrichment steps for a snapshot scope.
@@ -1189,7 +1218,8 @@ public final class DartSnapshotAnalyzer {
     FUNCTION_CODES("functionCodes", 1, "Function/Code relationships"),
     SLOT_VIEWS("slotViews", 6, "PP views"),
     THREAD_REFERENCES("threadReferences", 11, "THR references"),
-    POOL_REFERENCES("poolReferences", 8, "PP references");
+    POOL_REFERENCES("poolReferences", 8, "PP references"),
+    EXCEPTION_HANDLERS("exceptionHandlers", 1, "exception handlers");
 
     final String suffix;
     final int version;

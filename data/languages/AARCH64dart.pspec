@@ -15,6 +15,10 @@
     <!-- Dart methods frequently share unqualified names with POSIX C functions
          (read, write, select, open, close, ...). Never impose libc signatures. -->
     <property key="Analyzers.Apply Data Archives" value="false" />
+    <!-- DartFunctionAnalyzer.recoverNoReturns owns Dart no-return proofs and
+         preserves ExceptionHandlers catch blocks. Ghidra's heuristic analyzer
+         rewrites caller bodies via fixupFunctionBody, stripping catch entries. -->
+    <property key="Analyzers.Non-Returning Functions - Discovered" value="false" />
     <property key="emulateInstructionStateModifierClass" value="ghidra.program.emulation.AARCH64EmulateInstructionStateModifier" />
     <property key="pcodeInjectLibraryClass" value="ghidart.analysis.DartPcodeInjectLibrary" />
     <property key="useropLibs" value="aarch64,ghidart.pool" />

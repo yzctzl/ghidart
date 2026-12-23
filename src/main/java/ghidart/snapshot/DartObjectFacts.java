@@ -359,10 +359,12 @@ public final class DartObjectFacts {
         ? obj.get(key).getAsString() : null;
   }
 
-  /** True iff every L2 Function owning {@code entry} is a ClosureFunction whose
-   * FunctionType declares a non-void result. Closures invoked via ClosureCallInstr
-   * always return a boxed tagged word in x0/RAX when non-void. */
-  public boolean isNonVoidClosureCode(Address entry) {
+  /** True iff every L2 Function owning {@code entry} is proved to return a
+   * boxed word in x0/RAX: either a ClosureFunction whose FunctionType declares
+   * a non-void result, or a FieldInitializer (invoked by InitStaticFieldStub /
+   * InitLateStaticFieldStub which always stores x0/RAX into the static field
+   * table) whose FunctionType, if present, is not void_type. */
+  public boolean isNonVoidWordCode(Address entry) {
     if (entry == null) return false;
     boolean sawFunction = false;
     for (var ref : DartObjectGraph.to(program, entry)) {
@@ -370,14 +372,29 @@ public final class DartObjectFacts {
       if (obj == null || !obj.has("functionInfo") || !obj.get("functionInfo").isJsonObject()) continue;
       sawFunction = true;
       var info = obj.getAsJsonObject("functionInfo");
-      if (!"ClosureFunction".equals(str(info, "role"))) return false;
+      String fnRole = str(info, "role");
+      boolean isFieldInit = "FieldInitializer".equals(fnRole);
+      if (!"ClosureFunction".equals(fnRole) && !isFieldInit) return false;
       int sigRef = info.has("signatureRefId") ? info.get("signatureRefId").getAsInt() : -1;
-      if (sigRef <= 0) return false;
+      if (sigRef <= 0) {
+        if (isFieldInit) continue;
+        return false;
+      }
       var sigAddr = refAddress(ref.getFromAddress(), sigRef);
       var sigObj = jsonAt(sigAddr);
-      if (sigObj == null) return false;
+      if (sigObj == null) {
+        if (isFieldInit) continue;
+        return false;
+      }
+      if ("null".equals(str(sigObj, "baseRole"))) {
+        if (isFieldInit) continue;
+        return false;
+      }
       int resultRef = functionTypeResultRef(sigAddr, sigObj);
-      if (resultRef <= 0) return false;
+      if (resultRef <= 0) {
+        if (isFieldInit) continue;
+        return false;
+      }
       var res = resolve(refAddress(sigAddr, resultRef));
       if (res == null || res.json() == null) return false;
       String role = baseRole(res);
@@ -390,6 +407,185 @@ public final class DartObjectFacts {
       if (!isType) return false;
     }
     return sawFunction;
+  }
+
+  /**
+   * For a GDT-dispatched virtual instance method/getter at {@code entry},
+   * find a concrete peer implementation (ancestor first, else sibling sharing a
+   * non-Object superclass) occupying the exact same GDT selector
+   * ({@code mySlot - myCid == peerSlot - peerCid}) with the same interned
+   * {@code nameRefId}. Returns empty unless every L2 Function owning
+   * {@code entry} resolves to such a peer.
+   */
+  public java.util.List<Address> inheritedDispatchImplementations(Address entry) {
+    if (entry == null) return java.util.List.of();
+    var mySlots = dispatchSlots(entry);
+    if (mySlots.isEmpty()) return java.util.List.of();
+    var results = new java.util.ArrayList<Address>();
+    boolean sawFunction = false;
+    for (var ref : DartObjectGraph.to(program, entry)) {
+      var fnAddr = ref.getFromAddress();
+      var obj = jsonAt(fnAddr);
+      if (obj == null || !obj.has("functionInfo") || !obj.get("functionInfo").isJsonObject()) continue;
+      sawFunction = true;
+      var info = obj.getAsJsonObject("functionInfo");
+      if (info.has("isStatic") && info.get("isStatic").getAsBoolean()) return java.util.List.of();
+      String role = str(info, "role");
+      if (!"RegularFunction".equals(role) && !"GetterFunction".equals(role)
+          && !"ImplicitGetter".equals(role)) return java.util.List.of();
+      int ownerRef = info.has("ownerRefId") ? info.get("ownerRefId").getAsInt() : -1;
+      int nameRef = info.has("nameRefId") ? info.get("nameRefId").getAsInt() : -1;
+      if (ownerRef <= 1 || nameRef <= 1) return java.util.List.of();
+      var ownerCls = resolve(refAddress(fnAddr, ownerRef));
+      long myCid = classIdOf(ownerCls);
+      if (myCid < 0) return java.util.List.of();
+      var ancestors = ancestorClasses(ownerCls);
+      Address peer = findAncestorDispatchImpl(entry, ancestors, myCid, nameRef, mySlots);
+      if (peer == null) {
+        peer = findSiblingDispatchImpl(entry, fnAddr, ownerCls, ancestors, myCid, nameRef, mySlots);
+      }
+      if (peer == null) return java.util.List.of();
+      results.add(peer);
+    }
+    return sawFunction ? results : java.util.List.of();
+  }
+
+  private record ClassNode(Address address, int refId, long cid, boolean hasSuper) {}
+
+  private java.util.List<ClassNode> ancestorClasses(ResolvedObject ownerCls) {
+    var chain = new java.util.ArrayList<ClassNode>();
+    var cur = ownerCls;
+    var visited = new java.util.HashSet<Address>();
+    visited.add(cur.address());
+    for (int depth = 0; depth < 8; depth++) {
+      var obj = cur.json().getAsJsonObject("object");
+      int superTypeRef = obj.has("superTypeRefId") ? obj.get("superTypeRefId").getAsInt() : -1;
+      if (superTypeRef <= 1) break;
+      var st = resolve(refAddress(cur.address(), superTypeRef));
+      if (st == null || st.json() == null || !st.json().has("typeClassRef")) break;
+      int superClsRef = st.json().get("typeClassRef").getAsInt();
+      if (superClsRef <= 1) break;
+      var superCls = resolve(refAddress(st.address(), superClsRef));
+      long superCid = classIdOf(superCls);
+      if (superCid < 0 || !visited.add(superCls.address())) break;
+      var superObj = superCls.json().getAsJsonObject("object");
+      boolean superHasSuper = superObj.has("superTypeRefId")
+          && superObj.get("superTypeRefId").getAsInt() > 1;
+      chain.add(new ClassNode(superCls.address(), superClsRef, superCid, superHasSuper));
+      cur = superCls;
+    }
+    return chain;
+  }
+
+  private Address findAncestorDispatchImpl(Address entry, java.util.List<ClassNode> ancestors,
+      long myCid, int nameRef, java.util.Set<Long> mySlots) {
+    for (var superCls : ancestors) {
+      Address match = matchClassDispatchMethod(entry, superCls.address(), superCls.refId(),
+          superCls.cid(), myCid, nameRef, mySlots);
+      if (match != null) return match;
+    }
+    return null;
+  }
+
+  private Address findSiblingDispatchImpl(Address entry, Address fnAddr, ResolvedObject ownerCls,
+      java.util.List<ClassNode> myAncestors, long myCid, int nameRef, java.util.Set<Long> mySlots) {
+    // Require a shared non-root ancestor (every class except dart:core::Object
+    // has superTypeRefId > 1), so unrelated Object subclasses never pair.
+    var sharedAncestors = new java.util.HashSet<Address>();
+    for (var a : myAncestors) {
+      if (a.hasSuper()) sharedAncestors.add(a.address());
+    }
+    if (sharedAncestors.isEmpty()) return null;
+    Address nameAddr = refAddress(fnAddr, nameRef);
+    int checked = 0;
+    for (var ref : DartObjectGraph.to(program, nameAddr)) {
+      if (++checked > 512) break;
+      var pfnAddr = ref.getFromAddress();
+      var pfnObj = jsonAt(pfnAddr);
+      if (pfnObj == null || !pfnObj.has("functionInfo")
+          || !pfnObj.get("functionInfo").isJsonObject()) continue;
+      var pinfo = pfnObj.getAsJsonObject("functionInfo");
+      if (pinfo.has("isStatic") && pinfo.get("isStatic").getAsBoolean()) continue;
+      int pName = pinfo.has("nameRefId") ? pinfo.get("nameRefId").getAsInt() : -1;
+      int pOwner = pinfo.has("ownerRefId") ? pinfo.get("ownerRefId").getAsInt() : -1;
+      if (pName != nameRef || pOwner <= 1) continue;
+      Address peerEntry = functionCodeEntry(pfnAddr);
+      if (peerEntry == null || peerEntry.equals(entry)) continue;
+      var peerCls = resolve(refAddress(pfnAddr, pOwner));
+      long peerCid = classIdOf(peerCls);
+      if (peerCid < 0 || peerCls.address().equals(ownerCls.address())) continue;
+      var peerSlots = dispatchSlots(peerEntry);
+      if (!sharesSelector(mySlots, myCid, peerSlots, peerCid)) continue;
+      boolean related = false;
+      for (var pa : ancestorClasses(peerCls)) {
+        if (sharedAncestors.contains(pa.address())) {
+          related = true;
+          break;
+        }
+      }
+      if (related) return peerEntry;
+    }
+    return null;
+  }
+
+  private Address matchClassDispatchMethod(Address entry, Address superClsAddr, int superClsRef,
+      long superCid, long myCid, int nameRef, java.util.Set<Long> mySlots) {
+    Address matched = null;
+    for (var ref : DartObjectGraph.to(program, superClsAddr)) {
+      var sfnObj = jsonAt(ref.getFromAddress());
+      if (sfnObj == null || !sfnObj.has("functionInfo")
+          || !sfnObj.get("functionInfo").isJsonObject()) continue;
+      var sinfo = sfnObj.getAsJsonObject("functionInfo");
+      if (sinfo.has("isStatic") && sinfo.get("isStatic").getAsBoolean()) continue;
+      int sOwner = sinfo.has("ownerRefId") ? sinfo.get("ownerRefId").getAsInt() : -1;
+      int sName = sinfo.has("nameRefId") ? sinfo.get("nameRefId").getAsInt() : -1;
+      if (sOwner != superClsRef || sName != nameRef) continue;
+      Address superEntry = functionCodeEntry(ref.getFromAddress());
+      if (superEntry == null || superEntry.equals(entry)) continue;
+      var superSlots = dispatchSlots(superEntry);
+      if (!sharesSelector(mySlots, myCid, superSlots, superCid)) continue;
+      if (matched != null && !matched.equals(superEntry)) return null;
+      matched = superEntry;
+    }
+    return matched;
+  }
+
+  private java.util.Set<Long> dispatchSlots(Address entry) {
+    var slots = new java.util.HashSet<Long>();
+    for (var ref : DartObjectGraph.to(program, entry)) {
+      var obj = jsonAt(ref.getFromAddress());
+      if (obj != null && "DispatchCodeIndex".equals(str(obj, "kind")) && obj.has("index")) {
+        slots.add(obj.get("index").getAsLong());
+      }
+    }
+    return slots;
+  }
+
+  private static boolean sharesSelector(java.util.Set<Long> mySlots, long myCid,
+      java.util.Set<Long> superSlots, long superCid) {
+    for (long ms : mySlots) {
+      long target = (ms - myCid) + superCid;
+      if (superSlots.contains(target)) return true;
+    }
+    return false;
+  }
+
+  private static long classIdOf(ResolvedObject cls) {
+    if (cls == null || cls.json() == null || !cls.json().has("object")
+        || !cls.json().get("object").isJsonObject()) return -1;
+    var obj = cls.json().getAsJsonObject("object");
+    return obj.has("classId") ? obj.get("classId").getAsLong() : -1;
+  }
+
+  private Address functionCodeEntry(Address fnRecord) {
+    Address found = null;
+    for (var edge : DartObjectGraph.from(program, fnRecord)) {
+      Address to = edge.getToAddress();
+      if (program.getFunctionManager().getFunctionAt(to) == null) continue;
+      if (found != null && !found.equals(to)) return null;
+      found = to;
+    }
+    return found;
   }
 
   private int functionTypeResultRef(Address sigAddr, JsonObject sigObj) {

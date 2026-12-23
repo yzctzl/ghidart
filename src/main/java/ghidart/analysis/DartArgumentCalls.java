@@ -67,14 +67,14 @@ final class DartArgumentCalls {
     var desc = DartArguments.read(facts, load.getAddress());
     if (desc == null || DartFunctionAnalyzer.incomplete(target)) return null;
     if (!stores(caller, load, desc.stack().size(), null, null, -1)) return null;
-    var layout = wordLayout(target, desc);
+    var layout = wordLayout(caller, call, target, desc);
     if (layout == null && !desc.stack().isEmpty()) {
       pending.add(new Pending(caller, call, target, desc));
     }
     return layout;
   }
 
-  private Layout wordLayout(Function target, DartArguments desc) {
+  private Layout wordLayout(Function caller, Instruction call, Function target, DartArguments desc) {
     // A descriptor describes inputs only. Leave established non-word
     // results (including FP and void) to their own calling convention.
     var result = target.getReturn().getVariableStorage();
@@ -94,8 +94,67 @@ final class DartArgumentCalls {
     }
     names.add("descriptor");
     names.addAll(desc.stack());
-    if (!readsInputs(target, missing)) return null;
+    if (!readsInputs(target, new HashSet<>(missing))
+        && !forwardedDescriptorInputs(caller, call, target, missing)) return null;
     return new Layout(name, names);
+  }
+
+  // Forwarding optional-argument wrappers (e.g. Process.run -> _runNonInteractiveProcess
+  // -> _ProcessImpl._start) unpack ARGS in their entry block and pass CPU positional
+  // registers unchanged to a deeper helper. When the wrapper proves it uses the
+  // descriptor ABI by reading ARGS, accept caller-side all-paths definitions of every
+  // proposed CPU input so long as no floating-point positional argument is prepared
+  // and the caller does not immediately consume a floating-point result.
+  private boolean forwardedDescriptorInputs(Function caller, Instruction call, Function target,
+      HashSet<Register> missing) {
+    if (missing.isEmpty() || !readsArgs(target) || readsFloatResultAfter(caller, call)) return false;
+    for (var reg : missing) {
+      if (DartRegisterLiveness.mustDefine(program, caller, call, reg.getBaseRegister())
+          != DartRegisterLiveness.State.DEFINED) return false;
+    }
+    for (var fpName : DartTarget.of(program).abi().fpPositional()) {
+      var fpReg = program.getRegister(fpName);
+      if (fpReg != null && DartRegisterLiveness.preparedArg(program, caller, call,
+          fpReg.getBaseRegister()) != DartRegisterLiveness.State.ABSENT) return false;
+    }
+    return true;
+  }
+
+  private boolean readsArgs(Function target) {
+    var at = program.getListing().getInstructionAt(target.getEntryPoint());
+    for (int i = 0; i < BLOCK_LIMIT && at != null && target.getBody().contains(at.getAddress()); i++) {
+      for (var input : at.getInputObjects()) {
+        if (input instanceof Register reg && args.equals(reg.getBaseRegister())) return true;
+      }
+      for (var out : at.getResultObjects()) {
+        if (out instanceof Register reg && args.equals(reg.getBaseRegister())) return false;
+      }
+      var flow = at.getFlowType();
+      if (flow.isCall() || flow.isTerminal()) break;
+      if (!flow.isFallthrough() && !flow.isConditional()) break;
+      var fall = at.getFallThrough();
+      at = fall == null ? null : program.getListing().getInstructionAt(fall);
+    }
+    return false;
+  }
+
+  private boolean readsFloatResultAfter(Function caller, Instruction call) {
+    var fpStorage = DartTarget.resultStorage(program, DoubleDataType.dataType);
+    var fpReg = fpStorage.getRegister();
+    if (fpReg == null || call.getFallThrough() == null) return false;
+    var fpBase = fpReg.getBaseRegister();
+    var at = program.getListing().getInstructionAt(call.getFallThrough());
+    for (int i = 0; i < 8 && at != null && caller.getBody().contains(at.getAddress()); i++) {
+      for (var input : at.getInputObjects()) {
+        if (input instanceof Register reg && fpBase.equals(reg.getBaseRegister())) return true;
+      }
+      for (var out : at.getResultObjects()) {
+        if (out instanceof Register reg && fpBase.equals(reg.getBaseRegister())) return false;
+      }
+      if (!at.getFlowType().isFallthrough()) break;
+      at = at.getNext();
+    }
+    return false;
   }
 
   private record Pending(Function caller, Instruction call, Function target, DartArguments desc) {}
@@ -214,7 +273,10 @@ final class DartArgumentCalls {
     return new Layout("__dart_args_0", names);
   }
 
-  private record DispatchHeader(Instruction header, Register receiver, Instruction smiJoin) {}
+  private record DispatchHeader(Instruction header, Register receiver,
+      Instruction smiJoin, Instruction smiStart) {
+    Instruction anchor() { return smiJoin != null ? smiJoin : header; }
+  }
 
   private DispatchHeader matchDispatch(Function caller, Instruction call, Instruction load) {
     if (facts == null) return null;
@@ -293,7 +355,7 @@ final class DartArgumentCalls {
       var desc = DartArguments.read(facts, descriptor.getAddress());
       if (desc == null) return null;
       if (desc.registers() == 0 && desc.stackReceiverSlot() >= 0) {
-        if (!stores(caller, load, desc.stack().size(), dispatch.header(),
+        if (!stores(caller, load, desc.stack().size(), dispatch,
             dispatch.receiver(), desc.stackReceiverSlot())) return null;
         return stackLayout(desc, "receiver");
       }
@@ -333,9 +395,10 @@ final class DartArgumentCalls {
       missing.add(reg);
     }
     if (n > 1) {
+      var stopAt = dispatch.smiStart() != null ? dispatch.smiStart() : dispatch.header();
       var at = load;
       for (int i = 0; i < BLOCK_LIMIT; i++) {
-        at = previous(caller, at);
+        at = previousStep(caller, at, dispatch);
         if (at == null) break;
         for (var out : at.getResultObjects()) {
           if (!(out instanceof Register reg)) continue;
@@ -343,7 +406,7 @@ final class DartArgumentCalls {
           if (isFloatArgRegister(base)) return null;
           missing.remove(base);
         }
-        if (missing.isEmpty() && at.getAddress().compareTo(dispatch.header().getAddress()) <= 0) break;
+        if (missing.isEmpty() && at.getAddress().compareTo(stopAt.getAddress()) <= 0) break;
       }
       if (!missing.isEmpty()) return null;
     }
@@ -424,11 +487,12 @@ final class DartArgumentCalls {
     int receiverSlot = -1;
     boolean sawHeader = dispatch.smiJoin() != null;
     boolean clobberedReceiver = false;
+    var anchor = dispatch.anchor();
     var at = load;
     for (int i = 0; i < BLOCK_LIMIT; i++) {
-      at = previous(caller, at);
+      at = previousStep(caller, at, dispatch);
       if (at == null) break;
-      boolean isHeader = dispatch.header() != null && at.getAddress().equals(dispatch.header().getAddress());
+      boolean isHeader = anchor != null && at.getAddress().equals(anchor.getAddress());
       for (var out : at.getResultObjects()) {
         if (!(out instanceof Register reg)) continue;
         if (reg.getBaseRegister().equals(sp)) { at = null; break; }
@@ -502,7 +566,7 @@ final class DartArgumentCalls {
     var mem = header.getOpObjects(1);
     if (mem.length != 2 || !(mem[0] instanceof Register receiver)
         || !(mem[1] instanceof Scalar offset) || offset.getSignedValue() != -1) return null;
-    return new DispatchHeader(header, receiver, smiJoin);
+    return new DispatchHeader(header, receiver, smiJoin, null);
   }
 
   // EmitLoadClassId on a nullable/Smi receiver branches around [recv - 1]
@@ -527,7 +591,9 @@ final class DartArgumentCalls {
         if (shift.getRegister(0) == null
             || !shift.getRegister(0).getBaseRegister().equals(cidReg.getBaseRegister())) return null;
         var header = headerFromShift(caller, shift, bits, join);
-        if (header == null) return null;
+        if (header == null || cidReg.getBaseRegister().equals(header.receiver().getBaseRegister())) {
+          return null;
+        }
         if (arm) {
           if (!"tbz".equals(branch.getMnemonicString()) || !immediate(branch, 1, 0)
               || branch.getRegister(0) == null
@@ -536,7 +602,7 @@ final class DartArgumentCalls {
           if (smi == null || !"mov".equals(smi.getMnemonicString())
               || !cidReg.getBaseRegister().equals(smi.getRegister(0) == null ? null : smi.getRegister(0).getBaseRegister())
               || smi.getScalar(1) == null) return null;
-          return header;
+          return new DispatchHeader(header.header(), header.receiver(), join, smi);
         }
         // x64: TEST reg8, 1; [MOV cidReg, kSmiCid]; JZ join; MOV r32,[reg-1]; SHR r32,12
         // (MOV preserves EFLAGS, so x64 codegen often places MOV cid, kSmiCid between TEST and JZ.)
@@ -551,7 +617,7 @@ final class DartArgumentCalls {
         if (test == null || !"TEST".equals(test.getMnemonicString()) || !immediate(test, 1, 1)
             || test.getRegister(0) == null
             || !test.getRegister(0).getBaseRegister().equals(header.receiver())) return null;
-        return header;
+        return new DispatchHeader(header.header(), header.receiver(), join, test);
       }
       var prev = join.getPrevious();
       if (prev == null || !join.getAddress().equals(prev.getFallThrough())
@@ -760,17 +826,18 @@ final class DartArgumentCalls {
   }
 
   // Inspect stores before the decompiler deletes unused outgoing slots.
-  private boolean stores(Function caller, Instruction at, int words, Instruction header,
+  private boolean stores(Function caller, Instruction at, int words, DispatchHeader dispatch,
       Register receiver, int receiverSlot) {
     if (words == 0) return true;
+    var anchor = dispatch == null ? null : dispatch.anchor();
     var slots = new java.util.BitSet();
-    boolean sawHeader = header == null;
+    boolean sawHeader = anchor == null;
     SlotOrigin receiverOrigin = null;
     Register pendingOriginReg = null;
     for (int i = 0; i < BLOCK_LIMIT; i++) {
-      at = previous(caller, at);
+      at = previousStep(caller, at, dispatch);
       if (at == null) return false;
-      boolean readsHeader = header != null && at.getAddress().equals(header.getAddress());
+      boolean readsHeader = anchor != null && at.getAddress().equals(anchor.getAddress());
       if (receiverOrigin != null && clobbersOrigin(at, receiverOrigin)) return false;
       for (var out : at.getResultObjects()) {
         if (!(out instanceof Register reg)) continue;
@@ -793,7 +860,7 @@ final class DartArgumentCalls {
         if (sawHeader == slots.get(receiverSlot) && !(readsHeader && slots.get(receiverSlot))) continue;
         // A closure can be copied into x0/RAX or reloaded from the same frame/pool
         // slot after its stack argument slot was written via a scratch register.
-        if (header != null) return false;
+        if (anchor != null) return false;
         if (receiver.equals(at.getRegister(0))
             && List.of("mov", "MOV").contains(at.getMnemonicString())
             && at.getRegister(1) != null && at.getRegister(1).getMinimumByteSize() == 8) {
@@ -820,6 +887,14 @@ final class DartArgumentCalls {
       }
     }
     return false;
+  }
+
+  private Instruction previousStep(Function caller, Instruction at, DispatchHeader dispatch) {
+    if (dispatch != null && dispatch.smiJoin() != null && dispatch.smiStart() != null
+        && at.getAddress().equals(dispatch.smiJoin().getAddress())) {
+      return previous(caller, dispatch.smiStart());
+    }
+    return previous(caller, at);
   }
 
   private Instruction previous(Function caller, Instruction at) {

@@ -13,6 +13,7 @@ import ghidra.framework.options.ToolOptions;
 import ghidra.program.database.ProgramDB;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.data.DoubleDataType;
 import ghidra.program.model.lang.CompilerSpecID;
 import ghidra.program.model.lang.LanguageID;
 import ghidra.program.model.listing.Function;
@@ -48,7 +49,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
     int tx = p.startTransaction("Task fixtures");
     try {
       p.getMemory()
-          .createInitializedBlock("code", a(0x1000), 0x4000, (byte) 0, monitor, false)
+          .createInitializedBlock("code", a(0x1000), 0x5000, (byte) 0, monitor, false)
           .setExecute(true);
       require(!ghidart.analysis.DartStartupAnalyzer.hasResults(p), "unexpected initial facts");
       verifyTarget();
@@ -95,15 +96,16 @@ public class VerifyDartTaskFlow extends GhidraScript {
 
       Address root = p.getAddressFactory().getAddressSpace("OTHER").getAddress(0x200000000L);
       var block = p.getMemory().createInitializedBlock(
-          "DartObjects_isolate", root, 0x100, (byte) 0, monitor, false);
+          "DartObjects_isolate", root, 0x400, (byte) 0, monitor, false);
       block.setArtificial(true);
       var facts = p.getUsrPropertyManager().createStringPropertyMap("ghidart.L2.objects.v1");
       verifyRc7Regressions(root, facts);
       verifyTryCatchRecovery();
+      verifyRc8Regressions(root, facts);
       facts.add(root,
           "{\"kind\":\"DispatchCodeIndex\",\"name\":\"dispatch[104]\",\"value\":1,\"target\":"
           + "\"00001800\"}");
-      var pool = p.getMemory().createUninitializedBlock("DartSlots_PP", a(0x5000), 16, true);
+      var pool = p.getMemory().createUninitializedBlock("DartSlots_PP", a(0x6000), 16, true);
       var slotAddress = pool.getStart();
       var exported = p.getUsrPropertyManager().createStringPropertyMap(B4aFacts.POOL_FACTS);
       exported.add(slotAddress, "{\"stable\":true,\"string\":\"hello\"}");
@@ -1109,6 +1111,196 @@ public class VerifyDartTaskFlow extends GhidraScript {
     } finally {
       dc.dispose();
     }
+  }
+
+  private void verifyRc8Regressions(Address root,
+      ghidra.program.model.util.StringPropertyMap facts) throws Exception {
+    p.getOptions("ghidart.L2").setInt("isolate.cidBits", 20);
+    p.getOptions("ghidart.L2").setString("ghidart.L2.isolate.cids",
+        "{\"immutableArray\":91,\"array\":90,\"type\":49,\"functionType\":50,\"clazz\":5,\"function\":7}");
+
+    // --- RC-8a: Direct ArgumentsDescriptor call to a forwarding wrapper ---
+    facts.add(root.add(40 * 8), "{\"baseRole\":\"null\"}");
+    facts.add(root.add(41 * 8), "{\"integer\":0}");
+    facts.add(root.add(42 * 8), "{\"integer\":2}");
+    // ImmutableArray [typeArgs=null, types=0, count=2, size=0, pos=2, sentinel=null] -> 2 reg args, 0 stack
+    facts.add(root.add(43 * 8),
+        "{\"serialized\":{\"refId\":43,\"cid\":91,\"references\":[40,41,42,41,42,40]}}");
+    facts.add(root.add(44 * 8),
+        "{\"kind\":\"TAGGED\",\"index\":5,\"bits\":0,\"stableTaggedBits\":0,\"poolRef\":42}");
+    DartObjectGraph.link(p, root.add(44 * 8), root.add(43 * 8), RefType.DATA);
+
+    fn(0x5000, "rc8_fwd_deep", "add x0,x1,x2", "ret");
+    // Forwarding wrapper reads ARGS in its entry block but never reads x1/x2 directly.
+    var fwdWrap = fn(0x5020, "rc8_fwd_wrap",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldur x0,[x4,#0x1f]", "bl 0x5000",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var fwdOk = fn(0x5050, "rc8_fwd_caller_ok",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "mov x1,#11", "mov x2,#22", "ldr x4,[x27,#0x28]", "bl 0x5020",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var fwdFpNeg = fn(0x5080, "rc8_fwd_caller_fp_neg",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "mov x1,#11", "mov x2,#22", "ldr d0,[x27,#0x8]", "ldr x4,[x27,#0x28]", "bl 0x5020",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    DartObjectGraph.link(p, a(0x5060), root.add(44 * 8), RefType.READ);
+    DartObjectGraph.link(p, a(0x5094), root.add(44 * 8), RefType.READ);
+
+    // --- RC-8b: Smi-guarded stack-passed ArgumentsDescriptor GDT dispatch ---
+    facts.add(root.add(45 * 8),
+        "{\"kind\":\"BaseObject\",\"baseRole\":\"cached_vm_object_1\",\"cachedDescriptor\":{\"types\":0,\"count\":1}}");
+    facts.add(root.add(46 * 8),
+        "{\"kind\":\"TAGGED\",\"index\":6,\"bits\":0,\"stableTaggedBits\":0,\"poolRef\":42}");
+    DartObjectGraph.link(p, root.add(46 * 8), root.add(45 * 8), RefType.DATA);
+
+    // Positive 1: stack store at Smi-guard join (like getDeviceName stdout.toString()).
+    var smiPost = fn(0x50c0, "rc8_smi_stack_post",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "sub x15,x15,#0x10",
+        "mov x0,#0x3c", "tbz w1,#0,0x50dc",
+        "ldur x0,[x1,#-1]", "ubfx x0,x0,#12,#20",
+        "str x1,[x15]", "ldr x4,[x27,#0x30]",
+        "add x30,x0,#0x10", "ldr x30,[x21,x30,LSL #3]", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // Positive 2: stack store BEFORE Smi-guard diamond.
+    var smiPre = fn(0x5110, "rc8_smi_stack_pre",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "sub x15,x15,#0x10",
+        "str x1,[x15]", "mov x0,#0x3c", "tbz w1,#0,0x5130",
+        "ldur x0,[x1,#-1]", "ubfx x0,x0,#12,#20",
+        "ldr x4,[x27,#0x30]", "add x30,x0,#0x10", "ldr x30,[x21,x30,LSL #3]", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // Negative: receiver clobbered between Smi-guard join and stack store.
+    var smiClob = fn(0x5160, "rc8_smi_stack_clobber_neg",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "sub x15,x15,#0x10",
+        "mov x0,#0x3c", "tbz w1,#0,0x517c",
+        "ldur x0,[x1,#-1]", "ubfx x0,x0,#12,#20",
+        "mov x1,#5", "str x1,[x15]", "ldr x4,[x27,#0x30]",
+        "add x30,x0,#0x10", "ldr x30,[x21,x30,LSL #3]", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    DartObjectGraph.link(p, a(0x50e0), root.add(46 * 8), RefType.READ);
+    DartObjectGraph.link(p, a(0x5130), root.add(46 * 8), RefType.READ);
+    DartObjectGraph.link(p, a(0x5184), root.add(46 * 8), RefType.READ);
+
+    // --- RC-8c: FieldInitializer, closure-tail caller, and GDT selector overrides ---
+    var fieldInit = fn(0x51b0, "rc8_field_init",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var extCallee = fn(0x51e0, "rc8_ext_callee",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var extClosure = fn(0x5210, "rc8_ext_closure",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "bl 0x51e0",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var superWord = fn(0x5240, "rc8_super_word", "mov x0,#42", "ret");
+    var subWord = fn(0x5260, "rc8_sub_word",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var superDbl = fn(0x5280, "rc8_super_dbl", "ldr d0,[x27,#0x8]", "ret");
+    var subDbl = fn(0x52a0, "rc8_sub_dbl",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var superVoid = fn(0x52c0, "rc8_super_void", "ret");
+    var subVoid = fn(0x52e0, "rc8_sub_void",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var sibWord = fn(0x5300, "rc8_sib_word", "mov x0,#7", "ret");
+    var subSib = fn(0x5320, "rc8_sub_sib",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+
+    // L2 hierarchy: Object(50,cid=102) <- Super(52,cid=190) <- { Sub(54,cid=200), Sibling(55,cid=201) }
+    facts.add(root.add(50 * 8), "{\"kind\":\"Class\",\"object\":{\"refId\":50,\"classId\":102,\"superTypeRefId\":1}}");
+    facts.add(root.add(51 * 8), "{\"type\":{\"refId\":51,\"cid\":49},\"typeClassRef\":50}");
+    facts.add(root.add(52 * 8), "{\"kind\":\"Class\",\"object\":{\"refId\":52,\"classId\":190,\"superTypeRefId\":51}}");
+    facts.add(root.add(53 * 8), "{\"type\":{\"refId\":53,\"cid\":49},\"typeClassRef\":52}");
+    facts.add(root.add(54 * 8), "{\"kind\":\"Class\",\"object\":{\"refId\":54,\"classId\":200,\"superTypeRefId\":53}}");
+    facts.add(root.add(55 * 8), "{\"kind\":\"Class\",\"object\":{\"refId\":55,\"classId\":201,\"superTypeRefId\":53}}");
+    // Non-void signature (ref 56 -> type 51)
+    facts.add(root.add(56 * 8), "{\"signature\":{\"refId\":56,\"numFixed\":0,\"numOptional\":0,\"hasImplicit\":false,\"resultTypeRefId\":51}}");
+    // FieldInitializer & ClosureFunction
+    facts.add(root.add(57 * 8), "{\"kind\":\"Function\",\"functionInfo\":{\"refId\":57,\"ownerRefId\":0,\"nameRefId\":60,\"signatureRefId\":1,\"isStatic\":true,\"hasThis\":false,\"role\":\"FieldInitializer\"}}");
+    DartObjectGraph.link(p, root.add(57 * 8), fieldInit.getEntryPoint(), RefType.DATA);
+    facts.add(root.add(58 * 8), "{\"kind\":\"Function\",\"functionInfo\":{\"refId\":58,\"ownerRefId\":0,\"nameRefId\":60,\"signatureRefId\":56,\"isStatic\":false,\"hasThis\":false,\"role\":\"ClosureFunction\"}}");
+    DartObjectGraph.link(p, root.add(58 * 8), extClosure.getEntryPoint(), RefType.DATA);
+    // Interned method names: 60=wordProp, 61=dblProp, 62=voidMeth, 63=sibProp
+    for (int r = 60; r <= 63; r++) facts.add(root.add(r * 8), "{\"kind\":\"String\"}");
+    // Helper to wire Function + owner + name + DispatchCodeIndex
+    long[][] methods = {
+        {70, 52, 60, 240, 0x5240}, {71, 54, 60, 250, 0x5260}, // sel = 50 (word)
+        {72, 52, 61, 250, 0x5280}, {73, 54, 61, 260, 0x52a0}, // sel = 60 (double)
+        {74, 52, 62, 260, 0x52c0}, {75, 54, 62, 270, 0x52e0}, // sel = 70 (void)
+        {76, 55, 63, 281, 0x5300}, {77, 54, 63, 280, 0x5320}, // sel = 80 (sibling word)
+    };
+    for (int i = 0; i < methods.length; i++) {
+      long fnRef = methods[i][0], clsRef = methods[i][1], nameRef = methods[i][2],
+          slot = methods[i][3], codeOff = methods[i][4];
+      long dciRef = 80 + i;
+      facts.add(root.add(fnRef * 8), "{\"kind\":\"Function\",\"functionInfo\":{\"refId\":" + fnRef
+          + ",\"ownerRefId\":" + clsRef + ",\"nameRefId\":" + nameRef
+          + ",\"signatureRefId\":1,\"isStatic\":false,\"hasThis\":true,\"role\":\"GetterFunction\"}}");
+      DartObjectGraph.link(p, root.add(fnRef * 8), a(codeOff), RefType.DATA);
+      DartObjectGraph.link(p, root.add(fnRef * 8), root.add(clsRef * 8), RefType.DATA);
+      DartObjectGraph.link(p, root.add(fnRef * 8), root.add(nameRef * 8), RefType.DATA);
+      facts.add(root.add(dciRef * 8), "{\"kind\":\"DispatchCodeIndex\",\"index\":" + slot
+          + ",\"name\":\"dispatch[" + slot + "]\",\"target\":\"" + a(codeOff) + "\"}");
+      DartObjectGraph.link(p, root.add(dciRef * 8), a(codeOff), RefType.DATA);
+    }
+
+    // Notice rc8_fwd_deep and super/sib targets are NOT in `entries`: RC-8a must
+    // still protect fwdOk, and RC-8c must resolve super/sib returns on demand.
+    var entries = new AddressSet();
+    for (var f : new Function[] {fwdWrap, fwdOk, fwdFpNeg, smiPost, smiPre, smiClob,
+        fieldInit, extCallee, subWord, subDbl, subVoid, subSib}) {
+      entries.add(f.getEntryPoint());
+    }
+    var log = new MessageLog();
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, entries, monitor, log), log.toString());
+
+    // Verify RC-8a
+    var fwdSig = readOverride(a(0x5064));
+    require(fwdSig != null && "__dart_args_2".equals(fwdSig.getCallingConventionName())
+        && fwdSig.getArguments().length == 3,
+        "ARM64 forwarding descriptor wrapper must recover __dart_args_2: " + fwdSig);
+    require(readOverride(a(0x5098)) == null,
+        "ARM64 forwarding descriptor call with prepared d0 must NOT install CPU-only __dart_args_2");
+
+    // Verify RC-8b
+    var postSig = readOverride(a(0x50ec));
+    require(postSig != null && "__dart_args_0".equals(postSig.getCallingConventionName())
+        && postSig.getArguments().length == 2
+        && "receiver".equals(postSig.getArguments()[1].getName()),
+        "ARM64 Smi-guarded stack descriptor GDT (post-join store) failed: " + postSig);
+    var preSig = readOverride(a(0x513c));
+    require(preSig != null && "__dart_args_0".equals(preSig.getCallingConventionName())
+        && preSig.getArguments().length == 2
+        && "receiver".equals(preSig.getArguments()[1].getName()),
+        "ARM64 Smi-guarded stack descriptor GDT (pre-diamond store) failed: " + preSig);
+    require(readOverride(a(0x5190)) == null,
+        "ARM64 Smi-guarded stack GDT with clobbered receiver must NOT match");
+
+    // Verify RC-8c
+    var word = DartTarget.wordResult(p);
+    var dbl = DartTarget.resultStorage(p, DoubleDataType.dataType);
+    require(fieldInit.getReturn().getVariableStorage().equals(word),
+        "ARM64 FieldInitializer indirect tail must recover x0 word: "
+            + fieldInit.getPrototypeString(false, true));
+    require(extCallee.getReturn().getVariableStorage().equals(word),
+        "ARM64 callee tail-returned by non-void ClosureFunction must recover x0 word: "
+            + extCallee.getPrototypeString(false, true));
+    require(subWord.getReturn().getVariableStorage().equals(word),
+        "ARM64 GDT ancestor word override must recover x0 word: "
+            + subWord.getPrototypeString(false, true));
+    require(subDbl.getReturn().getVariableStorage().equals(dbl)
+        && subDbl.getReturnType() instanceof DoubleDataType,
+        "ARM64 GDT ancestor double override must recover d0 double: "
+            + subDbl.getPrototypeString(false, true));
+    require(subVoid.getReturn().getVariableStorage().isUnassignedStorage(),
+        "ARM64 GDT ancestor void override must stay void: "
+            + subVoid.getPrototypeString(false, true));
+    require(subSib.getReturn().getVariableStorage().equals(word),
+        "ARM64 GDT sibling word override must recover x0 word: "
+            + subSib.getPrototypeString(false, true));
+    require(superWord != null && superDbl != null && superVoid != null && sibWord != null, "used");
   }
 
   private ghidra.program.model.listing.FunctionSignature readOverride(Address site) {

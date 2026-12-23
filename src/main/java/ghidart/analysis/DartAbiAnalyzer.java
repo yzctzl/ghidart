@@ -101,7 +101,7 @@ public final class DartAbiAnalyzer {
    */
   public static AddressSet localCallGraph(Program program, Function root,
       TaskMonitor monitor, MessageLog log) throws CancelledException {
-    final int depthLimit = 2;
+    final int depthLimit = 4;
     final int functionLimit = 128;
     var entries = new AddressSet(root.getEntryPoint());
     var frontier = java.util.List.of(root);
@@ -617,12 +617,8 @@ public final class DartAbiAnalyzer {
               new ghidra.program.model.data.DataType[] {override.getReturnType()}, true, false)[0];
           result = new ParameterImpl(Parameter.RETURN_NAME, override.getReturnType(), storage, program);
         } else if (instruction.getFlowType().isComputed()) {
-          if (!contracts.forwardsWord(function, instruction)) return null;
-          // Lock the proved word return so F5 does not drop an untyped CALLIND
-          // result back to void when re-decompiling the function.
-          result = new ParameterImpl(Parameter.RETURN_NAME,
-              ghidra.program.model.data.UnsignedLongLongDataType.dataType,
-              contracts.word, program);
+          result = contracts.forwardedIndirectResult(function, instruction);
+          if (result == null) return null;
         } else {
           Address[] targets = instruction.getFlows();
           Function callee = targets.length == 1
@@ -696,10 +692,12 @@ public final class DartAbiAnalyzer {
 
     private final int timeoutSeconds;
     private final VariableStorage word;
+    private final VariableStorage floating;
     private final java.util.List<VariableStorage> results;
     private final AddressSet scalar = new AddressSet();
     private final Varnode nullValue;
     private final ghidart.snapshot.DartObjectFacts facts;
+    private final HashSet<Address> inheritedActive = new HashSet<>();
 
     ReturnContracts(Program program, int timeoutSeconds, TaskMonitor monitor) {
       this.program = program;
@@ -708,7 +706,7 @@ public final class DartAbiAnalyzer {
       this.facts = ghidart.snapshot.DartObjectFacts.open(program);
       blocks = new BasicBlockModel(program);
       word = DartTarget.wordResult(program);
-      var floating = DartTarget.resultStorage(program, DoubleDataType.dataType);
+      floating = DartTarget.resultStorage(program, DoubleDataType.dataType);
       // Only preparePairResults may select a joined return. A wrapper
       // forwarding the low field alone must not inherit its callee's pair.
       results = java.util.List.of(word, floating);
@@ -747,18 +745,62 @@ public final class DartAbiAnalyzer {
     }
 
     // An indirect tail call alone proves no return (void functions with unused
-    // results can omit `mov x0, NULL`). Require either independent machine-level
-    // consumption of x0/RAX by a direct caller (up to bounded tail-forwarding),
-    // or — when no direct callers exist — L2 proof that every ClosureFunction
-    // owning this Code has a non-void FunctionType.
-    boolean forwardsWord(Function wrapper, Instruction call) throws CancelledException {
+    // results can omit `mov x0, NULL`). Require independent evidence:
+    //  1. Machine-level consumption of x0/RAX by a direct caller (up to bounded
+    //     tail-forwarding, including callers proved to return a boxed word), OR
+    //  2. When no direct callers exist: L2 proof that every Function owning this
+    //     Code returns a boxed word (non-void ClosureFunction / FieldInitializer),
+    //     OR an ancestor implementation occupying the exact same GDT selector
+    //     whose own physical return contract is proved (word or double).
+    Parameter forwardedIndirectResult(Function wrapper, Instruction call)
+        throws CancelledException, InvalidInputException {
       var signature = DartRuntimeCalls.callSignature(program, wrapper, call.getAddress());
       if (signature != null && DartThreadCalls.blocksResult(program, wrapper, call.getAddress(), signature)) {
-        return false;
+        return null;
       }
-      if (callerReadsWord(wrapper, 3, new HashSet<>())) return true;
-      return facts != null && !hasDirectCaller(wrapper)
-          && facts.isNonVoidClosureCode(wrapper.getEntryPoint());
+      if (callerReadsWord(wrapper, 3, new HashSet<>())) {
+        return lockedWordResult();
+      }
+      if (facts == null || hasDirectCaller(wrapper)) return null;
+      if (facts.isNonVoidWordCode(wrapper.getEntryPoint())) {
+        return lockedWordResult();
+      }
+      return inheritedDispatchResult(wrapper);
+    }
+
+    private Parameter lockedWordResult() throws InvalidInputException {
+      // Lock the proved word return so F5 does not drop an untyped CALLIND
+      // result back to void when re-decompiling the function.
+      return new ParameterImpl(Parameter.RETURN_NAME,
+          ghidra.program.model.data.UnsignedLongLongDataType.dataType, word, program);
+    }
+
+    private Parameter inheritedDispatchResult(Function wrapper)
+        throws CancelledException, InvalidInputException {
+      var entry = wrapper.getEntryPoint();
+      if (!inheritedActive.add(entry)) return null;
+      try {
+        var ancestors = facts.inheritedDispatchImplementations(entry);
+        if (ancestors.isEmpty()) return null;
+        VariableStorage agreed = null;
+        for (var superEntry : ancestors) {
+          var superFn = program.getFunctionManager().getFunctionAt(superEntry);
+          if (superFn == null || superFn.isExternal() || superFn.hasNoReturn()) return null;
+          var superRet = result(superFn);
+          if (superRet == null) return null;
+          var storage = superRet.getVariableStorage();
+          if (!word.equals(storage) && !floating.equals(storage)) return null;
+          if (agreed != null && !agreed.equals(storage)) return null;
+          agreed = storage;
+        }
+        if (word.equals(agreed)) return lockedWordResult();
+        if (floating.equals(agreed)) {
+          return new ParameterImpl(Parameter.RETURN_NAME, DoubleDataType.dataType, floating, program);
+        }
+        return null;
+      } finally {
+        inheritedActive.remove(entry);
+      }
     }
 
     private boolean hasDirectCaller(Function function) {
@@ -870,7 +912,10 @@ public final class DartAbiAnalyzer {
           }
         }
         if (kills) return false;
-        if (returns) return callerReadsWord(owner, depth - 1, seen);
+        if (returns) {
+          if (facts != null && facts.isNonVoidWordCode(owner.getEntryPoint())) return true;
+          return callerReadsWord(owner, depth - 1, seen);
+        }
         var flow = ins.getFlowType();
         if (flow.isCall()) return false;
         if (flow.isFallthrough()) {

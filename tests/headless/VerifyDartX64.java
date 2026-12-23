@@ -143,6 +143,7 @@ public class VerifyDartX64 extends GhidraScript {
     boolRoles();
     verifyFramelessLoopAndRc7();
     verifyTryCatchRecovery();
+    verifyRc8Regressions();
     namespaceMigration();
     verifyStackDispatch();
     verifyUnresolvedRegisterDispatch();
@@ -316,7 +317,7 @@ public class VerifyDartX64 extends GhidraScript {
   private void helperRoles() throws Exception {
     var p = currentProgram;
     var record = p.getAddressFactory().getAddressSpace("OTHER").getAddress(0x200000000L);
-    p.getMemory().createInitializedBlock("DartObjects_isolate", record, 0x100, (byte) 0,
+    p.getMemory().createInitializedBlock("DartObjects_isolate", record, 0x400, (byte) 0,
         monitor, false).setArtificial(true);
     var facts = p.getUsrPropertyManager().createStringPropertyMap(DartObjectGraph.FACTS);
     // Two otherwise identical anonymous callees. Only their Code roots tell
@@ -784,6 +785,127 @@ public class VerifyDartX64 extends GhidraScript {
     require(suspC.contains("dart_exception_thrown()") && suspC.contains("dart_caught_exception()")
         && suspC.contains("+ 9"),
         "x64 overridden-fallthrough try decompilation failed:\n" + suspC);
+  }
+
+  private void verifyRc8Regressions() throws Exception {
+    var p = currentProgram;
+    var root = p.getAddressFactory().getAddressSpace("OTHER").getAddress(0x200000000L);
+    var facts = p.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    p.getOptions("ghidart.L2").setInt("isolate.cidBits", 20);
+    p.getOptions("ghidart.L2").setString("ghidart.L2.isolate.cids",
+        "{\"immutableArray\":91,\"array\":90,\"type\":49,\"functionType\":50,\"clazz\":5,\"function\":7}");
+    ghidart.analysis.DartThreadAnalyzer.recordProvedThreadRole(p, "dispatch_table", 0x60);
+
+    // Base address 0x2840 for RC-8 x64 fixtures.
+    // RC-8a: forwarding wrapper reading ARGS (R10) without reading RDI/RSI directly.
+    facts.add(root.add(40 * 8), "{\"baseRole\":\"null\"}");
+    facts.add(root.add(41 * 8), "{\"integer\":0}");
+    facts.add(root.add(42 * 8), "{\"integer\":2}");
+    facts.add(root.add(43 * 8),
+        "{\"serialized\":{\"refId\":43,\"cid\":91,\"references\":[40,41,42,41,42,40]}}");
+    facts.add(root.add(44 * 8),
+        "{\"kind\":\"TAGGED\",\"index\":5,\"bits\":0,\"stableTaggedBits\":0,\"poolRef\":42}");
+    DartObjectGraph.link(p, root.add(44 * 8), root.add(43 * 8), RefType.DATA);
+
+    synthetic(0x2840, "x64_rc8_deep", "488d0437c3");
+    var fwdWrap = synthetic(0x2860, "x64_rc8_wrap", "554889e5498b421fe8d3ffffff4889ec5dc3");
+    var fwdOk = synthetic(0x2880, "x64_rc8_caller_ok",
+        "554889e5bf0b000000be160000004d8b5727e8c9ffffff4889ec5dc3");
+    var fwdFpNeg = synthetic(0x28b0, "x64_rc8_caller_fp",
+        "554889e5bf0b000000be16000000660f57c94d8b5727e895ffffff4889ec5dc3");
+    DartObjectGraph.link(p, toAddr(0x288e), root.add(44 * 8), RefType.READ);
+    DartObjectGraph.link(p, toAddr(0x28c2), root.add(44 * 8), RefType.READ);
+
+    // RC-8b: Smi-guarded stack-passed ArgumentsDescriptor GDT dispatch at 0x28e0.
+    facts.add(root.add(45 * 8),
+        "{\"kind\":\"BaseObject\",\"baseRole\":\"cached_vm_object_1\",\"cachedDescriptor\":{\"types\":0,\"count\":1}}");
+    facts.add(root.add(46 * 8),
+        "{\"kind\":\"TAGGED\",\"index\":6,\"bits\":0,\"stableTaggedBits\":0,\"poolRef\":42}");
+    DartObjectGraph.link(p, root.add(46 * 8), root.add(45 * 8), RefType.DATA);
+    var smiStack = synthetic(0x28e0, "x64_rc8_smi_stack",
+        "554889e54883ec1040f6c701b93c00000074068b4fffc1e90c48893c244d8b572f498b4660ff94c8800000004889ec5dc3");
+    DartObjectGraph.link(p, toAddr(0x28fd), root.add(46 * 8), RefType.READ);
+
+    // RC-8c: FieldInitializer, closure-tail caller, GDT ancestor word/double/void overrides.
+    var fieldInit = synthetic(0x2920, "x64_rc8_field_init", "554889e5ffd04889ec5dc3");
+    var extCallee = synthetic(0x2940, "x64_rc8_ext_callee", "554889e5ffd04889ec5dc3");
+    var extClosure = synthetic(0x2960, "x64_rc8_ext_closure", "554889e5e8d7ffffff4889ec5dc3");
+    synthetic(0x2980, "x64_rc8_super_word", "b82a000000c3");
+    var subWord = synthetic(0x2990, "x64_rc8_sub_word", "554889e5ffd04889ec5dc3");
+    synthetic(0x29b0, "x64_rc8_super_dbl", "f2410f104708c3"); // movsd xmm0,[r15+8]; ret
+    var subDbl = synthetic(0x29c0, "x64_rc8_sub_dbl", "554889e5ffd04889ec5dc3");
+    synthetic(0x29e0, "x64_rc8_super_void", "c3");
+    var subVoid = synthetic(0x29f0, "x64_rc8_sub_void", "554889e5ffd04889ec5dc3");
+
+    facts.add(root.add(50 * 8), "{\"kind\":\"Class\",\"object\":{\"refId\":50,\"classId\":102,\"superTypeRefId\":1}}");
+    facts.add(root.add(51 * 8), "{\"type\":{\"refId\":51,\"cid\":49},\"typeClassRef\":50}");
+    facts.add(root.add(52 * 8), "{\"kind\":\"Class\",\"object\":{\"refId\":52,\"classId\":190,\"superTypeRefId\":51}}");
+    facts.add(root.add(53 * 8), "{\"type\":{\"refId\":53,\"cid\":49},\"typeClassRef\":52}");
+    facts.add(root.add(54 * 8), "{\"kind\":\"Class\",\"object\":{\"refId\":54,\"classId\":200,\"superTypeRefId\":53}}");
+    facts.add(root.add(56 * 8), "{\"signature\":{\"refId\":56,\"numFixed\":0,\"numOptional\":0,\"hasImplicit\":false,\"resultTypeRefId\":51}}");
+    facts.add(root.add(57 * 8), "{\"kind\":\"Function\",\"functionInfo\":{\"refId\":57,\"ownerRefId\":0,\"nameRefId\":60,\"signatureRefId\":1,\"isStatic\":true,\"hasThis\":false,\"role\":\"FieldInitializer\"}}");
+    DartObjectGraph.link(p, root.add(57 * 8), fieldInit.getEntryPoint(), RefType.DATA);
+    facts.add(root.add(58 * 8), "{\"kind\":\"Function\",\"functionInfo\":{\"refId\":58,\"ownerRefId\":0,\"nameRefId\":60,\"signatureRefId\":56,\"isStatic\":false,\"hasThis\":false,\"role\":\"ClosureFunction\"}}");
+    DartObjectGraph.link(p, root.add(58 * 8), extClosure.getEntryPoint(), RefType.DATA);
+    for (int r = 60; r <= 62; r++) facts.add(root.add(r * 8), "{\"kind\":\"String\"}");
+    long[][] methods = {
+        {70, 52, 60, 240, 0x2980}, {71, 54, 60, 250, 0x2990},
+        {72, 52, 61, 250, 0x29b0}, {73, 54, 61, 260, 0x29c0},
+        {74, 52, 62, 260, 0x29e0}, {75, 54, 62, 270, 0x29f0},
+    };
+    for (int i = 0; i < methods.length; i++) {
+      long fnRef = methods[i][0], clsRef = methods[i][1], nameRef = methods[i][2],
+          slot = methods[i][3], codeOff = methods[i][4];
+      long dciRef = 80 + i;
+      facts.add(root.add(fnRef * 8), "{\"kind\":\"Function\",\"functionInfo\":{\"refId\":" + fnRef
+          + ",\"ownerRefId\":" + clsRef + ",\"nameRefId\":" + nameRef
+          + ",\"signatureRefId\":1,\"isStatic\":false,\"hasThis\":true,\"role\":\"GetterFunction\"}}");
+      DartObjectGraph.link(p, root.add(fnRef * 8), toAddr(codeOff), RefType.DATA);
+      DartObjectGraph.link(p, root.add(fnRef * 8), root.add(clsRef * 8), RefType.DATA);
+      DartObjectGraph.link(p, root.add(fnRef * 8), root.add(nameRef * 8), RefType.DATA);
+      facts.add(root.add(dciRef * 8), "{\"kind\":\"DispatchCodeIndex\",\"index\":" + slot
+          + ",\"name\":\"dispatch[" + slot + "]\",\"target\":\"" + toAddr(codeOff) + "\"}");
+      DartObjectGraph.link(p, root.add(dciRef * 8), toAddr(codeOff), RefType.DATA);
+    }
+
+    var entries = new AddressSet();
+    for (var f : new Function[] {fwdWrap, fwdOk, fwdFpNeg, smiStack,
+        fieldInit, extCallee, subWord, subDbl, subVoid}) {
+      entries.add(f.getEntryPoint());
+    }
+    var log = new MessageLog();
+    require(new DartAbiAnalyzer().added(p, entries, monitor, log), log.toString());
+
+    var fwdSig = overrideSignature(0x2892);
+    require(fwdSig != null && "__dart_args_2".equals(fwdSig.getCallingConventionName())
+        && fwdSig.getArguments().length == 3,
+        "x64 forwarding descriptor wrapper must recover __dart_args_2: " + fwdSig);
+    require(overrideSignature(0x28c6) == null,
+        "x64 forwarding descriptor call with prepared XMM0 must NOT install CPU-only __dart_args_2");
+    var smiSig = overrideSignature(0x2905);
+    require(smiSig != null && "__dart_args_0".equals(smiSig.getCallingConventionName())
+        && smiSig.getArguments().length == 2
+        && "receiver".equals(smiSig.getArguments()[1].getName()),
+        "x64 Smi-guarded stack descriptor GDT failed: " + smiSig);
+
+    var word = DartTarget.wordResult(p);
+    var dbl = DartTarget.resultStorage(p, DoubleDataType.dataType);
+    require(fieldInit.getReturn().getVariableStorage().equals(word),
+        "x64 FieldInitializer indirect tail must recover RAX word: "
+            + fieldInit.getPrototypeString(false, true));
+    require(extCallee.getReturn().getVariableStorage().equals(word),
+        "x64 callee tail-returned by non-void ClosureFunction must recover RAX word: "
+            + extCallee.getPrototypeString(false, true));
+    require(subWord.getReturn().getVariableStorage().equals(word),
+        "x64 GDT ancestor word override must recover RAX word: "
+            + subWord.getPrototypeString(false, true));
+    require(subDbl.getReturn().getVariableStorage().equals(dbl)
+        && subDbl.getReturnType() instanceof DoubleDataType,
+        "x64 GDT ancestor double override must recover XMM0 double: "
+            + subDbl.getPrototypeString(false, true));
+    require(subVoid.getReturn().getVariableStorage().isUnassignedStorage(),
+        "x64 GDT ancestor void override must stay void: "
+            + subVoid.getPrototypeString(false, true));
   }
 
   private void namespaceMigration() throws Exception {

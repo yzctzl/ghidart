@@ -191,6 +191,29 @@ public class VerifyDartUpgrade extends GhidraScript {
         && ppSymAfter.getSource() == SourceType.USER_DEFINED,
         "Upgrade must preserve USER_DEFINED PP symbol");
 
+    // 5. Same-PIPELINE_VERSION incremental upgrade check: keep programPipeline at current
+    //    PIPELINE_VERSION, downgrade only isolate.poolReferences, delete a few PP XREFs,
+    //    and verify DartStartupAnalyzer.added(...) still runs the incremental upgrade!
+    require(!ghidart.snapshot.DartSnapshotAnalyzer.needsUpgrade(p),
+        "Fully upgraded DB must report needsUpgrade=false");
+    int currentPoolVer = l2Opts.getInt("ghidart.L2.isolate.poolReferences", 0);
+    require(currentPoolVer > 1, "Expected current isolate.poolReferences version > 1");
+    l2Opts.setInt("ghidart.L2.isolate.poolReferences", currentPoolVer - 1);
+    int deletedSamePipe = deleteSomePpXrefs(p, 10);
+    require(deletedSamePipe > 0, "Expected to delete PP XREFs for same-pipeline upgrade test");
+    require(ghidart.snapshot.DartSnapshotAnalyzer.needsUpgrade(p),
+        "DB with outdated PublishStep at same PIPELINE_VERSION must report needsUpgrade=true");
+    var samePipeLog = new MessageLog();
+    require(new DartStartupAnalyzer().added(p, p.getMemory().getLoadedAndInitializedAddressSet(),
+        monitor, samePipeLog), "Same-pipeline incremental upgrade failed: " + samePipeLog);
+    require(!ghidart.snapshot.DartSnapshotAnalyzer.needsUpgrade(p),
+        "After same-pipeline upgrade, needsUpgrade must return to false");
+    require(l2Opts.getInt("ghidart.L2.isolate.poolReferences", 0) == currentPoolVer,
+        "Same-pipeline upgrade must restore isolate.poolReferences to " + currentPoolVer);
+    require(countAnalysisPpXrefs(p) == freshPpXrefs,
+        "Same-pipeline upgrade must restore all PP XREFs! fresh=" + freshPpXrefs
+            + " restored=" + countAnalysisPpXrefs(p));
+
     println("END_TO_END_UPGRADE_PASS ppXrefs=" + upgradedPpXrefs
         + " thrRoles=" + upgradedRoles.size() + " kinds=" + upgradedKinds.size());
   }

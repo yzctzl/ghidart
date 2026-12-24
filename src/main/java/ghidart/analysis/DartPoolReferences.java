@@ -250,9 +250,9 @@ public final class DartPoolReferences {
   }
 
   /** Forward straight-line P-code evaluation over a single function's body,
-   * matching {@link #scan}'s exact basic-block and {@code CODE_OBJECT -> +7 ->
-   * CODE_ENTRY -> CALLIND} semantics using persisted {@code DartObjectGraph}
-   * PP read edges.
+   * sharing {@link #evaluateRange} with {@link #scan} so creation and revocation
+   * always run the exact same basic-block and {@code CODE_OBJECT -> +7 ->
+   * CODE_ENTRY -> CALLIND} state machine.
    */
   private static Map<Address, Address> resolveCodeCallTargetsInFunction(Program program,
       ghidra.program.model.util.StringPropertyMap facts,
@@ -266,58 +266,8 @@ public final class DartPoolReferences {
     if (ranges.isEmpty()) return resolved;
     AddressSet incomingFlow = incomingFlow(program, ranges, monitor);
     for (var range : ranges) {
-      var values = new HashMap<Key, Value>();
-      Address previous = null;
-      for (var it = program.getListing().getInstructions(range.start(), true); it.hasNext();) {
-        var instruction = it.next();
-        if (instruction.getAddress().compareTo(range.end()) > 0) break;
-        monitor.checkCancelled();
-        if (!instruction.getAddress().equals(previous)
-            || incomingFlow.contains(instruction.getAddress())) {
-          values.clear();
-        }
-        values.keySet().removeIf(k -> k.address().isUniqueAddress());
-        Address poolCodeTarget = stableCodeFromPoolLoad(program, facts, instruction.getAddress());
-        for (var op : instruction.getPcode()) {
-          if (DartPcodeInjectLibrary.isPoolIdentity(program, op)) continue;
-          int opcode = op.getOpcode();
-          Value result = null;
-          if (opcode == PcodeOp.LOAD) {
-            int width = op.getOutput().getSize();
-            var address = read(values, op.getInput(1));
-            if (width == 8 && poolCodeTarget != null) {
-              result = Value.codeObject(poolCodeTarget, 0);
-            } else if (width == 8 && address != null
-                && address.kind() == ValueKind.CODE_OBJECT && address.offset() == 7) {
-              result = Value.codeEntry(address.target());
-            }
-          } else if (opcode == PcodeOp.CALLIND
-              && instruction.getFlowType().isCall() && instruction.getFlowType().isComputed()) {
-            var callee = read(values, op.getInput(0));
-            if (callee != null && callee.kind() == ValueKind.CODE_ENTRY && callee.target() != null) {
-              resolved.put(instruction.getAddress(), callee.target());
-            }
-          } else {
-            result = evaluate(values, op);
-          }
-          var output = op.getOutput();
-          if (output != null) {
-            Key key = key(output);
-            values.keySet().removeIf(k -> overlap(k, key));
-            if (result != null && output.getSize() < 8) {
-              result = result.kind() != ValueKind.CONSTANT ? null : Value.constant(
-                  result.offset() & ((1L << (output.getSize() * 8)) - 1));
-            }
-            if (result != null) values.put(key, result);
-          }
-          if (opcode == PcodeOp.CALL || opcode == PcodeOp.CALLIND
-              || opcode == PcodeOp.BRANCH || opcode == PcodeOp.CBRANCH
-              || opcode == PcodeOp.BRANCHIND || opcode == PcodeOp.RETURN) {
-            values.clear();
-          }
-        }
-        previous = instruction.getFallThrough();
-      }
+      evaluateRange(program, range, incomingFlow, null, null, null, Map.of(), facts,
+          (site, target) -> { resolved.put(site, target); return false; }, monitor);
     }
     return resolved;
   }
@@ -496,60 +446,90 @@ public final class DartPoolReferences {
         }
       }
       if (changesPp) continue;
-      var values = new HashMap<Key, Value>();
-      Address previous = null;
-      for (var it = program.getListing().getInstructions(start, true); it.hasNext();) {
-        var instruction = it.next();
-        if (instruction.getAddress().compareTo(end) > 0) break;
-        monitor.checkCancelled();
-        if (!instruction.getAddress().equals(previous) || incomingFlow.contains(instruction.getAddress())) values.clear();
-        values.keySet().removeIf(k -> k.address().isUniqueAddress());
-        values.put(ppKey, base);
-        for (var op : instruction.getPcode()) {
-          if (DartPcodeInjectLibrary.isPoolIdentity(program, op)) continue;
-          int opcode = op.getOpcode();
-          Value result = null;
-          if (opcode == PcodeOp.LOAD || opcode == PcodeOp.STORE) {
-            var address = read(values, op.getInput(1));
-            int width = opcode == PcodeOp.LOAD ? op.getOutput().getSize() : op.getInput(2).getSize();
-            RefType type = opcode == PcodeOp.LOAD ? RefType.READ : RefType.WRITE;
-            if (address != null && address.kind() == ValueKind.PP && width == 8) {
-              if (access.link(instruction.getAddress(), address.offset(), type)) references++;
-              if (opcode == PcodeOp.LOAD) {
-                Address codeTarget = stableCodeTargets.get(address.offset());
-                if (codeTarget != null) result = Value.codeObject(codeTarget, 0);
-              }
-            } else if (opcode == PcodeOp.LOAD && width == 8 && address != null
-                && address.kind() == ValueKind.CODE_OBJECT && address.offset() == 7) {
-              // UntaggedCode::entry_point_ is at untagged +8 (+7 from tagged Code pointer).
-              result = Value.codeEntry(address.target());
-            }
-          } else if (opcode == PcodeOp.CALLIND
-              && instruction.getFlowType().isCall() && instruction.getFlowType().isComputed()) {
-            var callee = read(values, op.getInput(0));
-            if (callee != null && callee.kind() == ValueKind.CODE_ENTRY && callee.target() != null
-                && installCodeCallOverride(program, instruction.getAddress(), callee.target())) {
-              references++;
-            }
-          } else {
-            result = evaluate(values, op);
-          }
-          var output = op.getOutput();
-          if (output != null) {
-            Key key = key(output);
-            values.keySet().removeIf(k -> overlap(k, key));
-            if (result != null && output.getSize() < 8) {
-              result = result.kind() != ValueKind.CONSTANT ? null : Value.constant(
-                  result.offset() & ((1L << (output.getSize() * 8)) - 1));
-            }
-            if (result != null) values.put(key, result);
-          }
-          if (opcode == PcodeOp.CALL || opcode == PcodeOp.CALLIND
-              || opcode == PcodeOp.BRANCH || opcode == PcodeOp.CBRANCH
-              || opcode == PcodeOp.BRANCHIND || opcode == PcodeOp.RETURN) values.clear();
-        }
-        previous = instruction.getFallThrough();
+      references += evaluateRange(program, range, incomingFlow, ppKey, base, access,
+          stableCodeTargets, null,
+          (site, target) -> installCodeCallOverride(program, site, target), monitor);
+    }
+    return references;
+  }
+
+  @FunctionalInterface
+  private interface CodeCallHandler {
+    boolean onCodeCall(Address site, Address target);
+  }
+
+  /** Single shared straight-line P-code evaluator for PP accesses and
+   * {@code CODE_OBJECT -> +7 -> CODE_ENTRY -> CALLIND} resolution.
+   */
+  private static int evaluateRange(Program program, Range range, AddressSet incomingFlow,
+      Key ppKey, Value ppBase, Access access, Map<Long, Address> stableCodeTargets,
+      ghidra.program.model.util.StringPropertyMap facts, CodeCallHandler codeCallHandler,
+      TaskMonitor monitor) throws CancelledException {
+    int references = 0;
+    var values = new HashMap<Key, Value>();
+    Address previous = null;
+    for (var it = program.getListing().getInstructions(range.start(), true); it.hasNext();) {
+      var instruction = it.next();
+      if (instruction.getAddress().compareTo(range.end()) > 0) break;
+      monitor.checkCancelled();
+      if (!instruction.getAddress().equals(previous)
+          || incomingFlow.contains(instruction.getAddress())) {
+        values.clear();
       }
+      values.keySet().removeIf(k -> k.address().isUniqueAddress());
+      if (ppKey != null && ppBase != null) {
+        values.put(ppKey, ppBase);
+      }
+      Address graphCodeTarget = facts == null ? null
+          : stableCodeFromPoolLoad(program, facts, instruction.getAddress());
+      for (var op : instruction.getPcode()) {
+        if (DartPcodeInjectLibrary.isPoolIdentity(program, op)) continue;
+        int opcode = op.getOpcode();
+        Value result = null;
+        if (opcode == PcodeOp.LOAD || opcode == PcodeOp.STORE) {
+          var address = read(values, op.getInput(1));
+          int width = opcode == PcodeOp.LOAD ? op.getOutput().getSize() : op.getInput(2).getSize();
+          RefType type = opcode == PcodeOp.LOAD ? RefType.READ : RefType.WRITE;
+          if (access != null && address != null && address.kind() == ValueKind.PP && width == 8) {
+            if (access.link(instruction.getAddress(), address.offset(), type)) references++;
+            if (opcode == PcodeOp.LOAD) {
+              Address codeTarget = stableCodeTargets.get(address.offset());
+              if (codeTarget != null) result = Value.codeObject(codeTarget, 0);
+            }
+          } else if (opcode == PcodeOp.LOAD && width == 8 && graphCodeTarget != null) {
+            result = Value.codeObject(graphCodeTarget, 0);
+          } else if (opcode == PcodeOp.LOAD && width == 8 && address != null
+              && address.kind() == ValueKind.CODE_OBJECT && address.offset() == 7) {
+            // UntaggedCode::entry_point_ is at untagged +8 (+7 from tagged Code pointer).
+            result = Value.codeEntry(address.target());
+          }
+        } else if (opcode == PcodeOp.CALLIND
+            && instruction.getFlowType().isCall() && instruction.getFlowType().isComputed()) {
+          var callee = read(values, op.getInput(0));
+          if (callee != null && callee.kind() == ValueKind.CODE_ENTRY && callee.target() != null
+              && codeCallHandler.onCodeCall(instruction.getAddress(), callee.target())) {
+            references++;
+          }
+        } else {
+          result = evaluate(values, op);
+        }
+        var output = op.getOutput();
+        if (output != null) {
+          Key key = key(output);
+          values.keySet().removeIf(k -> overlap(k, key));
+          if (result != null && output.getSize() < 8) {
+            result = result.kind() != ValueKind.CONSTANT ? null : Value.constant(
+                result.offset() & ((1L << (output.getSize() * 8)) - 1));
+          }
+          if (result != null) values.put(key, result);
+        }
+        if (opcode == PcodeOp.CALL || opcode == PcodeOp.CALLIND
+            || opcode == PcodeOp.BRANCH || opcode == PcodeOp.CBRANCH
+            || opcode == PcodeOp.BRANCHIND || opcode == PcodeOp.RETURN) {
+          values.clear();
+        }
+      }
+      previous = instruction.getFallThrough();
     }
     return references;
   }

@@ -1236,6 +1236,35 @@ public final class DartSnapshotAnalyzer {
     }
   }
 
+  /** True when any already-published L2 scope has a {@link PublishStep} behind
+   * the current plugin version, so automatic startup analysis runs incremental
+   * upgrades even when {@link ghidart.analysis.DartStartupAnalyzer#PIPELINE_VERSION}
+   * is unchanged. Steps with a persisted {@code .error} (e.g. an ELF data
+   * conflict on {@code STRING_DATA}) remain retryable on manual reanalysis
+   * without triggering an automatic loop on every reopen.
+   */
+  public static boolean needsUpgrade(Program program) {
+    var options = program.getOptions(OWNER);
+    for (String scope : List.of("isolate", "vm")) {
+      boolean hasScope = false;
+      for (var step : PublishStep.values()) {
+        if (options.getInt(step.key(scope), 0) > 0) {
+          hasScope = true;
+          break;
+        }
+      }
+      if (!hasScope) continue;
+      for (var step : PublishStep.values()) {
+        String key = step.key(scope);
+        if (options.getString(key + ".error", null) != null) continue;
+        if (options.getInt(key, 0) < step.version) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private enum StepOutcome { UP_TO_DATE, COMPLETED, FAILED }
 
   @FunctionalInterface

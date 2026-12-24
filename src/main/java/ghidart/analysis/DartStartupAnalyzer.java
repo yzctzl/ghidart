@@ -73,7 +73,8 @@ public final class DartStartupAnalyzer extends AbstractAnalyzer {
   public boolean added(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log)
       throws CancelledException {
     if (program.getOptions("ghidart").getInt("programPipeline", 0) == PIPELINE_VERSION
-        && hasResults(program)) return true;
+        && hasResults(program)
+        && !DartSnapshotAnalyzer.needsUpgrade(program)) return true;
     return analyzeProgram(program, monitor, log);
   }
 

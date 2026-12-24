@@ -153,7 +153,7 @@ final class DartSwitchTables {
         if (addedRefs == null) continue;
       }
 
-      if (!expandFunctionBody(program, function, targets, monitor)) {
+      if (!expandFunctionBody(program, function, targets, allowedRegion, monitor)) {
         // Roll back any COMPUTED_JUMP references we added if the expanded body
         // collides with another function or does not cover all targets.
         rollbackJumpTargets(program, ins.getAddress(), addedRefs);
@@ -198,14 +198,22 @@ final class DartSwitchTables {
   }
 
   private static boolean expandFunctionBody(Program program, Function function,
-      List<Address> targets, TaskMonitor monitor) throws CancelledException {
+      List<Address> targets, AddressSetView allowedRegion, TaskMonitor monitor)
+      throws CancelledException {
     var expanded = CreateFunctionCmd.getFunctionBody(program, function.getEntryPoint(), false, monitor);
     if (expanded == null || expanded.isEmpty()) return false;
     for (var target : targets) {
       if (!expanded.contains(target)) return false;
     }
+    var existingBody = function.getBody();
+    var newlyAdded = expanded.subtract(existingBody);
+    if (!allowedRegion.contains(newlyAdded)) return false;
+    // Union with existingBody so previously repaired L2 exception-handler blocks
+    // unreachable via normal CFG edges are never dropped during switch expansion.
+    var merged = new AddressSet(existingBody);
+    merged.add(expanded);
     try {
-      function.setBody(expanded);
+      function.setBody(merged);
     } catch (OverlappingFunctionException e) {
       return false;
     }

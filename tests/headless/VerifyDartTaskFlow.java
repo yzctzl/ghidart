@@ -1890,9 +1890,14 @@ public class VerifyDartTaskFlow extends GhidraScript {
     Assemblers.getAssembler(p).assemble(a(0x5ce0), "mov x0,#0x10", "ret");
     Assemblers.getAssembler(p).assemble(a(0x5ce8), "mov x0,#0x20", "ret");
     Assemblers.getAssembler(p).assemble(a(0x5cf0), "mov x0,#0x30", "ret");
+    // Unreachable L2 exception-handler block at 0x5d04..0x5d07 attached to swFn BEFORE switch recovery:
+    // switch body expansion MUST preserve it (never drop unreachable catch blocks!).
+    Assemblers.getAssembler(p).assemble(a(0x5d04), "ret");
     p.getListing().clearCodeUnits(a(0x5ce0), a(0x5cf7), false, monitor);
+    var swInitBody = new AddressSet(a(0x5cc0), a(0x5cd7));
+    swInitBody.add(a(0x5d04), a(0x5d07));
     var swFn = p.getFunctionManager().createFunction("r3_typeddata_switch", a(0x5cc0),
-        new AddressSet(a(0x5cc0), a(0x5cd7)), SourceType.ANALYSIS);
+        swInitBody, SourceType.ANALYSIS);
     swFn.addTag(ghidart.analysis.DartFunctionAnalyzer.INCOMPLETE_TAG);
     // Register TypedData CID range in isolate.cids (int8=112, stride=4 -> Int32Array=132, Uint32Array=136, Float32Array=148)
     String oldCids = p.getOptions("ghidart.L2").getString("ghidart.L2.isolate.cids", "{}");
@@ -1945,6 +1950,8 @@ public class VerifyDartTaskFlow extends GhidraScript {
         "ARM64 TypedData switch recovery must clear incomplete tag");
     require(p.getListing().getInstructionAt(a(0x5cd4)).getFlows().length == 3,
         "ARM64 TypedData switch must install all 3 COMPUTED_JUMP flows");
+    require(swFn.getBody().contains(a(0x5d04)),
+        "ARM64 TypedData switch body expansion must preserve pre-existing unreachable exception-handler block");
     require(p.getListing().getInstructionAt(a(0x5d24)).getFlows().length == 0,
         "ARM64 Float32List (cid=148, elemSize=4) must NOT install switch flows");
     require(p.getListing().getInstructionAt(a(0x5d54)).getFlows().length == 0,

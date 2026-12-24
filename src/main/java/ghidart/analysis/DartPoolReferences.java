@@ -182,8 +182,6 @@ public final class DartPoolReferences {
     }
   }
 
-  private static final String CODE_CALL_OVERRIDES = "ghidart.codeCallOverrides.v1";
-
   /** On-demand PP reference linking for a single function (e.g. newly decoded
    * switch-table case blocks in an already-imported database), using the
    * persisted {@code DartSlots_PP} overlay without re-parsing the snapshot.
@@ -545,59 +543,11 @@ public final class DartPoolReferences {
   }
 
   private static boolean installCodeCallOverride(Program program, Address site, Address target) {
-    if (program.getFunctionManager().getFunctionAt(target) == null) return false;
-    var refs = program.getReferenceManager();
-    var ownedMap = program.getUsrPropertyManager().getStringPropertyMap(CODE_CALL_OVERRIDES);
-    String ownedTarget = ownedMap == null ? null : ownedMap.getString(site);
-    for (var existing : refs.getReferencesFrom(site)) {
-      if (existing.getSource() == SourceType.USER_DEFINED && existing.getReferenceType().isCall()) {
-        return false;
-      }
-      if (existing.getReferenceType() == RefType.CALL_OVERRIDE_UNCONDITIONAL) {
-        if (existing.getToAddress().equals(target)) {
-          // Never claim ownership of a pre-existing override created by another analyzer.
-          return false;
-        }
-        // Only replace a CALL_OVERRIDE_UNCONDITIONAL that ghidart itself owns.
-        if (existing.getSource() != SourceType.ANALYSIS
-            || ownedTarget == null || !ownedTarget.equals(existing.getToAddress().toString())) {
-          return false;
-        }
-        refs.delete(existing);
-      }
-    }
-    refs.addMemoryReference(site, target, RefType.CALL_OVERRIDE_UNCONDITIONAL,
-        SourceType.ANALYSIS, -1);
-    recordCodeCallOverride(program, site, target);
-    return true;
+    return DartOwnedFacts.installCallOverride(program, site, target);
   }
 
   private static void revokeCodeCallOverride(Program program, Address site) {
-    var ownedMap = program.getUsrPropertyManager().getStringPropertyMap(CODE_CALL_OVERRIDES);
-    if (ownedMap == null) return;
-    String ownedTarget = ownedMap.getString(site);
-    if (ownedTarget == null) return;
-    var refs = program.getReferenceManager();
-    for (var existing : refs.getReferencesFrom(site)) {
-      if (existing.getReferenceType() == RefType.CALL_OVERRIDE_UNCONDITIONAL
-          && existing.getSource() == SourceType.ANALYSIS
-          && ownedTarget.equals(existing.getToAddress().toString())) {
-        refs.delete(existing);
-      }
-    }
-    ownedMap.remove(site);
-  }
-
-  private static void recordCodeCallOverride(Program program, Address site, Address target) {
-    var ownedMap = program.getUsrPropertyManager().getStringPropertyMap(CODE_CALL_OVERRIDES);
-    if (ownedMap == null) {
-      try {
-        ownedMap = program.getUsrPropertyManager().createStringPropertyMap(CODE_CALL_OVERRIDES);
-      } catch (ghidra.util.exception.DuplicateNameException e) {
-        throw new IllegalStateException(e);
-      }
-    }
-    ownedMap.add(site, target.toString());
+    DartOwnedFacts.revokeCallOverride(program, site);
   }
 
   /** Bring validated pool identity into selected-function decompiler locals.

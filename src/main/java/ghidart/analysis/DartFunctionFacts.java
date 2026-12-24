@@ -51,14 +51,7 @@ final class DartFunctionFacts implements AutoCloseable {
   }
 
   private static StringPropertyMap property(Program program, String key) {
-    var manager = program.getUsrPropertyManager();
-    var property = manager.getStringPropertyMap(key);
-    if (property != null) return property;
-    try {
-      return manager.createStringPropertyMap(key);
-    } catch (DuplicateNameException e) {
-      throw new IllegalStateException(e);
-    }
+    return DartOwnedFacts.stringMap(program, key, true);
   }
 
   static List<ObjectUse> objectUses(Program program, Function function) {
@@ -183,6 +176,7 @@ final class DartFunctionFacts implements AutoCloseable {
     // Generated types and locals must both be gone before ABI recovery.
     DartTypeContracts.restore(function);
     DartThreadCalls.clearDispatch(program, function);
+    DartOwnedFacts.clearPreCommentsIn(program, function.getBody(), "GDT: ");
     clear(program, function);
   }
 

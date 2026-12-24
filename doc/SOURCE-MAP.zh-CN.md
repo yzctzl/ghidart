@@ -84,7 +84,7 @@ DartStartupAnalyzer.analyzeProgram
 
 在 L1 的 `recover` 记下传进来的已知入口、扫描候选和可执行范围。然后在同一文件的 `Discovery.run` 和 `Discovery.trace` 跟这个地址。回看产生的 `Trace`：`body` 是已走过的指令范围，`calls` 能引入新的强入口，`failure` 和 `mayReturn` 用来决定是否可以把此路径作为完整函数。函数序言只能说明这里可能是入口。如果外层函数的控制流已经能到达这里，这段指令可能只是内部代码。L1 记录函数体归属，供稍后 L2/L3 辨认哪些函数仍是可替换的自动结果。
 
-遇到间接跳转，在 `Discovery.resolveSwitches` 看 Ghidra 恢复的跳表，或 [DartSsaValues.jumpTargets](../src/main/java/ghidart/analysis/DartSsaValues.java) 返回的有限候选地址。这里的 SSA 是反编译器用来区分每次赋值、显式表示分支合并的中间形式。核对目标是否都落在选中的可执行区，是否撞进别的函数，重新追踪后能否闭合。证据不够时保留未解析；现有的 FFI callback 表单独识别并标出入口和共享体，共享原生代码不应再作为 Dart 托管函数候选。
+遇到间接跳转，在 `Discovery.resolveSwitches` 看 Ghidra 恢复的跳表、[DartSsaValues.jumpTargets](../src/main/java/ghidart/analysis/DartSsaValues.java) 返回的有限候选地址，以及 [DartSwitchTables](../src/main/java/ghidart/analysis/DartSwitchTables.java) 恢复的 Dart AOT `Int32` `TypedData` Switch 跳表。这里的 SSA 是反编译器用来区分每次赋值、显式表示分支合并的中间形式。核对目标是否都落在选中的可执行区，是否撞进别的函数，重新追踪后能否闭合。证据不够时保留未解析；现有的 FFI callback 表单独识别并标出入口和共享体，共享原生代码不应再作为 Dart 托管函数候选。
 
 L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`end`、`primaryEntry` 和 `entries`。范围用左闭右开表示；多个入口可以落到同一个范围内。如果这一行已经正确，查 `instructionBody` 生成的指令集合，再按情况看 `reconcileL1` 或 `relocateLoaderPlaceholder`。前者判断能否调整之前自动创建的函数体，后者处理落在备用入口的 Loader 占位。这里会区分尚未分析的 Loader 占位和用户已修改的函数。如果用户已改过，边界冲突应当能解释为保留旧所有者，而不应绕过这个判断另建一个重叠函数。
 
@@ -175,7 +175,7 @@ L2 和 L3 到 `applyBoundaries` 时，先比较一行 `CodeUnit` 的 `start`、`
 
 以 `await` 为例，带类型检查的版本还要把类型实参传给 VM。看起来几乎一样的两个调用，在 ARM64 上一个只读 x0，另一个还要读 x1。要是共用一个调用约定，Ghidra 就会按先注册的那一种解释后面的调用。[DartArm64Helpers.frameEffect](../src/main/java/ghidart/analysis/DartArm64Helpers.java) 检查保存调用者栈帧时有没有额外压入 x1，给两种原型分别命名。排查时先检查这里返回的参数，再看 `DartThreadCalls.recoverContracts` 有没有写入调用点。后者只更新插件自己写入且未被用户改动的原型。
 
-如果多出来的参数恰好出现在进入 VM 的调用之后，查 [DartRuntimeCalls.recover](../src/main/java/ghidart/analysis/DartRuntimeCalls.java) 识别到的 Thread 访问、参数准备和栈对象。[DartPcodeInjectLibrary](../src/main/java/ghidart/analysis/DartPcodeInjectLibrary.java) 的 `RuntimeStub.getPcode` 只有在调用点设有对应的原生调用约定时才会展开运行时行为，否则保留普通调用。即使知道一个辅助例程会保存哪些寄存器，也未必能从文件中读出 THR 槽在进程里的地址。
+如果多出来的参数恰好出现在进入 VM 的调用之后，查 [DartRuntimeCalls.recover](../src/main/java/ghidart/analysis/DartRuntimeCalls.java) 识别到的 Thread 访问、参数准备和栈对象；内联 C-leaf 过渡帧（`EnterCFrame..CallLeaf..LeaveCFrame`）及共用寄存器活跃性证明见 [DartLeafCalls](../src/main/java/ghidart/analysis/DartLeafCalls.java) 与 [DartRegisterLiveness](../src/main/java/ghidart/analysis/DartRegisterLiveness.java)；`PcDescriptors` + `ExceptionHandlers` 的 `try`/`catch` 控制流边解码与注入见 [DartExceptionHandlers](../src/main/java/ghidart/snapshot/DartExceptionHandlers.java) 与 [DartExceptionEdges](../src/main/java/ghidart/analysis/DartExceptionEdges.java)。[DartPcodeInjectLibrary](../src/main/java/ghidart/analysis/DartPcodeInjectLibrary.java) 的 `RuntimeStub.getPcode`、`TryEdge` 等注入只在调用点具备结构证明时才展开运行时行为，否则保留普通调用。即使知道一个辅助例程会保存哪些寄存器，也未必能从文件中读出 THR 槽在进程里的地址。
 
 ### 参数位置正确，字段名却没出现
 

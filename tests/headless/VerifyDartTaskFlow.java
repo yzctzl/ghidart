@@ -1355,6 +1355,190 @@ public class VerifyDartTaskFlow extends GhidraScript {
     require("user note".equals(
         p.getListing().getComment(ghidra.program.model.listing.CommentType.PRE, a(0x537c))),
         "SwitchableCall reanalysis must preserve user PRE comment");
+
+    // --- RC-10: L2-stamped 0-param Setter must NOT be skipped by localCallGraph / Parameter ID ---
+    var rc10Setter = fn(0x5400, "rc10_setter",
+        "stur x2,[x1,#0x17]", "mov x0,x22", "ret");
+    var rc10Caller = fn(0x5420, "rc10_caller",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "mov x2,x1", "ldr x1,[x26,#0x70]", "bl 0x5400",
+        "mov x0,x22", "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var rc10Unrelated = fn(0x5460, "rc10_unrelated_analysis",
+        "stur x2,[x1,#0x17]", "ret");
+    var rc10OtherCaller = fn(0x5480, "rc10_other_caller",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "bl 0x5460",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // Attach SetterFunction L2 fact to rc10Setter and simulate older DB's ANALYSIS void(void) stamp.
+    facts.add(root.add(100 * 8),
+        "{\"functionInfo\":{\"refId\":100,\"ownerRefId\":0,\"signatureRefId\":0,\"role\":\"SetterFunction\",\"hasThis\":true}}");
+    DartObjectGraph.link(p, root.add(100 * 8), rc10Setter.getEntryPoint(), RefType.DATA);
+    rc10Setter.setReturn(ghidra.program.model.data.VoidDataType.dataType,
+        ghidra.program.model.listing.VariableStorage.VOID_STORAGE, SourceType.ANALYSIS);
+    rc10Unrelated.setReturn(ghidra.program.model.data.VoidDataType.dataType,
+        ghidra.program.model.listing.VariableStorage.VOID_STORAGE, SourceType.ANALYSIS);
+    var rc10Scope = ghidart.analysis.DartAbiAnalyzer.localCallGraph(p, rc10Caller, monitor, log);
+    require(rc10Scope.contains(rc10Setter.getEntryPoint()),
+        "ARM64 localCallGraph must include unanalyzed L2-stamped SetterFunction");
+    var rc10NegScope = ghidart.analysis.DartAbiAnalyzer.localCallGraph(p, rc10OtherCaller, monitor, log);
+    require(!rc10NegScope.contains(rc10Unrelated.getEntryPoint()),
+        "ARM64 localCallGraph must NOT touch unrelated ANALYSIS 0-param function");
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, rc10Scope, monitor, log), log.toString());
+    require(rc10Setter.getParameterCount() == 2,
+        "ARM64 L2-stamped setter must recover 2 params: " + rc10Setter.getPrototypeString(false, true));
+    require(rc10Caller.getParameterCount() == 1,
+        "ARM64 caller passing param to setter must keep its param: "
+            + rc10Caller.getPrototypeString(false, true));
+    // Verify provedReturns preserves DEFAULT signatureSource on a fresh setter.
+    var rc10FreshSetter = fn(0x54a0, "rc10_fresh_setter", "stur x2,[x1,#0x17]", "mov x0,x22", "ret");
+    rc10FreshSetter.setSignatureSource(SourceType.DEFAULT);
+    facts.add(root.add(101 * 8),
+        "{\"functionInfo\":{\"refId\":101,\"ownerRefId\":0,\"signatureRefId\":0,\"role\":\"SetterFunction\",\"hasThis\":true}}");
+    DartObjectGraph.link(p, root.add(101 * 8), rc10FreshSetter.getEntryPoint(), RefType.DATA);
+    ghidart.analysis.DartStubContracts.provedReturns(p, java.util.List.of(rc10FreshSetter), monitor);
+    require(rc10FreshSetter.getSignatureSource() == SourceType.DEFAULT
+        && rc10FreshSetter.getReturnType() instanceof ghidra.program.model.data.VoidDataType,
+        "ARM64 provedReturns must keep DEFAULT signatureSource when stamping fresh setter");
+
+    // --- RC-11: Scalar GDT selector offset matching a RAM function address must NOT become a symbol ---
+    // 0x5360 is rc9_switchable_ok; adding 0x5360 as a GDT index must stay 0x5360, not rc9_switchable_ok.
+    var rc11Fn = fn(0x54c0, "rc11_gdt_scalar_offset",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldur x0,[x1,#-1]", "ubfx x0,x0,#12,#20",
+        "mov x17,#0x5360", "add x30,x0,x17",
+        "ldr x30,[x21,x30,LSL #3]", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var rc11Decomp = new ghidra.app.decompiler.DecompInterface();
+    try {
+      require(rc11Decomp.openProgram(p), rc11Decomp.getLastMessage());
+      var rc11Res = rc11Decomp.decompileFunction(rc11Fn, 20, monitor);
+      require(rc11Res.decompileCompleted(), rc11Res.getErrorMessage());
+      String rc11C = rc11Res.getDecompiledFunction().getC();
+      require(!rc11C.contains("rc9_switchable_ok"),
+          "ARM64 scalar GDT offset 0x5360 must NOT turn into fake RAM symbol: " + rc11C);
+    } finally {
+      rc11Decomp.dispose();
+    }
+
+    // --- RC-12: Cross-scope VM Code bridge + SubtypeTestCache / InstanceOf / InstantiateType ABIs ---
+    var stc6 = fn(0x5500, "Stub_Subtype6TestCache",
+        "ldur x7,[x3,#7]", "cmp x2,x7", "cmp x1,x7", "mov x7,x22", "ret");
+    var stc2 = fn(0x5520, "Stub_Subtype2TestCache",
+        "ldur x7,[x3,#7]", "cmp x0,x7", "mov x7,x22", "ret");
+    var instOf = fn(0x5540, "Stub_InstanceOf", "add x0,x22,#0x20", "ret");
+    var instType = fn(0x5560, "Stub_InstantiateTypeNonNullableFunctionTypeParameter",
+        "ldur x0,[x3,#7]", "ret");
+    // Wire 2-hop cross-scope bridge: poolSlot -> bridge(fact=null) -> vmCode(kind="Code") -> fn + RootReference
+    var vmRoot = p.getAddressFactory().getAddressSpace("OTHER").getAddress(0x100001000L);
+    Object[][] rc12Specs = {
+        {110, 111, 10, stc6.getEntryPoint(), "stub.Subtype6TestCache"},
+        {112, 113, 11, stc2.getEntryPoint(), "stub.Subtype2TestCache"},
+        {114, 115, 12, instOf.getEntryPoint(), "stub.InstanceOf"},
+        {116, 117, 13, instType.getEntryPoint(), "stub.InstantiateTypeNonNullableFunctionTypeParameter"},
+    };
+    for (var s : rc12Specs) {
+      int slotIdx = (int) s[0], bridgeIdx = (int) s[1], vmIdx = (int) s[2];
+      Address target = (Address) s[3];
+      String rootName = (String) s[4];
+      Address slot = root.add(slotIdx * 8L);
+      Address bridge = root.add(bridgeIdx * 8L);
+      Address vmCode = vmRoot.add(vmIdx * 8L);
+      Address vmRootRef = vmRoot.add((vmIdx + 100) * 8L);
+      facts.add(slot, "{\"poolRef\":42,\"index\":" + slotIdx + ",\"bits\":17,\"kind\":\"TAGGED\",\"refId\":"
+          + vmIdx + ",\"imm\":0,\"stableTaggedBits\":17,\"patchable\":false}");
+      facts.add(vmCode, "{\"kind\":\"Code\",\"object\":{\"refId\":" + vmIdx + ",\"ownerRef\":0}}");
+      facts.add(vmRootRef, "{\"kind\":\"RootReference\",\"name\":\"" + rootName + "\",\"value\":" + vmIdx + "}");
+      DartObjectGraph.link(p, slot, bridge, RefType.DATA);
+      DartObjectGraph.link(p, bridge, vmCode, RefType.DATA);
+      DartObjectGraph.link(p, vmCode, target, RefType.DATA);
+      DartObjectGraph.link(p, vmRootRef, vmCode, RefType.DATA);
+    }
+    var rc12Caller6 = fn(0x5580, "rc12_caller_stc6",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "mov x0,x1", "mov x1,x2", "mov x2,x22", "ldr x3,[x27,#0x50]",
+        "ldr x30,[x27,#0x58]", "ldur x30,[x30,#7]", "blr x30",
+        "cmp x7,x22", "b.ne 0x55bc",
+        "ldr x8,[x27,#0x60]", "ldr x30,[x27,#0x68]", "ldur x30,[x30,#7]", "blr x30",
+        "b 0x55c0", "mov x0,x7",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var rc12Caller2 = fn(0x5600, "rc12_caller_stc2",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "mov x0,x1", "ldr x3,[x27,#0x50]",
+        "ldr x30,[x27,#0x70]", "ldur x30,[x30,#7]", "blr x30",
+        "mov x0,x7", "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var rc12CallerInst = fn(0x5640, "rc12_caller_inst",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "mov x2,x22", "ldr x3,[x27,#0x78]",
+        "ldr x30,[x27,#0x80]", "ldur x30,[x30,#7]", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    DartObjectGraph.link(p, a(0x5598), root.add(110 * 8L), RefType.READ);
+    DartObjectGraph.link(p, a(0x55b0), root.add(114 * 8L), RefType.READ);
+    DartObjectGraph.link(p, a(0x5610), root.add(112 * 8L), RefType.READ);
+    DartObjectGraph.link(p, a(0x5650), root.add(116 * 8L), RefType.READ);
+
+    var rc12Entries = new AddressSet();
+    rc12Entries.add(rc12Caller6.getEntryPoint());
+    rc12Entries.add(rc12Caller2.getEntryPoint());
+    rc12Entries.add(rc12CallerInst.getEntryPoint());
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, rc12Entries, monitor, log), log.toString());
+
+    require(hasRef(0x55a0, stc6.getEntryPoint(), RefType.CALL_OVERRIDE_UNCONDITIONAL),
+        "ARM64 cross-scope VM Subtype6TestCache must install CALL_OVERRIDE_UNCONDITIONAL");
+    var stc6Sig = readOverride(a(0x55a0));
+    require(stc6Sig != null && "__dart_subtype_cache".equals(stc6Sig.getCallingConventionName())
+        && stc6Sig.getArguments().length == 4,
+        "ARM64 Subtype6TestCache must recover 4-arg __dart_subtype_cache: " + stc6Sig);
+    var instOfSig = readOverride(a(0x55b8));
+    require(instOfSig != null && "__dart_instance_of".equals(instOfSig.getCallingConventionName())
+        && instOfSig.getArguments().length == 5,
+        "ARM64 InstanceOf must recover 5-arg __dart_instance_of: " + instOfSig);
+    var stc2Sig = readOverride(a(0x5618));
+    require(stc2Sig != null && "__dart_subtype_cache".equals(stc2Sig.getCallingConventionName())
+        && stc2Sig.getArguments().length == 2,
+        "ARM64 Subtype2TestCache must recover 2-arg __dart_subtype_cache (not 4): " + stc2Sig);
+    var instTypeSig = readOverride(a(0x5658));
+    require(instTypeSig != null && "__dart_instantiate_type".equals(instTypeSig.getCallingConventionName())
+        && instTypeSig.getArguments().length == 3,
+        "ARM64 InstantiateType must recover 3-arg __dart_instantiate_type: " + instTypeSig);
+
+    // --- RC-13: Infinite-loop async function calling InitAsync + Await must return word (not noReturn/void) ---
+    // InitSuspendableFunctionStub (10 instructions = 40 bytes) at 0x5700; suspend_0 already at 0x2100.
+    fn(0x5700, "rc13_init_async",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldr x4,[x27,#0x10]", "str x0,[x15,#-8]!",
+        "ldr x30,[x26,#0x200]", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16",
+        "stur x0,[x29,#-8]", "ret");
+    var rc13AsyncLoop = fn(0x5740, "rc13_async_infinite_loop",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "sub x15,x15,#0x10",
+        "stur x22,[x29,#-8]", "bl 0x5700",
+        "bl 0x2100", "b 0x5754");
+    var rc13PlainLoop = fn(0x5780, "rc13_plain_infinite_loop",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "b 0x5788");
+    // Simulate a legacy 0.6.2 database where the infinite-loop async function was
+    // previously stamped noReturn=true and void (VOID_STORAGE) by ANALYSIS.
+    rc13AsyncLoop.setNoReturn(true);
+    rc13AsyncLoop.setReturn(ghidra.program.model.data.VoidDataType.dataType,
+        ghidra.program.model.listing.VariableStorage.VOID_STORAGE, SourceType.ANALYSIS);
+    var noRetProp = p.getUsrPropertyManager().getStringPropertyMap("ghidart.L1.noReturns");
+    if (noRetProp == null) {
+      noRetProp = p.getUsrPropertyManager().createStringPropertyMap("ghidart.L1.noReturns");
+    }
+    noRetProp.add(rc13AsyncLoop.getEntryPoint(), "true");
+    var rc13Entries = new AddressSet();
+    rc13Entries.add(rc13AsyncLoop.getEntryPoint());
+    rc13Entries.add(rc13PlainLoop.getEntryPoint());
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, rc13Entries, monitor, log), log.toString());
+    require(!rc13AsyncLoop.hasNoReturn(),
+        "ARM64 infinite-loop async function with SuspendStub must NOT be marked noReturn");
+    require(rc13AsyncLoop.getReturn().getVariableStorage().equals(word),
+        "ARM64 infinite-loop async function must recover x0 word Future return: "
+            + rc13AsyncLoop.getPrototypeString(false, true));
+    require(rc13PlainLoop.hasNoReturn(),
+        "ARM64 plain non-async infinite loop must stay noReturn");
+    var plainStorage = rc13PlainLoop.getReturn().getVariableStorage();
+    require(plainStorage.isVoidStorage() || plainStorage.isUnassignedStorage(),
+        "ARM64 plain non-async infinite loop must stay void/unassigned: "
+            + rc13PlainLoop.getPrototypeString(false, true));
   }
 
   private ghidra.program.model.listing.FunctionSignature readOverride(Address site) {

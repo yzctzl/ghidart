@@ -30,6 +30,7 @@ import java.util.List;
 final class DartFunctionFacts implements AutoCloseable {
   static final String PROPERTY = "ghidart.machineValueUses.v1";
   private static final String OBJECT_USES = "ghidart.L2.valueSemantics.v1";
+  private static final String ABI_PREPARED = "ghidart.L1.abiPrepared";
   private static final Gson JSON = new Gson();
 
   record Link(String from, String to, String kind) {}
@@ -69,14 +70,35 @@ final class DartFunctionFacts implements AutoCloseable {
   // Only a full pass owns object uses and native presentation. A summary
   // can be rebuilt with its caller; do not invalidate a separately analyzed
   // callee or a prototype supplied by another analyzer.
+  // Older databases stamped proved return types (e.g. void on Dart setters)
+  // with SourceType.ANALYSIS before Parameter ID had ever run; allow one ABI
+  // pass on those 0-param functions while preserving unrelated signatures.
   static boolean needsPreparation(Program program, Function function) {
     var manager = program.getUsrPropertyManager();
     var facts = manager.getStringPropertyMap(PROPERTY);
     var full = manager.getStringPropertyMap(OBJECT_USES);
     var entry = function.getEntryPoint();
     if (full != null && full.hasProperty(entry)) return false;
-    return function.getSignatureSource() == SourceType.DEFAULT
-        || (facts != null && facts.hasProperty(entry));
+    if (function.getSignatureSource() == SourceType.DEFAULT
+        || (facts != null && facts.hasProperty(entry))) return true;
+    var prepared = manager.getVoidPropertyMap(ABI_PREPARED);
+    return (prepared == null || !prepared.hasProperty(entry))
+        && function.getSignatureSource() == SourceType.ANALYSIS
+        && function.getParameterCount() == 0
+        && DartStubContracts.hasProvedReturn(program, function);
+  }
+
+  static void markAbiPrepared(Program program, Function function) {
+    var manager = program.getUsrPropertyManager();
+    var prepared = manager.getVoidPropertyMap(ABI_PREPARED);
+    if (prepared == null) {
+      try {
+        prepared = manager.createVoidPropertyMap(ABI_PREPARED);
+      } catch (DuplicateNameException e) {
+        throw new IllegalStateException(e);
+      }
+    }
+    prepared.add(function.getEntryPoint());
   }
 
   static SavedValues values(Program program, Function function) {

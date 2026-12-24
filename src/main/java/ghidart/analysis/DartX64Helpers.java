@@ -34,7 +34,7 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
       var role = entry.getValue();
       if (role == DartStubContracts.Role.STATIC_INIT
           && !pushesField(program.getFunctionManager().getFunctionAt(target))) continue;
-      targets.put(target, DartStubContracts.fixed(DartTarget.X64, role));
+      targets.put(target, DartStubContracts.contract(program, target, role));
     }
   }
 

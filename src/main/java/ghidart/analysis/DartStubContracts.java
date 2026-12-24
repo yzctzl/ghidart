@@ -124,8 +124,9 @@ public final class DartStubContracts {
       if (conflicted.contains(entry.getKey())) continue;
       Function fn = fm.getFunctionAt(entry.getKey());
       if (fn == null) continue;
-      Fixed spec = fixed(target, entry.getValue());
-      if (applyFixedPrototype(program, fn, spec.name(), spec.parameters(), spec.returnType(), spec.noReturn())) {
+      var spec = contract(program, entry.getKey(), entry.getValue());
+      if (spec != null && applyFixedPrototype(program, fn, spec.name(), spec.parameters(),
+          spec.returnType(), spec.noReturn())) {
         updated++;
       }
     }
@@ -170,7 +171,8 @@ public final class DartStubContracts {
   }
 
   enum Role {
-    TYPE_TEST, STATIC_INIT, GUARD, GUARD_FPU, RANGE_ERROR, RANGE_ERROR_FPU, MINT, MINT_FPU,
+    TYPE_TEST, SUBTYPE_TEST_CACHE, INSTANCE_OF, INSTANTIATE_TYPE, ASSERT_SUBTYPE,
+    STATIC_INIT, GUARD, GUARD_FPU, RANGE_ERROR, RANGE_ERROR_FPU, MINT, MINT_FPU,
     ARRAY_BARRIER, NULL_ERROR, LATE_INITIALIZATION_ERROR, THROW, RETHROW
   }
 
@@ -179,6 +181,47 @@ public final class DartStubContracts {
   record Fixed(Role role, String name, List<String> parameters, DataType returnType, boolean noReturn)
       implements DartThreadCalls.Contract {
     public String prototype(Program program) { return null; }
+  }
+
+  static DartThreadCalls.Contract contract(Program program, Address target, Role role) {
+    if (role == Role.SUBTYPE_TEST_CACHE) return subtypeTestCache(program, target);
+    return fixed(DartTarget.of(program), role);
+  }
+
+  /** Subtype1..7TestCache share SubtypeTestCacheABI (output in x7/R8, inputs
+   * in (instance, cache[, instantiator_ta[, function_ta]])). Inspect the stub's
+   * own body to decide how many type-argument inputs it actually consumes so
+   * 1/2-input caches never capture unrelated caller registers.
+   */
+  static Fixed subtypeTestCache(Program program, Address target) {
+    var arch = DartTarget.of(program);
+    var instReg = program.getRegister(arch == DartTarget.ARM64 ? "x2" : "RDX");
+    var funcReg = program.getRegister(arch == DartTarget.ARM64 ? "x1" : "RCX");
+    boolean readsInst = false;
+    boolean readsFunc = false;
+    var fn = program.getFunctionManager().getFunctionAt(target);
+    if (fn != null && instReg != null && funcReg != null) {
+      var instBase = instReg.getBaseRegister();
+      var funcBase = funcReg.getBaseRegister();
+      int count = 0;
+      for (var ins : program.getListing().getInstructions(fn.getBody(), true)) {
+        if (++count > 256) break;
+        for (Object in : ins.getInputObjects()) {
+          if (in instanceof ghidra.program.model.lang.Register reg) {
+            var base = reg.getBaseRegister();
+            if (base.equals(instBase)) readsInst = true;
+            if (base.equals(funcBase)) readsFunc = true;
+          }
+        }
+        if (readsInst && readsFunc) break;
+      }
+    }
+    List<String> params = readsFunc
+        ? List.of("instance", "cache", "instantiator_ta", "function_ta")
+        : readsInst ? List.of("instance", "cache", "instantiator_ta")
+            : List.of("instance", "cache");
+    return new Fixed(Role.SUBTYPE_TEST_CACHE, "__dart_subtype_cache", params,
+        Undefined8DataType.dataType, false);
   }
 
   static String conventionName(DartTarget target, Role role) {
@@ -193,6 +236,10 @@ public final class DartStubContracts {
       case ARRAY_BARRIER -> prefix + "array_barrier";
       case RANGE_ERROR, RANGE_ERROR_FPU -> prefix + "range_error";
       case TYPE_TEST -> "__dart_type_test";
+      case SUBTYPE_TEST_CACHE -> "__dart_subtype_cache";
+      case INSTANCE_OF -> "__dart_instance_of";
+      case INSTANTIATE_TYPE -> "__dart_instantiate_type";
+      case ASSERT_SUBTYPE -> "__dart_assert_subtype";
       case STATIC_INIT -> {
         if (target == DartTarget.ARM64) {
           throw new IllegalArgumentException("ARM64 static initializer selects x0 or x2 dynamically");
@@ -219,6 +266,18 @@ public final class DartStubContracts {
       // GenerateTTSCall uses a direct target for an instantiated type.
       // The instance survives success. Cache and type registers are VM state.
       case TYPE_TEST -> new Fixed(role, cc, List.of("instance"), nothing, false);
+      case SUBTYPE_TEST_CACHE -> new Fixed(role, cc,
+          List.of("instance", "cache", "instantiator_ta", "function_ta"),
+          Undefined8DataType.dataType, false);
+      case INSTANCE_OF -> new Fixed(role, cc,
+          List.of("instance", "dst_type", "instantiator_ta", "function_ta", "cache"),
+          Undefined8DataType.dataType, false);
+      case INSTANTIATE_TYPE -> new Fixed(role, cc,
+          List.of("type", "instantiator_ta", "function_ta"),
+          Undefined8DataType.dataType, false);
+      case ASSERT_SUBTYPE -> new Fixed(role, cc,
+          List.of("sub_type", "super_type", "instantiator_ta", "function_ta", "dst_name"),
+          nothing, false);
       case STATIC_INIT -> new Fixed(role, cc, List.of("field"), Undefined8DataType.dataType, false);
     };
   }
@@ -230,7 +289,8 @@ public final class DartStubContracts {
     names.add("__dart_guard_fpu"); // Earlier ARM64 databases.
     for (var target : DartTarget.values()) {
       for (var role : List.of(Role.GUARD, Role.GUARD_FPU, Role.MINT, Role.MINT_FPU,
-          Role.ARRAY_BARRIER, Role.TYPE_TEST)) {
+          Role.ARRAY_BARRIER, Role.TYPE_TEST, Role.SUBTYPE_TEST_CACHE, Role.INSTANCE_OF,
+          Role.INSTANTIATE_TYPE, Role.ASSERT_SUBTYPE)) {
         names.add(conventionName(target, role));
       }
     }
@@ -370,6 +430,21 @@ public final class DartStubContracts {
           "object_store.nullable_type_parameter_tts_stub",
           "object_store.slow_tts_stub", "object_store.unreachable_tts_stub" ->
               Role.TYPE_TEST;
+      case "stub.Subtype1TestCache", "stub.Subtype2TestCache", "stub.Subtype3TestCache",
+          "stub.Subtype4TestCache", "stub.Subtype6TestCache", "stub.Subtype7TestCache",
+          "stub.SubtypeNTestCache",
+          "object_store.subtype1_test_cache_stub", "object_store.subtype2_test_cache_stub",
+          "object_store.subtype3_test_cache_stub", "object_store.subtype4_test_cache_stub",
+          "object_store.subtype6_test_cache_stub", "object_store.subtype7_test_cache_stub" ->
+              Role.SUBTYPE_TEST_CACHE;
+      case "stub.InstanceOf", "object_store.instance_of_stub" -> Role.INSTANCE_OF;
+      case "stub.InstantiateType",
+          "stub.InstantiateTypeNonNullableClassTypeParameter",
+          "stub.InstantiateTypeNullableClassTypeParameter",
+          "stub.InstantiateTypeNonNullableFunctionTypeParameter",
+          "stub.InstantiateTypeNullableFunctionTypeParameter" ->
+              Role.INSTANTIATE_TYPE;
+      case "stub.AssertSubtype" -> Role.ASSERT_SUBTYPE;
       default -> null;
     };
   }
@@ -466,10 +541,12 @@ public final class DartStubContracts {
     Role role = roleForRoot(name);
     if (role == null) return null;
     return switch (role) {
-      case TYPE_TEST, GUARD, GUARD_FPU, ARRAY_BARRIER -> ReturnKind.VOID;
+      case TYPE_TEST, ASSERT_SUBTYPE, GUARD, GUARD_FPU, ARRAY_BARRIER -> ReturnKind.VOID;
       case RANGE_ERROR, RANGE_ERROR_FPU, NULL_ERROR, THROW, RETHROW,
           LATE_INITIALIZATION_ERROR -> ReturnKind.NO_RETURN;
-      case MINT, MINT_FPU, STATIC_INIT -> ReturnKind.WORD;
+      case MINT, MINT_FPU, STATIC_INIT, INSTANCE_OF, INSTANTIATE_TYPE -> ReturnKind.WORD;
+      // Subtype*TestCache returns in x7 (ARM64) / R8 (x64), not x0/RAX.
+      case SUBTYPE_TEST_CACHE -> null;
     };
   }
 
@@ -575,13 +652,29 @@ public final class DartStubContracts {
     return "SetterFunction".equals(role) || "ImplicitSetter".equals(role);
   }
 
+  static boolean hasProvedReturn(Program program, Function function) {
+    if (program == null || function == null || function.isExternal() || function.isThunk()) {
+      return false;
+    }
+    var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
+    var exported = program.getUsrPropertyManager().getStringPropertyMap(B4aFacts.CODE_FACTS);
+    return (facts != null || exported != null)
+        && provedReturnKind(program, function, facts, exported) != null;
+  }
+
   private static boolean applyReturn(Function function, ReturnKind kind) {
     try {
+      // Stamping only a return type must not promote a DEFAULT signatureSource
+      // to ANALYSIS: DecompilerParameterIdCmd skips any function whose
+      // signatureSource != DEFAULT, which would drop all parameters on Dart
+      // setters and allocators. Preserve DEFAULT when parameters are unanalyzed.
+      SourceType before = function.getSignatureSource();
       if (kind == ReturnKind.WORD) {
         var storage = DartTarget.wordResult(function.getProgram());
         if (function.getReturnType().getLength() == 8
             && function.getReturn().getVariableStorage().equals(storage)) return false;
         function.setReturn(Undefined8DataType.dataType, storage, SourceType.ANALYSIS);
+        if (before == SourceType.DEFAULT) function.setSignatureSource(SourceType.DEFAULT);
         return true;
       }
       boolean changed = false;
@@ -589,6 +682,7 @@ public final class DartStubContracts {
           || !function.getReturn().getVariableStorage().isVoidStorage()) {
         function.setReturn(VoidDataType.dataType, VariableStorage.VOID_STORAGE,
             SourceType.ANALYSIS);
+        if (before == SourceType.DEFAULT) function.setSignatureSource(SourceType.DEFAULT);
         changed = true;
       }
       return changed;
@@ -640,8 +734,10 @@ public final class DartStubContracts {
       try {
         if (function.getReturnType().getLength() == 8
             && function.getReturn().getVariableStorage().equals(storage)) continue;
+        SourceType before = function.getSignatureSource();
         function.setReturn(ghidra.program.model.data.Undefined8DataType.dataType,
             storage, SourceType.ANALYSIS);
+        if (before == SourceType.DEFAULT) function.setSignatureSource(SourceType.DEFAULT);
         changed++;
       } catch (ghidra.util.exception.InvalidInputException e) {
         throw new IllegalStateException("Cannot apply proved allocation return at " + function.getEntryPoint(), e);

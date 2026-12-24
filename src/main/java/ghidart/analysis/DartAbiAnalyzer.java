@@ -184,6 +184,10 @@ public final class DartAbiAnalyzer {
     }
     log.appendMsg(getName(), incomplete + " incomplete CFGs left without inferred signatures.");
     if (bottomUp.isEmpty() && !unreadableTypes.isEmpty()) return true;
+    // Recover any missing non-patchable PP Code.entry_point_ (+7) indirect
+    // call overrides (including cross-scope VM stubs in older databases)
+    // before collecting helper roles and callsite contracts.
+    DartPoolReferences.recoverIndirectCodeCalls(program, bottomUp, monitor);
     // L1 derives helper contracts from code. L2 roots and b4a Code owners
     // can supply independent evidence for those same physical models.
     var helperRoles = DartStubContracts.helperRoles(program, bottomUp, monitor);
@@ -234,6 +238,9 @@ public final class DartAbiAnalyzer {
       return false;
     }
     monitor.checkCancelled();
+    for (Function function : bottomUp) {
+      DartFunctionFacts.markAbiPrepared(program, function);
+    }
 
     // Resolve the output bank before validating descriptor overrides.
     int floating = recoverFloatingReturns(program, bottomUp, monitor, log);
@@ -262,6 +269,9 @@ public final class DartAbiAnalyzer {
             result = managedResult(program, function, contracts, monitor);
             if (result == null) result = contracts.forwardedResult(function);
             if (result == null) result = contracts.callerConsumedWord(function);
+            if (result == null) result = contracts.suspendableWordResult(function);
+          } else if (eligibleVoid(function)) {
+            result = contracts.suspendableWordResult(function);
           } else continue;
           if (result != null) {
             function.setReturn(result.getDataType(), result.getVariableStorage(), SourceType.ANALYSIS);
@@ -476,11 +486,20 @@ public final class DartAbiAnalyzer {
   }
 
   private static boolean eligible(Function function) {
+    return eligibleAutomaticReturn(function)
+        && function.getReturn().getVariableStorage().isUnassignedStorage();
+  }
+
+  private static boolean eligibleVoid(Function function) {
+    return eligibleAutomaticReturn(function)
+        && function.getReturn().getVariableStorage().isVoidStorage();
+  }
+
+  private static boolean eligibleAutomaticReturn(Function function) {
     return function != null && !function.isExternal() && !function.hasNoReturn()
         && !DartFunctionAnalyzer.incomplete(function)
         && function.getSignatureSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)
         && automatic(function)
-        && function.getReturn().getVariableStorage().isUnassignedStorage()
         && function.getReturn().getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS);
   }
 
@@ -829,6 +848,23 @@ public final class DartAbiAnalyzer {
         }
       }
       return false;
+    }
+
+    // An async/async*/sync* function that calls a structurally proved
+    // InitSuspendableFunctionStub always yields a boxed Future/Stream/Iterable
+    // in x0/RAX on its first suspend, even if its body is an infinite loop
+    // with no reachable ReturnAsync epilogue.
+    Parameter suspendableWordResult(Function function)
+        throws CancelledException, InvalidInputException {
+      if (function.isThunk() || function.isExternal() || function.hasNoReturn()) return null;
+      var cc = function.getCallingConventionName();
+      if (cc != null && !"__dart".equals(cc)) return null;
+      for (var callee : function.getCalledFunctions(monitor)) {
+        if (!callee.isExternal() && DartThreadCalls.isSuspendInit(program, callee)) {
+          return lockedWordResult();
+        }
+      }
+      return null;
     }
 
     // Recover a managed word return when the return register (x0/RAX) is also

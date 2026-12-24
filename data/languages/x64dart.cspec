@@ -92,6 +92,85 @@
       <register name="RSP"/>
     </unaffected>
   </prototype>
+  <!-- SubtypeTestCacheABI (Subtype1..7TestCache): leaf cache probe returning
+       tagged Bool or null in R8 while preserving instance and type arguments
+       for a subsequent InstanceOf slow-path call. -->
+  <prototype name="__dart_subtype_cache" extrapop="8" stackshift="8">
+    <input>
+      <pentry minsize="8" maxsize="8"><register name="RAX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="R9"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="RDX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="RCX"/></pentry>
+    </input>
+    <output>
+      <pentry minsize="8" maxsize="8"><register name="R8"/></pentry>
+    </output>
+    <unaffected>
+      <register name="RAX"/>
+      <register name="RBX"/>
+      <register name="RCX"/>
+      <register name="RDX"/>
+      <register name="R9"/>
+      <register name="THR"/>
+      <register name="PP"/>
+      <register name="RBP"/>
+      <register name="RSP"/>
+    </unaffected>
+  </prototype>
+  <!-- Stub_InstanceOf (TypeTestABI): slow-path `is` check returning Bool in RAX. -->
+  <prototype name="__dart_instance_of" extrapop="8" stackshift="8">
+    <input>
+      <pentry minsize="8" maxsize="8"><register name="RAX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="RBX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="RDX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="RCX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="R9"/></pentry>
+    </input>
+    <output>
+      <pentry minsize="8" maxsize="8"><register name="RAX"/></pentry>
+    </output>
+    <unaffected>
+      <register name="THR"/>
+      <register name="PP"/>
+      <register name="RBP"/>
+      <register name="RSP"/>
+    </unaffected>
+  </prototype>
+  <!-- InstantiateTypeABI: instantiates a type parameter / type in RBX with
+       instantiator (RDX) and function (RCX) type arguments, returning in RAX. -->
+  <prototype name="__dart_instantiate_type" extrapop="8" stackshift="8">
+    <input>
+      <pentry minsize="8" maxsize="8"><register name="RBX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="RDX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="RCX"/></pentry>
+    </input>
+    <output>
+      <pentry minsize="8" maxsize="8"><register name="RAX"/></pentry>
+    </output>
+    <unaffected>
+      <register name="THR"/>
+      <register name="PP"/>
+      <register name="RBP"/>
+      <register name="RSP"/>
+    </unaffected>
+  </prototype>
+  <!-- AssertSubtypeABI: runtime subtype assertion, throws on mismatch. -->
+  <prototype name="__dart_assert_subtype" extrapop="8" stackshift="8">
+    <input>
+      <pentry minsize="8" maxsize="8"><register name="RAX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="RBX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="RDX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="RCX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="R9"/></pentry>
+    </input>
+    <output/>
+    <unaffected>
+      <register name="THR"/>
+      <register name="PP"/>
+      <register name="RBP"/>
+      <register name="RSP"/>
+    </unaffected>
+  </prototype>
   <callotherfixup targetop="dart_pool_value">
     <pcode dynamic="true">
       <input name="loaded" size="8" />

@@ -24,6 +24,12 @@
     <property key="useropLibs" value="aarch64,ghidart.pool" />
   </properties>
   <programcounter register="pc" />
+  <!-- Dart AOT code is 100% PIC: raw RAM addresses never appear as untyped
+       integer immediates. Prevent Ghidra's ActionConstantPtr from turning
+       scalar GDT selector offsets or PP byte offsets into fake RAM symbols. -->
+  <inferptrbounds>
+    <range space="ram" first="0" last="0" />
+  </inferptrbounds>
   <context_data>
     <context_set space="ram">
       <set name="ShowPAC" val="0" description="1 to show PAC operations in decompiler" />

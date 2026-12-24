@@ -714,6 +714,11 @@ public final class DartFunctionAnalyzer {
           var callee = program.getFunctionManager().getFunctionAt(instruction.getFlows()[0]);
           noReturn = noReturns.contains(instruction.getFlows()[0])
               || (callee != null && callee.hasNoReturn());
+          // SuspendStub (Await / Yield) leaves the caller's frame directly and
+          // returns the Future/Stream/Iterable to the caller's caller.
+          if (!noReturn && callee != null && DartThreadCalls.isSuspendPoint(program, callee)) {
+            mayReturn = true;
+          }
         }
         // CALL_RETURN is a tail call, not proof that the target cannot return.
         // Exclude trap instructions: x64 INT3 has COMPUTED_CALL_TERMINATOR flow.

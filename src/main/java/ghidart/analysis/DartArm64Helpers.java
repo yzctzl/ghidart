@@ -47,7 +47,7 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
       Contract contract = switch (entry.getValue()) {
         case STATIC_INIT -> staticInitializer(program, target);
         case ARRAY_BARRIER -> null; // Require the store and slot register at the call site.
-        default -> fixed(entry.getValue());
+        default -> DartStubContracts.contract(program, target, entry.getValue());
       };
       if (contract != null) targets.put(target, contract);
     }

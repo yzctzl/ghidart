@@ -107,6 +107,9 @@ public final class DartPoolReferences {
 
   /** Resolve a non-patchable PP slot pointing to a VM- or isolate-scope Code
    * object with a single executable Function entry in this image.
+   * Isolate pool slots referencing VM-scope stubs traverse a one-hop cross-scope
+   * bridge node ({@code slot -> isolateBridge -> vmCode -> entry}); follow that
+   * bridge when the direct node carries no local fact.
    */
   private static Address resolveStableCodeTarget(Program program,
       ghidra.program.model.util.StringPropertyMap facts, Address slotAddr) {
@@ -116,6 +119,21 @@ public final class DartPoolReferences {
       if (edge.getReferenceType() != RefType.DATA) continue;
       Address obj = edge.getToAddress();
       String raw = facts.getString(obj);
+      if (raw == null) {
+        // Cross-scope bridge (e.g. isolate global pool slot -> VM-scope Code).
+        Address bridged = null;
+        for (var bridge : ghidart.snapshot.DartObjectGraph.from(program, obj)) {
+          if (bridge.getReferenceType() != RefType.DATA) continue;
+          if (bridged != null && !bridged.equals(bridge.getToAddress())) {
+            bridged = null;
+            break;
+          }
+          bridged = bridge.getToAddress();
+        }
+        if (bridged == null) continue;
+        obj = bridged;
+        raw = facts.getString(obj);
+      }
       if (raw == null || !raw.contains("\"kind\":\"Code\"")) continue;
       for (var codeEdge : ghidart.snapshot.DartObjectGraph.from(program, obj)) {
         Address entry = codeEdge.getToAddress();
@@ -123,6 +141,121 @@ public final class DartPoolReferences {
         if (resolved != null && !resolved.equals(entry)) return null;
         resolved = entry;
       }
+    }
+    return resolved;
+  }
+
+  /** On-demand recovery of non-patchable PP Code.entry_point_ (+7) indirect
+   * calls for functions in already-imported databases that predate cross-scope
+   * VM Code override publishing. Preserves user call references.
+   */
+  static int recoverIndirectCodeCalls(Program program,
+      List<ghidra.program.model.listing.Function> callers, TaskMonitor monitor)
+      throws CancelledException {
+    var facts = program.getUsrPropertyManager().getStringPropertyMap(ghidart.snapshot.DartObjectGraph.FACTS);
+    if (facts == null) return 0;
+    var listing = program.getListing();
+    var targetArch = ghidart.target.DartTarget.of(program);
+    int added = 0;
+    for (var caller : callers) {
+      monitor.checkCancelled();
+      if (caller == null || caller.isExternal() || caller.isThunk()) continue;
+      for (var ins : listing.getInstructions(caller.getBody(), true)) {
+        monitor.checkCancelled();
+        if (!ins.getFlowType().isCall() || !ins.getFlowType().isComputed()) continue;
+        Address target = resolveIndirectCodeCall(program, facts, caller, ins, targetArch);
+        if (target != null && installCodeCallOverride(program, ins.getAddress(), target)) {
+          added++;
+        }
+      }
+    }
+    return added;
+  }
+
+  private static Address resolveIndirectCodeCall(Program program,
+      ghidra.program.model.util.StringPropertyMap facts,
+      ghidra.program.model.listing.Function caller,
+      ghidra.program.model.listing.Instruction call,
+      ghidart.target.DartTarget arch) {
+    ghidra.program.model.lang.Register codeReg = null;
+    ghidra.program.model.listing.Instruction cursor = null;
+    if (arch == ghidart.target.DartTarget.ARM64) {
+      if (!"blr".equalsIgnoreCase(call.getMnemonicString())) return null;
+      var callReg = call.getRegister(0);
+      var loadEntry = call.getPrevious();
+      if (callReg == null || loadEntry == null
+          || !call.getAddress().equals(loadEntry.getFallThrough())
+          || !caller.getBody().contains(loadEntry.getAddress())) return null;
+      if (!"ldur".equalsIgnoreCase(loadEntry.getMnemonicString())
+          && !"ldr".equalsIgnoreCase(loadEntry.getMnemonicString())) return null;
+      if (!callReg.equals(loadEntry.getRegister(0))) return null;
+      codeReg = baseWithDisp(loadEntry.getOpObjects(1), 7L);
+      cursor = loadEntry.getPrevious();
+    } else if (arch == ghidart.target.DartTarget.X64) {
+      if (!"CALL".equalsIgnoreCase(call.getMnemonicString())) return null;
+      codeReg = baseWithDisp(call.getOpObjects(0), 7L);
+      cursor = call.getPrevious();
+    }
+    if (codeReg == null || cursor == null) return null;
+    // The pool load of `codeReg` is either immediately preceding or at most
+    // 2 straight-line instructions back (e.g. an intervening non-clobbering setup).
+    Address nextExpected = arch == ghidart.target.DartTarget.ARM64
+        ? call.getPrevious().getAddress() : call.getAddress();
+    for (int step = 0; step < 3 && cursor != null
+        && nextExpected.equals(cursor.getFallThrough())
+        && caller.getBody().contains(cursor.getAddress()); step++) {
+      if (definesRegister(cursor, codeReg)) {
+        return stableCodeFromPoolLoad(program, facts, cursor.getAddress());
+      }
+      if (cursor.getFlowType().isCall() || cursor.getFlowType().isJump()
+          || cursor.getFlowType().isTerminal()) return null;
+      nextExpected = cursor.getAddress();
+      cursor = cursor.getPrevious();
+    }
+    return null;
+  }
+
+  private static ghidra.program.model.lang.Register baseWithDisp(Object[] objects, long expected) {
+    ghidra.program.model.lang.Register base = null;
+    Long disp = null;
+    for (Object obj : objects) {
+      if (obj instanceof ghidra.program.model.lang.Register reg) {
+        if (base != null) return null;
+        base = reg;
+      } else if (obj instanceof ghidra.program.model.scalar.Scalar scalar) {
+        if (disp != null) return null;
+        disp = scalar.getSignedValue();
+      } else {
+        return null;
+      }
+    }
+    return base != null && Long.valueOf(expected).equals(disp) ? base : null;
+  }
+
+  private static boolean definesRegister(ghidra.program.model.listing.Instruction ins,
+      ghidra.program.model.lang.Register target) {
+    var base = target.getBaseRegister();
+    for (Object obj : ins.getResultObjects()) {
+      if (obj instanceof ghidra.program.model.lang.Register reg
+          && reg.getBaseRegister().equals(base)) return true;
+    }
+    return false;
+  }
+
+  private static Address stableCodeFromPoolLoad(Program program,
+      ghidra.program.model.util.StringPropertyMap facts, Address loadSite) {
+    Address resolved = null;
+    for (var edge : ghidart.snapshot.DartObjectGraph.from(program, loadSite)) {
+      if (edge.getReferenceType() != RefType.READ) continue;
+      Address slotAddr = edge.getToAddress();
+      String raw = facts.getString(slotAddr);
+      if (raw == null || !raw.contains("\"kind\":\"TAGGED\"") || !raw.contains("\"patchable\":false")) {
+        continue;
+      }
+      Address target = resolveStableCodeTarget(program, facts, slotAddr);
+      if (target == null) continue;
+      if (resolved != null && !resolved.equals(target)) return null;
+      resolved = target;
     }
     return resolved;
   }

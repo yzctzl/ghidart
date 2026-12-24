@@ -229,6 +229,105 @@
       <register name="sp" />
     </unaffected>
   </prototype>
+  <!-- SubtypeTestCacheABI (Subtype1..7TestCache): leaf cache probe returning
+       tagged Bool or null in x7 while preserving instance and type arguments
+       for a subsequent InstanceOf slow-path call. -->
+  <prototype name="__dart_subtype_cache" extrapop="0" stackshift="0">
+    <input>
+      <pentry minsize="8" maxsize="8"><register name="x0" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x3" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x2" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x1" /></pentry>
+    </input>
+    <output>
+      <pentry minsize="8" maxsize="8"><register name="x7" /></pentry>
+    </output>
+    <unaffected>
+      <register name="x0" />
+      <register name="x1" />
+      <register name="x2" />
+      <register name="x3" />
+      <register name="x8" />
+      <register name="x15" />
+      <register name="x21" />
+      <register name="x22" />
+      <register name="x26" />
+      <register name="x27" />
+      <register name="x28" />
+      <register name="x29" />
+      <register name="x30" />
+      <register name="sp" />
+    </unaffected>
+  </prototype>
+  <!-- Stub_InstanceOf (TypeTestABI): slow-path `is` check returning Bool in x0. -->
+  <prototype name="__dart_instance_of" extrapop="0" stackshift="0">
+    <input>
+      <pentry minsize="8" maxsize="8"><register name="x0" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x8" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x2" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x1" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x3" /></pentry>
+    </input>
+    <output>
+      <pentry minsize="8" maxsize="8"><register name="x0" /></pentry>
+    </output>
+    <unaffected>
+      <register name="x15" />
+      <register name="x21" />
+      <register name="x22" />
+      <register name="x26" />
+      <register name="x27" />
+      <register name="x28" />
+      <register name="x29" />
+      <register name="x30" />
+      <register name="sp" />
+    </unaffected>
+  </prototype>
+  <!-- InstantiateTypeABI: instantiates a type parameter / type in x3 with
+       instantiator (x2) and function (x1) type arguments, returning in x0. -->
+  <prototype name="__dart_instantiate_type" extrapop="0" stackshift="0">
+    <input>
+      <pentry minsize="8" maxsize="8"><register name="x3" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x2" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x1" /></pentry>
+    </input>
+    <output>
+      <pentry minsize="8" maxsize="8"><register name="x0" /></pentry>
+    </output>
+    <unaffected>
+      <register name="x15" />
+      <register name="x21" />
+      <register name="x22" />
+      <register name="x26" />
+      <register name="x27" />
+      <register name="x28" />
+      <register name="x29" />
+      <register name="x30" />
+      <register name="sp" />
+    </unaffected>
+  </prototype>
+  <!-- AssertSubtypeABI: runtime subtype assertion, throws on mismatch. -->
+  <prototype name="__dart_assert_subtype" extrapop="0" stackshift="0">
+    <input>
+      <pentry minsize="8" maxsize="8"><register name="x0" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x8" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x2" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x1" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x3" /></pentry>
+    </input>
+    <output />
+    <unaffected>
+      <register name="x15" />
+      <register name="x21" />
+      <register name="x22" />
+      <register name="x26" />
+      <register name="x27" />
+      <register name="x28" />
+      <register name="x29" />
+      <register name="x30" />
+      <register name="sp" />
+    </unaffected>
+  </prototype>
   <!-- Lowered C++ RuntimeEntry: x0 points to a 32-byte NativeArguments copy.
        The source signature is void(NativeArguments), not void(NativeArguments*).
        This is not the Dart-side trampoline ABI.

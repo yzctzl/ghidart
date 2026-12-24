@@ -945,6 +945,132 @@ public class VerifyDartX64 extends GhidraScript {
         "x64 SwitchableCall must attach selector PRE comment");
     require(overrideSignature(0x2a7e) == null,
         "x64 SwitchableCall with wrong receiver stack offset must NOT match");
+
+    // --- RC-10: x64 L2-stamped 0-param Setter must NOT be skipped by localCallGraph / Parameter ID ---
+    // x64_rc10_setter: mov [rdi+0x17], rsi; mov rax, [r14+0x80]; ret
+    var rc10Setter = synthetic(0x2aa0, "x64_rc10_setter", "48897717498b8680000000c3");
+    // x64_rc10_caller (0x2ac0): push rbp; mov rbp,rsp; mov rsi,rdi; mov rdi,[r14+0x70]; call 0x2aa0; mov rsp,rbp; pop rbp; ret
+    // 0x2ac0: 55 4889e5 4889fe 498b7e70 e8 (0x2aa0 - 0x2ad0 = -0x30 = d0ffffff) 4889ec 5d c3
+    var rc10Caller = synthetic(0x2ac0, "x64_rc10_caller",
+        "554889e54889fe498b7e70e8d0ffffff4889ec5dc3");
+    var rc10Unrelated = synthetic(0x2af0, "x64_rc10_unrelated", "48897717c3");
+    // 0x2b00: 55 4889e5 e8 (0x2af0 - 0x2b09 = -0x19 = e7ffffff) 4889ec 5d c3
+    var rc10OtherCaller = synthetic(0x2b00, "x64_rc10_other_caller", "554889e5e8e7ffffff4889ec5dc3");
+    facts.add(root.add(100 * 8),
+        "{\"functionInfo\":{\"refId\":100,\"ownerRefId\":0,\"signatureRefId\":0,\"role\":\"SetterFunction\",\"hasThis\":true}}");
+    DartObjectGraph.link(p, root.add(100 * 8), rc10Setter.getEntryPoint(), RefType.DATA);
+    rc10Setter.setReturn(ghidra.program.model.data.VoidDataType.dataType,
+        ghidra.program.model.listing.VariableStorage.VOID_STORAGE, SourceType.ANALYSIS);
+    rc10Unrelated.setReturn(ghidra.program.model.data.VoidDataType.dataType,
+        ghidra.program.model.listing.VariableStorage.VOID_STORAGE, SourceType.ANALYSIS);
+    var rc10Scope = DartAbiAnalyzer.localCallGraph(p, rc10Caller, monitor, log);
+    require(rc10Scope.contains(rc10Setter.getEntryPoint()),
+        "x64 localCallGraph must include unanalyzed L2-stamped SetterFunction");
+    var rc10NegScope = DartAbiAnalyzer.localCallGraph(p, rc10OtherCaller, monitor, log);
+    require(!rc10NegScope.contains(rc10Unrelated.getEntryPoint()),
+        "x64 localCallGraph must NOT touch unrelated ANALYSIS 0-param function");
+    require(new DartAbiAnalyzer().added(p, rc10Scope, monitor, log), log.toString());
+    require(rc10Setter.getParameterCount() == 2,
+        "x64 L2-stamped setter must recover 2 params: " + rc10Setter.getPrototypeString(false, true));
+    require(rc10Caller.getParameterCount() == 1,
+        "x64 caller passing param to setter must keep its param: "
+            + rc10Caller.getPrototypeString(false, true));
+
+    // --- RC-11: x64 scalar offset matching RAM function address must NOT become a symbol ---
+    // 0x2b20: mov rax, [r15+0x2a20]; ret  (0x2a20 is x64_rc9_sw_ok!)
+    var rc11Fn = synthetic(0x2b20, "x64_rc11_pp_scalar", "498b87202a0000c3");
+    String rc11C = decompile(rc11Fn);
+    require(!rc11C.contains("x64_rc9_sw_ok"),
+        "x64 scalar PP offset 0x2a20 must NOT turn into fake RAM symbol: " + rc11C);
+
+    // --- RC-12: x64 cross-scope VM Code bridge + SubtypeTestCache / InstanceOf ABIs ---
+    var stc6 = synthetic(0x2b30, "Stub_Subtype6TestCache", "4d8b4107493b10493b48084d8b4038c3");
+    var stc2 = synthetic(0x2b48, "Stub_Subtype2TestCache", "4d8b4107493b004d8b4038c3");
+    var instOf = synthetic(0x2b58, "Stub_InstanceOf", "498b8690000000c3");
+    var vmRoot = p.getAddressFactory().getAddressSpace("OTHER").getAddress(0x100001000L);
+    Object[][] rc12Specs = {
+        {110, 111, 10, stc6.getEntryPoint(), "stub.Subtype6TestCache"},
+        {112, 113, 11, stc2.getEntryPoint(), "stub.Subtype2TestCache"},
+        {114, 115, 12, instOf.getEntryPoint(), "stub.InstanceOf"},
+    };
+    for (var s : rc12Specs) {
+      int slotIdx = (int) s[0], bridgeIdx = (int) s[1], vmIdx = (int) s[2];
+      Address target = (Address) s[3];
+      String rootName = (String) s[4];
+      Address slot = root.add(slotIdx * 8L);
+      Address bridge = root.add(bridgeIdx * 8L);
+      Address vmCode = vmRoot.add(vmIdx * 8L);
+      Address vmRootRef = vmRoot.add((vmIdx + 100) * 8L);
+      facts.add(slot, "{\"poolRef\":42,\"index\":" + slotIdx + ",\"bits\":17,\"kind\":\"TAGGED\",\"refId\":"
+          + vmIdx + ",\"imm\":0,\"stableTaggedBits\":17,\"patchable\":false}");
+      facts.add(vmCode, "{\"kind\":\"Code\",\"object\":{\"refId\":" + vmIdx + ",\"ownerRef\":0}}");
+      facts.add(vmRootRef, "{\"kind\":\"RootReference\",\"name\":\"" + rootName + "\",\"value\":" + vmIdx + "}");
+      DartObjectGraph.link(p, slot, bridge, RefType.DATA);
+      DartObjectGraph.link(p, bridge, vmCode, RefType.DATA);
+      DartObjectGraph.link(p, vmCode, target, RefType.DATA);
+      DartObjectGraph.link(p, vmRootRef, vmCode, RefType.DATA);
+    }
+    var rc12Caller6 = synthetic(0x2b60, "x64_rc12_caller6",
+        "554889e54889f84889f1498b96800000004d8b4f574d8b5f5f41ff53074d3b8680000000750a4d8b5f6741ff5307eb034c89c04889ec5dc3");
+    var rc12Caller2 = synthetic(0x2ba0, "x64_rc12_caller2",
+        "554889e54889f84d8b4f574d8b5f6f41ff53074c89c04889ec5dc3");
+    DartObjectGraph.link(p, toAddr(0x2b75), root.add(110 * 8L), RefType.READ);
+    DartObjectGraph.link(p, toAddr(0x2b86), root.add(114 * 8L), RefType.READ);
+    DartObjectGraph.link(p, toAddr(0x2bab), root.add(112 * 8L), RefType.READ);
+
+    var rc12Entries = new AddressSet();
+    rc12Entries.add(rc12Caller6.getEntryPoint());
+    rc12Entries.add(rc12Caller2.getEntryPoint());
+    require(new DartAbiAnalyzer().added(p, rc12Entries, monitor, log), log.toString());
+
+    var stc6Sig = overrideSignature(0x2b79);
+    require(stc6Sig != null && "__dart_subtype_cache".equals(stc6Sig.getCallingConventionName())
+        && stc6Sig.getArguments().length == 4,
+        "x64 Subtype6TestCache must recover 4-arg __dart_subtype_cache: " + stc6Sig);
+    var instOfSig = overrideSignature(0x2b8a);
+    require(instOfSig != null && "__dart_instance_of".equals(instOfSig.getCallingConventionName())
+        && instOfSig.getArguments().length == 5,
+        "x64 InstanceOf must recover 5-arg __dart_instance_of: " + instOfSig);
+    var stc2Sig = overrideSignature(0x2baf);
+    require(stc2Sig != null && "__dart_subtype_cache".equals(stc2Sig.getCallingConventionName())
+        && stc2Sig.getArguments().length == 2,
+        "x64 Subtype2TestCache must recover 2-arg __dart_subtype_cache (not 4): " + stc2Sig);
+    String rc12C = decompile(rc12Caller6);
+    require(!rc12C.contains("extraout_R8"),
+        "x64 Subtype6TestCache caller must have zero extraout_R8: " + rc12C);
+
+    // --- RC-13: x64 infinite-loop async function (InitAsync @ 0x1600, Await @ 0x1640) ---
+    // 0x2bc0: 55 (1) 4889e5 (3) 4883ec18 (4) = 8B -> 0x2bc8: e8 (0x1600-0x2bcd = ffffea33 -> 33eaffff)
+    // 0x2bcd: e8 (0x1640-0x2bd2 = ffffea6e -> 6eeaffff) eb f9 (jmp 0x2bcd)
+    var rc13AsyncLoop = synthetic(0x2bc0, "x64_rc13_async_loop",
+        "554889e54883ec18e833eaffffe86eeaffffebf9");
+    // 0x2be0: 55 4889e5 eb fe (jmp self)
+    var rc13PlainLoop = synthetic(0x2be0, "x64_rc13_plain_loop", "554889e5ebfe");
+    // Simulate a legacy database where the infinite-loop async function was
+    // previously stamped noReturn=true and void (VOID_STORAGE) by ANALYSIS.
+    rc13AsyncLoop.setNoReturn(true);
+    rc13AsyncLoop.setReturn(ghidra.program.model.data.VoidDataType.dataType,
+        ghidra.program.model.listing.VariableStorage.VOID_STORAGE, SourceType.ANALYSIS);
+    var noRetProp = p.getUsrPropertyManager().getStringPropertyMap("ghidart.L1.noReturns");
+    if (noRetProp == null) {
+      noRetProp = p.getUsrPropertyManager().createStringPropertyMap("ghidart.L1.noReturns");
+    }
+    noRetProp.add(rc13AsyncLoop.getEntryPoint(), "true");
+    var rc13Entries = new AddressSet();
+    rc13Entries.add(rc13AsyncLoop.getEntryPoint());
+    rc13Entries.add(rc13PlainLoop.getEntryPoint());
+    require(new DartAbiAnalyzer().added(p, rc13Entries, monitor, log), log.toString());
+    require(!rc13AsyncLoop.hasNoReturn(),
+        "x64 infinite-loop async function with SuspendStub must NOT be marked noReturn");
+    require(rc13AsyncLoop.getReturn().getVariableStorage().equals(word),
+        "x64 infinite-loop async function must recover RAX word Future return: "
+            + rc13AsyncLoop.getPrototypeString(false, true));
+    require(rc13PlainLoop.hasNoReturn(),
+        "x64 plain non-async infinite loop must stay noReturn");
+    var plainStorage = rc13PlainLoop.getReturn().getVariableStorage();
+    require(plainStorage.isVoidStorage() || plainStorage.isUnassignedStorage(),
+        "x64 plain non-async infinite loop must stay void/unassigned: "
+            + rc13PlainLoop.getPrototypeString(false, true));
   }
 
   private void namespaceMigration() throws Exception {

@@ -51,6 +51,43 @@ final class DartThreadCalls {
     };
   }
 
+  /** True when {@code function} is a structurally proved InitSuspendableFunctionStub
+   * (InitAsync / InitAsyncStar / InitSyncStar), whose callers always return a
+   * boxed Future/Stream/Iterable word even if their body loops forever.
+   */
+  static boolean isSuspendInit(Program program, Function function) {
+    if (program == null || function == null) return false;
+    return switch (DartTarget.of(program)) {
+      case X64 -> {
+        var effect = DartX64Helpers.frameEffect(program, function);
+        yield effect != null && effect.init();
+      }
+      case ARM64 -> {
+        var effect = DartArm64Helpers.frameEffect(program, function);
+        yield effect != null && effect.init();
+      }
+    };
+  }
+
+  /** True when {@code function} is a structurally proved SuspendStub (Await /
+   * YieldAsyncStar / YieldSyncStar). In hardware it pops both its own frame and
+   * its caller's frame and returns the Future/Stream/Iterable directly to the
+   * caller's caller, so any function calling it may return even without a `ret`.
+   */
+  static boolean isSuspendPoint(Program program, Function function) {
+    if (program == null || function == null) return false;
+    return switch (DartTarget.of(program)) {
+      case X64 -> {
+        var effect = DartX64Helpers.frameEffect(program, function);
+        yield effect != null && !effect.init();
+      }
+      case ARM64 -> {
+        var effect = DartArm64Helpers.frameEffect(program, function);
+        yield effect != null && !effect.init();
+      }
+    };
+  }
+
   /** Reuse the same contracts for independently validated L2 SDK roles. */
   static int recoverContracts(Program program, List<Function> callers, TaskMonitor monitor,
       MessageLog log, Map<Address, DartStubContracts.Role> provedRoles,

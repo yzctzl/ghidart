@@ -612,7 +612,7 @@ final class DartArgumentCalls {
           && !isPassThroughArg(owner, site, targetBase, depth - 1, seen)) {
         return false;
       }
-      if (++directCallers >= 32) break;
+      if (++directCallers > 32) return false;
     }
     return directCallers > 0;
   }

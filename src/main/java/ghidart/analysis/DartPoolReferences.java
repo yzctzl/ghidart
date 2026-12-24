@@ -182,15 +182,17 @@ public final class DartPoolReferences {
     }
   }
 
+  private static final String CODE_CALL_OVERRIDES = "ghidart.codeCallOverrides.v1";
+
   /** On-demand recovery of non-patchable PP Code.entry_point_ (+7) indirect
    * calls for functions in already-imported databases that predate cross-scope
-   * VM Code override publishing. Preserves user call references.
+   * VM Code override publishing. Preserves user and non-owned call references,
+   * and revokes stale plugin-owned overrides when evidence disappears.
    */
   static int recoverIndirectCodeCalls(Program program,
       List<ghidra.program.model.listing.Function> callers, TaskMonitor monitor)
       throws CancelledException {
     var facts = program.getUsrPropertyManager().getStringPropertyMap(ghidart.snapshot.DartObjectGraph.FACTS);
-    if (facts == null) return 0;
     var listing = program.getListing();
     var targetArch = ghidart.target.DartTarget.of(program);
     int added = 0;
@@ -200,9 +202,12 @@ public final class DartPoolReferences {
       for (var ins : listing.getInstructions(caller.getBody(), true)) {
         monitor.checkCancelled();
         if (!ins.getFlowType().isCall() || !ins.getFlowType().isComputed()) continue;
-        Address target = resolveIndirectCodeCall(program, facts, caller, ins, targetArch);
-        if (target != null && installCodeCallOverride(program, ins.getAddress(), target)) {
-          added++;
+        Address target = facts == null ? null
+            : resolveIndirectCodeCall(program, facts, caller, ins, targetArch);
+        if (target != null) {
+          if (installCodeCallOverride(program, ins.getAddress(), target)) added++;
+        } else {
+          revokeCodeCallOverride(program, ins.getAddress());
         }
       }
     }
@@ -214,17 +219,19 @@ public final class DartPoolReferences {
       ghidra.program.model.listing.Function caller,
       ghidra.program.model.listing.Instruction call,
       ghidart.target.DartTarget arch) {
-    var entryLoad = findPlus7EntryLoad(caller, call, arch);
+    var entryLoad = findPlus7EntryLoad(program, caller, call, arch);
     if (entryLoad == null) return null;
     var codeReg = entryLoad.baseReg();
     var cursor = entryLoad.before();
     if (codeReg == null || cursor == null) return null;
+    var refs = program.getReferenceManager();
     // The pool load of `codeReg` is either immediately preceding or at most
     // 4 straight-line instructions back (e.g. intervening cache/type setup).
     Address nextExpected = entryLoad.loadSite();
     for (int step = 0; step < 5 && cursor != null
         && nextExpected.equals(cursor.getFallThrough())
-        && caller.getBody().contains(cursor.getAddress()); step++) {
+        && caller.getBody().contains(cursor.getAddress())
+        && !hasBranchEntry(refs, nextExpected); step++) {
       if (definesRegister(cursor, codeReg)) {
         return stableCodeFromPoolLoad(program, facts, cursor.getAddress());
       }
@@ -239,17 +246,20 @@ public final class DartPoolReferences {
   private record Plus7EntryLoad(ghidra.program.model.lang.Register baseReg,
       Address loadSite, ghidra.program.model.listing.Instruction before) {}
 
-  private static Plus7EntryLoad findPlus7EntryLoad(ghidra.program.model.listing.Function caller,
+  private static Plus7EntryLoad findPlus7EntryLoad(Program program,
+      ghidra.program.model.listing.Function caller,
       ghidra.program.model.listing.Instruction call, ghidart.target.DartTarget arch) {
     if (arch == ghidart.target.DartTarget.ARM64) {
       if (!"blr".equalsIgnoreCase(call.getMnemonicString())) return null;
       var callReg = call.getRegister(0);
       if (callReg == null) return null;
+      var refs = program.getReferenceManager();
       var cur = call.getPrevious();
       Address nextExpected = call.getAddress();
       for (int step = 0; step < 5 && cur != null
           && nextExpected.equals(cur.getFallThrough())
-          && caller.getBody().contains(cur.getAddress()); step++) {
+          && caller.getBody().contains(cur.getAddress())
+          && !hasBranchEntry(refs, nextExpected); step++) {
         if (definesRegister(cur, callReg)) {
           if (!"ldur".equalsIgnoreCase(cur.getMnemonicString())
               && !"ldr".equalsIgnoreCase(cur.getMnemonicString())) return null;
@@ -284,18 +294,20 @@ public final class DartPoolReferences {
     if (caller == null || call == null
         || !call.getFlowType().isCall() || !call.getFlowType().isComputed()) return false;
     var arch = ghidart.target.DartTarget.of(program);
-    var entryLoad = findPlus7EntryLoad(caller, call, arch);
+    var entryLoad = findPlus7EntryLoad(program, caller, call, arch);
     if (entryLoad == null) return false;
     var dstTypeReg = program.getRegister(arch == ghidart.target.DartTarget.ARM64 ? "x8" : "RBX");
     var cacheReg = program.getRegister(arch == ghidart.target.DartTarget.ARM64 ? "x3" : "R9");
     if (dstTypeReg == null || cacheReg == null) return false;
+    var refs = program.getReferenceManager();
     boolean sawType = false;
     boolean sawCache = false;
     var cur = call.getPrevious();
     Address nextExpected = call.getAddress();
     for (int step = 0; step < 8 && cur != null
         && nextExpected.equals(cur.getFallThrough())
-        && caller.getBody().contains(cur.getAddress()); step++) {
+        && caller.getBody().contains(cur.getAddress())
+        && !hasBranchEntry(refs, nextExpected); step++) {
       if (cur.getFlowType().isCall() || cur.getFlowType().isJump()
           || cur.getFlowType().isTerminal()) break;
       if (!sawType && definesRegister(cur, dstTypeReg)) {
@@ -463,22 +475,70 @@ public final class DartPoolReferences {
     return references;
   }
 
+  private static boolean hasBranchEntry(ghidra.program.model.symbol.ReferenceManager refs,
+      Address at) {
+    for (var ref : refs.getReferencesTo(at)) {
+      if (ref.getReferenceType().isFlow() && !ref.getReferenceType().isFallthrough()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private static boolean installCodeCallOverride(Program program, Address site, Address target) {
     if (program.getFunctionManager().getFunctionAt(target) == null) return false;
     var refs = program.getReferenceManager();
+    var ownedMap = program.getUsrPropertyManager().getStringPropertyMap(CODE_CALL_OVERRIDES);
+    String ownedTarget = ownedMap == null ? null : ownedMap.getString(site);
     for (var existing : refs.getReferencesFrom(site)) {
       if (existing.getSource() == SourceType.USER_DEFINED && existing.getReferenceType().isCall()) {
         return false;
       }
       if (existing.getReferenceType() == RefType.CALL_OVERRIDE_UNCONDITIONAL) {
-        if (existing.getToAddress().equals(target)) return false;
-        if (existing.getSource() != SourceType.ANALYSIS) return false;
+        if (existing.getToAddress().equals(target)) {
+          if (ownedTarget == null) recordCodeCallOverride(program, site, target);
+          return false;
+        }
+        // Only replace a CALL_OVERRIDE_UNCONDITIONAL that ghidart itself owns.
+        if (existing.getSource() != SourceType.ANALYSIS
+            || ownedTarget == null || !ownedTarget.equals(existing.getToAddress().toString())) {
+          return false;
+        }
         refs.delete(existing);
       }
     }
     refs.addMemoryReference(site, target, RefType.CALL_OVERRIDE_UNCONDITIONAL,
         SourceType.ANALYSIS, -1);
+    recordCodeCallOverride(program, site, target);
     return true;
+  }
+
+  private static void revokeCodeCallOverride(Program program, Address site) {
+    var ownedMap = program.getUsrPropertyManager().getStringPropertyMap(CODE_CALL_OVERRIDES);
+    if (ownedMap == null) return;
+    String ownedTarget = ownedMap.getString(site);
+    if (ownedTarget == null) return;
+    var refs = program.getReferenceManager();
+    for (var existing : refs.getReferencesFrom(site)) {
+      if (existing.getReferenceType() == RefType.CALL_OVERRIDE_UNCONDITIONAL
+          && existing.getSource() == SourceType.ANALYSIS
+          && ownedTarget.equals(existing.getToAddress().toString())) {
+        refs.delete(existing);
+      }
+    }
+    ownedMap.remove(site);
+  }
+
+  private static void recordCodeCallOverride(Program program, Address site, Address target) {
+    var ownedMap = program.getUsrPropertyManager().getStringPropertyMap(CODE_CALL_OVERRIDES);
+    if (ownedMap == null) {
+      try {
+        ownedMap = program.getUsrPropertyManager().createStringPropertyMap(CODE_CALL_OVERRIDES);
+      } catch (ghidra.util.exception.DuplicateNameException e) {
+        throw new IllegalStateException(e);
+      }
+    }
+    ownedMap.add(site, target.toString());
   }
 
   /** Bring validated pool identity into selected-function decompiler locals.

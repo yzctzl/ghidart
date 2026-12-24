@@ -486,23 +486,43 @@ final class DartThreadCalls {
     }
   }
 
+  private static final String PRE_COMMENTS = "ghidart.preComments.v1";
+
   private static void applyPreComment(Program program, Address site, String comment) {
     if (comment == null) return;
     var listing = program.getListing();
+    var ownedMap = program.getUsrPropertyManager().getStringPropertyMap(PRE_COMMENTS);
+    String owned = ownedMap == null ? null : ownedMap.getString(site);
     String existing = listing.getComment(ghidra.program.model.listing.CommentType.PRE, site);
-    if (existing == null || existing.startsWith("SwitchableCall: ")) {
+    if (existing == null || existing.equals(owned)) {
       if (!comment.equals(existing)) {
         listing.setComment(site, ghidra.program.model.listing.CommentType.PRE, comment);
       }
+      if (ownedMap == null) {
+        try {
+          ownedMap = program.getUsrPropertyManager().createStringPropertyMap(PRE_COMMENTS);
+        } catch (ghidra.util.exception.DuplicateNameException e) {
+          throw new IllegalStateException(e);
+        }
+      }
+      ownedMap.add(site, comment);
+    } else if (owned != null) {
+      // User modified the PRE comment; relinquish ownership and never overwrite.
+      ownedMap.remove(site);
     }
   }
 
-  /** Remove only our unchanged call-site fact, never a user-edited prototype. */
+  /** Remove only our unchanged call-site fact, never a user-edited prototype or comment. */
   private static void clearContract(Program program, Function caller, Address address,
       ghidra.program.model.util.StringPropertyMap generated) {
+    var ownedMap = program.getUsrPropertyManager().getStringPropertyMap(PRE_COMMENTS);
+    String owned = ownedMap == null ? null : ownedMap.getString(address);
     var existing = program.getListing().getComment(ghidra.program.model.listing.CommentType.PRE, address);
-    if (existing != null && existing.startsWith("SwitchableCall: ")) {
+    if (existing != null && existing.equals(owned)) {
       program.getListing().setComment(address, ghidra.program.model.listing.CommentType.PRE, null);
+    }
+    if (ownedMap != null && owned != null) {
+      ownedMap.remove(address);
     }
     var symbol = DartRuntimeCalls.overrideSymbol(program, caller, address);
     if (symbol != null) {

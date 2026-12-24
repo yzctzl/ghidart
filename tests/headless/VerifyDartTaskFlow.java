@@ -1917,6 +1917,56 @@ public class VerifyDartTaskFlow extends GhidraScript {
     } finally {
       r3Dc.dispose();
     }
+
+    // --- Round 4 (0.6.3): Code-call override revocation, non-owned preservation, BB guard,
+    //     and SwitchableCall PRE comment ownership ---
+    var r4Target = fn(0x5da0, "r4_code_target", "mov x0,#1", "ret");
+    // Caller with PP Code load -> ldur x9,[x1,#7] -> blr x9
+    var r4Caller = fn(0x5db0, "r4_code_caller",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldr x1,[x27,#0x50]", "ldur x9,[x1,#7]", "blr x9",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // Caller with a branch landing BETWEEN ldr x1,[x27,#0x50] and ldur x9,[x1,#7] -> must NOT override!
+    var r4Merged = fn(0x5de0, "r4_merged_caller",
+        "cbz x2,0x5dec", "ldr x1,[x27,#0x50]", "b 0x5dec",
+        "ldur x9,[x1,#7]", "blr x9", "ret");
+    Address r4CodeObj = root.add(195 * 8L);
+    Address r4CodeSlot = root.add(196 * 8L);
+    facts.add(r4CodeObj, "{\"kind\":\"Code\"}");
+    DartObjectGraph.link(p, r4CodeObj, r4Target.getEntryPoint(), RefType.DATA);
+    facts.add(r4CodeSlot, "{\"kind\":\"TAGGED\",\"patchable\":false,\"poolRef\":1,\"index\":10,\"refId\":195}");
+    DartObjectGraph.link(p, r4CodeSlot, r4CodeObj, RefType.DATA);
+    DartObjectGraph.link(p, a(0x5db8), r4CodeSlot, RefType.READ);
+    DartObjectGraph.link(p, a(0x5de4), r4CodeSlot, RefType.READ);
+    var r4Set = new AddressSet();
+    r4Set.add(r4Caller.getEntryPoint());
+    r4Set.add(r4Merged.getEntryPoint());
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, r4Set, monitor, log), log.toString());
+    require(hasRef(0x5dc0, r4Target.getEntryPoint(), RefType.CALL_OVERRIDE_UNCONDITIONAL),
+        "Round 4: proved PP Code +7 indirect call must install CALL_OVERRIDE_UNCONDITIONAL");
+    require(!hasRef(0x5df0, r4Target.getEntryPoint(), RefType.CALL_OVERRIDE_UNCONDITIONAL),
+        "Round 4: indirect call across basic-block merge must NOT install CALL_OVERRIDE_UNCONDITIONAL");
+    // Remove PP evidence -> re-analysis must revoke our owned CALL_OVERRIDE_UNCONDITIONAL!
+    facts.add(r4CodeSlot, "{\"kind\":\"TAGGED\",\"patchable\":true,\"poolRef\":1,\"index\":10,\"refId\":195}");
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, new AddressSet(r4Caller.getEntryPoint()), monitor, log),
+        log.toString());
+    require(!hasRef(0x5dc0, r4Target.getEntryPoint(), RefType.CALL_OVERRIDE_UNCONDITIONAL),
+        "Round 4: stale plugin-owned CALL_OVERRIDE_UNCONDITIONAL must be revoked when evidence disappears");
+    // Non-owned ANALYSIS CALL_OVERRIDE_UNCONDITIONAL must NOT be deleted when evidence is absent!
+    p.getReferenceManager().addMemoryReference(a(0x5dc0), r4Target.getEntryPoint(),
+        RefType.CALL_OVERRIDE_UNCONDITIONAL, SourceType.ANALYSIS, -1);
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, new AddressSet(r4Caller.getEntryPoint()), monitor, log),
+        log.toString());
+    require(hasRef(0x5dc0, r4Target.getEntryPoint(), RefType.CALL_OVERRIDE_UNCONDITIONAL),
+        "Round 4: non-owned ANALYSIS CALL_OVERRIDE_UNCONDITIONAL must be preserved");
+    // User-edited PRE comment starting with "SwitchableCall: " must be preserved on re-analysis!
+    p.getListing().setComment(a(0x5dc0), ghidra.program.model.listing.CommentType.PRE,
+        "SwitchableCall: dyn:foo // user note");
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, new AddressSet(r4Caller.getEntryPoint()), monitor, log),
+        log.toString());
+    require("SwitchableCall: dyn:foo // user note".equals(
+        p.getListing().getComment(ghidra.program.model.listing.CommentType.PRE, a(0x5dc0))),
+        "Round 4: user-edited SwitchableCall PRE comment must never be deleted or overwritten");
   }
 
   private ghidra.program.model.listing.FunctionSignature readOverride(Address site) {

@@ -375,6 +375,84 @@ public final class DartAotAnalyzer {
     DartFunctionAnalyzer.recordEntries(program, ranges, roots, monitor);
     int proved = DartFunctionAnalyzer.recoverNoReturns(program, entries, monitor);
     log.appendMsg("Dart boundaries", proved + " machine-proved no-return contracts recovered.");
+    repairTruncatedFallthroughs(program, units, ranges, monitor, log);
+  }
+
+  /** Re-disassemble call fallthroughs inside validated Dart Code payloads that
+   * were previously truncated when a callee (e.g. an async Future<Never>
+   * function) had been falsely marked no-return in an older database.
+   */
+  private static void repairTruncatedFallthroughs(Program program,
+      java.util.List<DartCodeIndex.CodeUnit> units, AddressSet ranges,
+      TaskMonitor monitor, MessageLog log) throws CancelledException {
+    Address base = program.getImageBase();
+    var manager = program.getFunctionManager();
+    var listing = program.getListing();
+    var repairedUnits = new java.util.ArrayList<DartCodeIndex.CodeUnit>();
+    var repairedFunctions = new java.util.ArrayList<Function>();
+    for (var unit : units) {
+      monitor.checkCancelled();
+      if (unit.primaryEntry() == null) continue;
+      Address entry = base.add(unit.primaryEntry());
+      Function fn = manager.getFunctionAt(entry);
+      if (fn == null || fn.getSymbol().getSource() == SourceType.USER_DEFINED) continue;
+      AddressSet payload = new AddressSet(base.add(unit.start()), base.add(unit.end() - 1));
+      if (!payload.contains(fn.getBody())
+          || fn.getBody().getNumAddresses() == payload.getNumAddresses()) continue;
+      var seeds = new AddressSet();
+      for (var ins : listing.getInstructions(fn.getBody(), true)) {
+        // Check the underlying prototype flow so tail-call JMPs that Ghidra
+        // annotated with FlowOverride.CALL_RETURN are never mistaken for CALLs.
+        var baseFlow = ins.getPrototype().getFlowType(ins.getInstructionContext());
+        if (!baseFlow.isCall() || baseFlow.isComputed()) continue;
+        Address target = null;
+        for (var ref : ins.getReferencesFrom()) {
+          if (!ref.getReferenceType().isCall()) continue;
+          if (target != null && !target.equals(ref.getToAddress())) { target = null; break; }
+          target = ref.getToAddress();
+        }
+        if (target == null) continue;
+        boolean clearedOverride = ins.getFlowOverride() == ghidra.program.model.listing.FlowOverride.CALL_RETURN;
+        Address fall = clearedOverride ? ins.getAddress().add(ins.getLength()) : ins.getFallThrough();
+        if (fall == null || fn.getBody().contains(fall) || !payload.contains(fall)
+            || listing.getInstructionAt(fall) != null) continue;
+        Function callee = manager.getFunctionAt(target);
+        if (callee == null || callee.hasNoReturn()) continue;
+        if (clearedOverride) {
+          ins.setFlowOverride(ghidra.program.model.listing.FlowOverride.NONE);
+        }
+        seeds.add(fall);
+      }
+      if (seeds.isEmpty()) continue;
+      var cmd = new DisassembleCommand(seeds, payload, true);
+      cmd.enableCodeAnalysis(false);
+      cmd.applyTo(program, monitor);
+      repairedUnits.add(unit);
+      repairedFunctions.add(fn);
+    }
+    if (repairedUnits.isEmpty()) return;
+    if (DartTarget.of(program) == DartTarget.X64) {
+      disassembleX64SuspendResumes(program, base, units, ranges, monitor);
+    }
+    int repaired = 0;
+    for (int i = 0; i < repairedUnits.size(); i++) {
+      var unit = repairedUnits.get(i);
+      var fn = repairedFunctions.get(i);
+      AddressSet expected = instructionBody(program, base, unit);
+      AddressSet missing = expected.subtract(fn.getBody());
+      if (missing.isEmpty() || manager.getFunctionsOverlapping(missing).hasNext()) continue;
+      try {
+        fn.setBody(fn.getBody().union(missing));
+        ghidart.analysis.DartValueAnalyzer.invalidate(program, fn);
+        repaired++;
+      } catch (ghidra.program.database.function.OverlappingFunctionException ignored) {
+        // Concurrent/overlapping owner wins; leave untouched.
+      }
+    }
+    if (repaired > 0) {
+      log.appendMsg("Dart boundaries",
+          "Restored truncated call fallthroughs in " + repaired + " functions.");
+    }
   }
 
   /** Restore decoded catch-block instructions stripped from ANALYSIS-owned

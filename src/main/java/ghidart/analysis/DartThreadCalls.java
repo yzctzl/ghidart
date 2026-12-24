@@ -69,6 +69,20 @@ final class DartThreadCalls {
     };
   }
 
+  /** True when {@code function} directly calls a proved InitSuspendableFunctionStub. */
+  static boolean callsSuspendInit(Program program, Function function) {
+    if (program == null || function == null) return false;
+    var manager = program.getFunctionManager();
+    for (var ins : program.getListing().getInstructions(function.getBody(), true)) {
+      if (!ins.getFlowType().isCall() || ins.getFlowType().isComputed()) continue;
+      var flows = ins.getFlows();
+      if (flows.length != 1) continue;
+      var callee = manager.getFunctionAt(flows[0]);
+      if (callee != null && !callee.isExternal() && isSuspendInit(program, callee)) return true;
+    }
+    return false;
+  }
+
   /** True when {@code function} is a structurally proved SuspendStub (Await /
    * YieldAsyncStar / YieldSyncStar). In hardware it pops both its own frame and
    * its caller's frame and returns the Future/Stream/Iterable directly to the

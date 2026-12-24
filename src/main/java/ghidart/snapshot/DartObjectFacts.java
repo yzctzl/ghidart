@@ -417,11 +417,11 @@ public final class DartObjectFacts {
    * {@code nameRefId}. Returns empty unless every L2 Function owning
    * {@code entry} resolves to such a peer.
    */
-  public java.util.List<Address> inheritedDispatchImplementations(Address entry) {
+  public java.util.List<java.util.List<Address>> inheritedDispatchImplementations(Address entry) {
     if (entry == null) return java.util.List.of();
     var mySlots = dispatchSlots(entry);
     if (mySlots.isEmpty()) return java.util.List.of();
-    var results = new java.util.ArrayList<Address>();
+    var results = new java.util.ArrayList<java.util.List<Address>>();
     boolean sawFunction = false;
     for (var ref : DartObjectGraph.to(program, entry)) {
       var fnAddr = ref.getFromAddress();
@@ -441,11 +441,10 @@ public final class DartObjectFacts {
       if (myCid < 0) return java.util.List.of();
       var ancestors = ancestorClasses(ownerCls);
       Address peer = findAncestorDispatchImpl(entry, ancestors, myCid, nameRef, mySlots);
-      if (peer == null) {
-        peer = findSiblingDispatchImpl(entry, fnAddr, ownerCls, ancestors, myCid, nameRef, mySlots);
-      }
-      if (peer == null) return java.util.List.of();
-      results.add(peer);
+      java.util.List<Address> candidates = peer != null ? java.util.List.of(peer)
+          : findSiblingDispatchImpls(entry, fnAddr, ownerCls, ancestors, myCid, nameRef, mySlots);
+      if (candidates.isEmpty()) return java.util.List.of();
+      results.add(candidates);
     }
     return sawFunction ? results : java.util.List.of();
   }
@@ -487,19 +486,21 @@ public final class DartObjectFacts {
     return null;
   }
 
-  private Address findSiblingDispatchImpl(Address entry, Address fnAddr, ResolvedObject ownerCls,
-      java.util.List<ClassNode> myAncestors, long myCid, int nameRef, java.util.Set<Long> mySlots) {
+  private java.util.List<Address> findSiblingDispatchImpls(Address entry, Address fnAddr,
+      ResolvedObject ownerCls, java.util.List<ClassNode> myAncestors, long myCid, int nameRef,
+      java.util.Set<Long> mySlots) {
     // Require a shared non-root ancestor (every class except dart:core::Object
     // has superTypeRefId > 1), so unrelated Object subclasses never pair.
     var sharedAncestors = new java.util.HashSet<Address>();
     for (var a : myAncestors) {
       if (a.hasSuper()) sharedAncestors.add(a.address());
     }
-    if (sharedAncestors.isEmpty()) return null;
+    if (sharedAncestors.isEmpty()) return java.util.List.of();
     Address nameAddr = refAddress(fnAddr, nameRef);
+    var seen = new java.util.LinkedHashSet<Address>();
     int checked = 0;
     for (var ref : DartObjectGraph.to(program, nameAddr)) {
-      if (++checked > 512) break;
+      if (++checked > 4096 || seen.size() >= 8) break;
       var pfnAddr = ref.getFromAddress();
       var pfnObj = jsonAt(pfnAddr);
       if (pfnObj == null || !pfnObj.has("functionInfo")
@@ -510,7 +511,7 @@ public final class DartObjectFacts {
       int pOwner = pinfo.has("ownerRefId") ? pinfo.get("ownerRefId").getAsInt() : -1;
       if (pName != nameRef || pOwner <= 1) continue;
       Address peerEntry = functionCodeEntry(pfnAddr);
-      if (peerEntry == null || peerEntry.equals(entry)) continue;
+      if (peerEntry == null || peerEntry.equals(entry) || seen.contains(peerEntry)) continue;
       var peerCls = resolve(refAddress(pfnAddr, pOwner));
       long peerCid = classIdOf(peerCls);
       if (peerCid < 0 || peerCls.address().equals(ownerCls.address())) continue;
@@ -523,9 +524,9 @@ public final class DartObjectFacts {
           break;
         }
       }
-      if (related) return peerEntry;
+      if (related) seen.add(peerEntry);
     }
-    return null;
+    return new java.util.ArrayList<>(seen);
   }
 
   private Address matchClassDispatchMethod(Address entry, Address superClsAddr, int superClsRef,

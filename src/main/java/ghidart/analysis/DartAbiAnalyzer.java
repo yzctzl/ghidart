@@ -821,18 +821,25 @@ public final class DartAbiAnalyzer {
       var entry = wrapper.getEntryPoint();
       if (!inheritedActive.add(entry)) return null;
       try {
-        var ancestors = facts.inheritedDispatchImplementations(entry);
-        if (ancestors.isEmpty()) return null;
+        var peerGroups = facts.inheritedDispatchImplementations(entry);
+        if (peerGroups.isEmpty()) return null;
         VariableStorage agreed = null;
-        for (var superEntry : ancestors) {
-          var superFn = program.getFunctionManager().getFunctionAt(superEntry);
-          if (superFn == null || superFn.isExternal() || superFn.hasNoReturn()) return null;
-          var superRet = result(superFn);
-          if (superRet == null) return null;
-          var storage = superRet.getVariableStorage();
-          if (!word.equals(storage) && !floating.equals(storage)) return null;
-          if (agreed != null && !agreed.equals(storage)) return null;
-          agreed = storage;
+        for (var candidates : peerGroups) {
+          VariableStorage groupStorage = null;
+          for (var superEntry : candidates) {
+            var superFn = program.getFunctionManager().getFunctionAt(superEntry);
+            if (superFn == null || superFn.isExternal() || superFn.hasNoReturn()) continue;
+            var superRet = peerDispatchResult(superFn);
+            if (superRet == null) continue;
+            var storage = superRet.getVariableStorage();
+            if (word.equals(storage) || floating.equals(storage)) {
+              groupStorage = storage;
+              break;
+            }
+          }
+          if (groupStorage == null) return null;
+          if (agreed != null && !agreed.equals(groupStorage)) return null;
+          agreed = groupStorage;
         }
         if (word.equals(agreed)) return lockedWordResult();
         if (floating.equals(agreed)) {
@@ -842,6 +849,22 @@ public final class DartAbiAnalyzer {
       } finally {
         inheritedActive.remove(entry);
       }
+    }
+
+    private Parameter peerDispatchResult(Function peer)
+        throws CancelledException, InvalidInputException {
+      var ret = result(peer);
+      if (ret != null) {
+        var storage = ret.getVariableStorage();
+        if (word.equals(storage) || floating.equals(storage)) return ret;
+      }
+      // A sibling method that allocates an object and initializes fields via x0/RAX
+      // loses x0 in a raw single-function decompile because x0 is read locally.
+      // Only forwardedResult (never copiesNull) is queried, so void siblings stay void.
+      if (eligible(peer)) {
+        return forwardedResult(peer);
+      }
+      return null;
     }
 
     private boolean hasDirectCaller(Function function) {

@@ -96,7 +96,7 @@ public class VerifyDartTaskFlow extends GhidraScript {
 
       Address root = p.getAddressFactory().getAddressSpace("OTHER").getAddress(0x200000000L);
       var block = p.getMemory().createInitializedBlock(
-          "DartObjects_isolate", root, 0x400, (byte) 0, monitor, false);
+          "DartObjects_isolate", root, 0x800, (byte) 0, monitor, false);
       block.setArtificial(true);
       var facts = p.getUsrPropertyManager().createStringPropertyMap("ghidart.L2.objects.v1");
       verifyRc7Regressions(root, facts);
@@ -1670,6 +1670,88 @@ public class VerifyDartTaskFlow extends GhidraScript {
     var rc17SpillSig = readOverride(a(0x5a10));
     require(rc17SpillSig != null && rc17SpillSig.getArguments().length == 1,
         "ARM64 spilled x2 before GDT call must stay 1-arg (not pass-through): " + rc17SpillSig);
+
+    // --- RC-18: Stale ANALYSIS VOID async Future<Never> callee must re-enter localCallGraph ---
+    var rc18ExitApp = fn(0x5a60, "rc18_exit_app",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "sub x15,x15,#0x10",
+        "stur x22,[x29,#-8]", "bl 0x5700", "bl 0x2100", "brk #0");
+    rc18ExitApp.setReturn(ghidra.program.model.data.VoidDataType.dataType,
+        ghidra.program.model.listing.VariableStorage.VOID_STORAGE, SourceType.ANALYSIS);
+    var rc18Caller = fn(0x5a90, "rc18_caller",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "bl 0x5a60",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var rc18Scope = ghidart.analysis.DartAbiAnalyzer.localCallGraph(p, rc18Caller, monitor, log);
+    require(rc18Scope.contains(rc18ExitApp.getEntryPoint()),
+        "ARM64 localCallGraph must include stale ANALYSIS VOID async callee");
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, rc18Scope, monitor, log), log.toString());
+    require(!rc18ExitApp.hasNoReturn() && rc18ExitApp.getReturn().getVariableStorage().equals(word),
+        "ARM64 async Future<Never> callee must recover x0 word return: "
+            + rc18ExitApp.getPrototypeString(false, true));
+
+    // --- RC-19: Virtual tail-calling override inherits word from sibling whose x0 is read locally ---
+    var rc19Alloc = fn(0x5ac0, "rc19_alloc_stub", "mov x0,#0x11", "ret");
+    rc19Alloc.setReturn(ghidra.program.model.data.Undefined8DataType.dataType, word, SourceType.ANALYSIS);
+    rc19Alloc.setSignatureSource(SourceType.DEFAULT);
+    // Sibling build() allocates via rc19Alloc, initializes field via [x0, #7] (consuming x0 locally!), returns x0.
+    var rc19SibAlloc = fn(0x5ae0, "rc19_sib_alloc_build",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "bl 0x5ac0", "stur x1,[x0,#7]",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // Tail-calling build() invokes indirect closure blr x2 with no direct callers.
+    var rc19TailBuild = fn(0x5b10, "rc19_tail_build",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldur x2,[x1,#0xf]", "blr x2",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // Negative counterexample: void sibling writes a field without returning x0; tail override stays void.
+    var rc19VoidSib = fn(0x5b40, "rc19_void_sib",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "stur x1,[x2,#7]",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var rc19VoidTail = fn(0x5b70, "rc19_void_tail",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldur x2,[x1,#0xf]", "blr x2",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // Class hierarchy: Object(130) <- BaseWidget(132, superType 131) <- Sib(134, cid=910) & Tail(135, cid=911),
+    // plus BaseVoid(136) <- VoidSib(137, cid=912) & VoidTail(138, cid=913).
+    facts.add(root.add(130 * 8L), "{\"kind\":\"Class\",\"object\":{\"refId\":130,\"classId\":1,\"superTypeRefId\":1}}");
+    facts.add(root.add(131 * 8L), "{\"type\":{\"refId\":131,\"cid\":49},\"typeClassRef\":130}");
+    facts.add(root.add(132 * 8L), "{\"kind\":\"Class\",\"object\":{\"refId\":132,\"classId\":900,\"superTypeRefId\":131}}");
+    facts.add(root.add(133 * 8L), "{\"type\":{\"refId\":133,\"cid\":49},\"typeClassRef\":132}");
+    facts.add(root.add(134 * 8L), "{\"kind\":\"Class\",\"object\":{\"refId\":134,\"classId\":910,\"superTypeRefId\":133}}");
+    facts.add(root.add(135 * 8L), "{\"kind\":\"Class\",\"object\":{\"refId\":135,\"classId\":911,\"superTypeRefId\":133}}");
+    facts.add(root.add(136 * 8L), "{\"kind\":\"Class\",\"object\":{\"refId\":136,\"classId\":912,\"superTypeRefId\":133}}");
+    facts.add(root.add(137 * 8L), "{\"kind\":\"Class\",\"object\":{\"refId\":137,\"classId\":913,\"superTypeRefId\":133}}");
+    facts.add(root.add(138 * 8L), "{\"kind\":\"String\"}"); // "build"
+    facts.add(root.add(139 * 8L), "{\"kind\":\"String\"}"); // "notify"
+    long[][] rc19Methods = {
+        {140, 134, 138, 1910, 0x5ae0}, {141, 135, 138, 1911, 0x5b10},
+        {142, 136, 139, 2912, 0x5b40}, {143, 137, 139, 2913, 0x5b70},
+    };
+    for (int i = 0; i < rc19Methods.length; i++) {
+      long fnRef = rc19Methods[i][0], clsRef = rc19Methods[i][1], nameRef = rc19Methods[i][2],
+          slot = rc19Methods[i][3], codeOff = rc19Methods[i][4];
+      long dciRef = 150 + i;
+      facts.add(root.add(fnRef * 8L), "{\"kind\":\"Function\",\"functionInfo\":{\"refId\":" + fnRef
+          + ",\"ownerRefId\":" + clsRef + ",\"nameRefId\":" + nameRef
+          + ",\"signatureRefId\":1,\"isStatic\":false,\"hasThis\":true,\"role\":\"RegularFunction\"}}");
+      DartObjectGraph.link(p, root.add(fnRef * 8L), a(codeOff), RefType.DATA);
+      DartObjectGraph.link(p, root.add(fnRef * 8L), root.add(clsRef * 8L), RefType.DATA);
+      DartObjectGraph.link(p, root.add(fnRef * 8L), root.add(nameRef * 8L), RefType.DATA);
+      facts.add(root.add(dciRef * 8L), "{\"kind\":\"DispatchCodeIndex\",\"index\":" + slot
+          + ",\"name\":\"dispatch[" + slot + "]\",\"target\":\"" + a(codeOff) + "\"}");
+      DartObjectGraph.link(p, root.add(dciRef * 8L), a(codeOff), RefType.DATA);
+    }
+    var rc19Entries = new AddressSet();
+    rc19Entries.add(rc19TailBuild.getEntryPoint());
+    rc19Entries.add(rc19VoidTail.getEntryPoint());
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, rc19Entries, monitor, log), log.toString());
+    require(rc19TailBuild.getReturn().getVariableStorage().equals(word),
+        "ARM64 virtual tail override must inherit x0 word from locally-reading alloc sibling: "
+            + rc19TailBuild.getPrototypeString(false, true));
+    var rc19VoidStorage = rc19VoidTail.getReturn().getVariableStorage();
+    require(rc19VoidStorage.isVoidStorage() || rc19VoidStorage.isUnassignedStorage(),
+        "ARM64 virtual tail override with void NULL-returning sibling must stay void: "
+            + rc19VoidTail.getPrototypeString(false, true));
   }
 
   private ghidra.program.model.listing.FunctionSignature readOverride(Address site) {

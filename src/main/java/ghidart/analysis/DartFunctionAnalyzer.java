@@ -710,9 +710,10 @@ public final class DartFunctionAnalyzer {
         mayReturn |= flow.isTerminal() && !flow.isJump() && !flow.isCall() && !trap;
         collectCalls(instruction, calls);
         boolean noReturn = false;
-        if (flow.isCall() && instruction.getFlows().length == 1) {
-          var callee = program.getFunctionManager().getFunctionAt(instruction.getFlows()[0]);
-          noReturn = noReturns.contains(instruction.getFlows()[0])
+        Address callTarget = flow.isCall() && !flow.isComputed() ? directCallTarget(instruction) : null;
+        if (callTarget != null) {
+          var callee = program.getFunctionManager().getFunctionAt(callTarget);
+          noReturn = noReturns.contains(callTarget)
               || (callee != null && callee.hasNoReturn());
           // SuspendStub (Await / Yield) leaves the caller's frame directly and
           // returns the Future/Stream/Iterable to the caller's caller.
@@ -738,6 +739,16 @@ public final class DartFunctionAnalyzer {
         }
       }
       return new Trace(body, calls, failure, mayReturn);
+    }
+
+    private static Address directCallTarget(Instruction instruction) {
+      Address target = null;
+      for (var ref : instruction.getReferencesFrom()) {
+        if (!ref.getReferenceType().isCall()) continue;
+        if (target != null && !target.equals(ref.getToAddress())) return null;
+        target = ref.getToAddress();
+      }
+      return target;
     }
 
     /** Reuse the official switch engine before weak entries acquire ownership.

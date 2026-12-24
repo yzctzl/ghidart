@@ -85,6 +85,8 @@ final class DartFunctionFacts implements AutoCloseable {
     if (prepared != null && prepared.hasProperty(entry)) return false;
     if (function.getSignatureSource() != SourceType.ANALYSIS) return false;
     if ("__thiscall".equals(function.getCallingConventionName())) return true;
+    if (function.getReturn().getVariableStorage().isVoidStorage()
+        && DartThreadCalls.callsSuspendInit(program, function)) return true;
     return function.getParameterCount() == 0
         && DartStubContracts.hasProvedReturn(program, function);
   }

@@ -116,6 +116,7 @@ To prevent stock Ghidra analyzers from stalling or exhausting symbol space on la
 
 ## 5. Tracing a PP load to Listing, XREFs, and pseudocode
 
+- [DartOwnedFacts](../src/main/java/ghidart/analysis/DartOwnedFacts.java): single ownership and revocation contract for ghidart-managed PRE comments (`ghidart.preComments.v1`), `CALL_OVERRIDE_UNCONDITIONAL` references (`ghidart.codeCallOverrides.v1`), and user property maps, protecting user edits and non-owned analyzer outputs.
 - [DartPoolReferences](../src/main/java/ghidart/analysis/DartPoolReferences.java): scans proved `PP`-relative loads (accounting for `DartTarget.poolTag()`, e.g. `+1` on x64 `R15`), binds them to pool slots and character addresses, and devirtualizes non-patchable `Code` pool calls.
 - [DartObjectFacts](../src/main/java/ghidart/snapshot/DartObjectFacts.java) & [DartPoolValues](../src/main/java/ghidart/snapshot/DartPoolValues.java): unified read-only accessor over persisted L2 object facts and CID tables (cached per task), classifying PP slots (Strings, Immediates, Code/Function/Closure, Field/Class/Type, collections, TypedData/TypedDataView, Records, Enums, and const Instances) without relying on mutable EOL comments or display-name prefixes.
 - [DartThreadAnalyzer](../src/main/java/ghidart/analysis/DartThreadAnalyzer.java): scans `THR` accesses, proves structural `Thread` roles (persisted independently of symbol names with conflict revocation), and publishes `/Dart/DartThread` and `/Dart/DartStaticFieldTable` structures.

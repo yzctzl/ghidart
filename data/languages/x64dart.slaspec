@@ -30,6 +30,22 @@ define pcodeop dart_pool_value;
  XmmReg[64,64] = 0;
 }
 
+# Dart x64 uses MOVAPS for 64-bit double register moves and XORPS reg,reg for 0.0.
+# Official ia.sinc splits these into four 32-bit lanes, forcing Ghidra to split
+# double values into CONCAT44(hi, lo). Expressing the exact same bitwise semantics
+# in two 64-bit lanes preserves hardware equivalence while keeping doubles intact.
+:MOVAPS XmmReg1, XmmReg2 is longMode=1 & lockprefx=0 & vexMode=0 & mandover=0 & addrsize=2 & (opsize=1 | opsize=2) & byte=0x0F; byte=0x28; xmmmod=3 & XmmReg1 & XmmReg2
+{
+ XmmReg1[0,64] = XmmReg2[0,64];
+ XmmReg1[64,64] = XmmReg2[64,64];
+}
+
+:XORPS XmmReg1, XmmReg2 is longMode=1 & lockprefx=0 & vexMode=0 & mandover=0 & addrsize=2 & (opsize=1 | opsize=2) & byte=0x0F; byte=0x57; xmmmod=3 & XmmReg1 & XmmReg2
+{
+ XmmReg1[0,64] = XmmReg1[0,64] ^ XmmReg2[0,64];
+ XmmReg1[64,64] = XmmReg1[64,64] ^ XmmReg2[64,64];
+}
+
 # Dart x64 StoreBarrier loads [object - 1] into R11B, shifts R11D >> 2, and
 # masks against [THR + write_barrier_mask] (bits 0..1 only, <= 0x3f).
 # Outside a proved barrier sequence, dart_barrier_mask is an identity.

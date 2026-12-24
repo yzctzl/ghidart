@@ -1350,6 +1350,38 @@ public class VerifyDartX64 extends GhidraScript {
     require(x64SwC.contains("switch(") && x64SwC.contains("0x10") && x64SwC.contains("0x20")
         && x64SwC.contains("0x30") && !x64SwC.contains("Could not recover jumptable"),
         "x64 TypedData switch must decompile all 3 cases without warning:\n" + x64SwC);
+
+    // --- Round 5 (0.6.3): Win64 ELF C-leaf ABI (shadow space + shared int/FP slots)
+    //     and C-frame alignment safety (reject observed aligned RSP) ---
+    // Win64 mixed args: slot 0 = RCX (int), slot 1 = XMM1 (double), shadow space SUB RSP, 0x20!
+    // 0x2fa0: push rbp (55); mov rbp,rsp (48 89 e5); and rsp,-0x10 (48 83 e4 f0);
+    //         sub rsp,0x20 (48 83 ec 20);
+    //         mov ecx, 7 (b9 07 00 00 00); movsd xmm1, [rdi+7] (f2 0f 10 4f 07);
+    //         call r10 (41 ff d2);
+    //         mov rsp,rbp (48 89 ec); pop rbp (5d); ret (c3)
+    var win64Mixed = synthetic(0x2fa0, "x64_r5_win64_mixed_leaf",
+        "554889e54883e4f04883ec20b907000000f20f104f0741ffd24889ec5dc3");
+    // Counterexample: aligned RSP observed via `lea rcx, [rsp+8]` (48 8d 4c 24 08) -> must reject!
+    // 0x2fd0: push rbp (55); mov rbp,rsp (48 89 e5); and rsp,-0x10 (48 83 e4 f0);
+    //         sub rsp,0x20 (48 83 ec 20); lea rcx,[rsp+8] (48 8d 4c 24 08);
+    //         call r10 (41 ff d2); mov rsp,rbp (48 89 ec); pop rbp (5d); ret (c3)
+    var alignedObserved = synthetic(0x2fd0, "x64_r5_aligned_rsp_observed",
+        "554889e54883e4f04883ec20488d4c240841ffd24889ec5dc3");
+    var r5Set = new AddressSet();
+    r5Set.add(win64Mixed.getEntryPoint());
+    r5Set.add(alignedObserved.getEntryPoint());
+    require(new DartAbiAnalyzer().added(p, r5Set, monitor, log), log.toString());
+    var win64Sig = overrideSignature(0x2fb6);
+    require(win64Sig != null && "__dart_leaf_c_win64".equals(win64Sig.getCallingConventionName())
+        && win64Sig.getArguments().length == 2
+        && win64Sig.getArguments()[1].getDataType() instanceof ghidra.program.model.data.DoubleDataType,
+        "Win64 ELF C-leaf with shadow space + (RCX, XMM1) must recover __dart_leaf_c_win64(arg1, double): "
+            + win64Sig);
+    require(!ghidart.analysis.DartLeafCalls.isProvedAlign(p, toAddr(0x2fd4)),
+        "x64 C-frame align must be rejected when aligned RSP is observed via LEA [RSP+8]");
+    require(overrideSignature(0x2fe1) == null,
+        "x64 C-leaf call observing aligned RSP must NOT install C-leaf override: "
+            + overrideSignature(0x2fe1));
   }
 
   private void namespaceMigration() throws Exception {

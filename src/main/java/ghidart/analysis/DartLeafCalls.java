@@ -53,7 +53,7 @@ public final class DartLeafCalls {
   private DartLeafCalls() {}
 
   record Match(Instruction enter, Instruction align, Instruction call, Instruction leaveEnd,
-      Long vmTagOffset) {}
+      Long vmTagOffset, boolean win64ShadowSpace) {}
 
   /** Fast structural check used by {@link DartPcodeInjectLibrary} at {@code mov FP, VMSP} / {@code MOV RBP, RSP}. */
   public static boolean isProvedEnter(Program program, Address enterAddress) {
@@ -125,7 +125,9 @@ public final class DartLeafCalls {
     if (match == null) return null;
 
     var target = DartTarget.of(program);
-    boolean win64 = target == DartTarget.X64 && isWin64(program);
+    X64Abi abi = target == DartTarget.X64 ? x64Abi(program, match) : null;
+    if (target == DartTarget.X64 && abi == X64Abi.UNKNOWN) return null;
+    boolean win64 = abi == X64Abi.WIN64;
     String convention = switch (target) {
       case ARM64 -> "__dart_arm64_leaf_c";
       case X64 -> win64 ? "__dart_leaf_c_win64" : "__dart_leaf_c";
@@ -147,27 +149,57 @@ public final class DartLeafCalls {
 
     var paramNames = new ArrayList<String>();
     var paramTypes = new ArrayList<DataType>();
-    int cpuCount = 0;
-    for (var name : cpuRegs) {
-      var reg = program.getRegister(name);
-      if (reg == null) return null;
-      var base = reg.getBaseRegister();
-      if (base.equals(callTargetBase)) break;
-      var state = DartRegisterLiveness.preparedArg(program, caller, call, base);
-      if (state != DartRegisterLiveness.State.DEFINED) break;
-      cpuCount++;
-      paramNames.add("arg" + cpuCount);
-      paramTypes.add(Undefined8DataType.dataType);
-    }
-    int fpCount = 0;
-    for (var name : fpRegs) {
-      var reg = program.getRegister(name);
-      if (reg == null) return null;
-      var state = DartRegisterLiveness.preparedArg(program, caller, call, reg.getBaseRegister());
-      if (state != DartRegisterLiveness.State.DEFINED) break;
-      fpCount++;
-      paramNames.add("fpArg" + fpCount);
-      paramTypes.add(DoubleDataType.dataType);
+    var expectedRegs = new ArrayList<Register>();
+    if (win64) {
+      // Win64 x64 (kArgumentIntRegXorFpuReg = true): slots 0..3 share positional
+      // indices between RCX/RDX/R8/R9 and XMM0..3.
+      for (int i = 0; i < cpuRegs.size(); i++) {
+        var cReg = program.getRegister(cpuRegs.get(i));
+        var fReg = program.getRegister(fpRegs.get(i));
+        if (cReg == null || fReg == null) return null;
+        boolean cDefined = !cReg.getBaseRegister().equals(callTargetBase)
+            && DartRegisterLiveness.preparedArg(program, caller, call, cReg.getBaseRegister())
+                == DartRegisterLiveness.State.DEFINED;
+        boolean fDefined = DartRegisterLiveness.preparedArg(program, caller, call, fReg.getBaseRegister())
+            == DartRegisterLiveness.State.DEFINED;
+        if (cDefined && fDefined) break; // Ambiguous slot; stop conservatively.
+        if (cDefined) {
+          paramNames.add("arg" + (i + 1));
+          paramTypes.add(Undefined8DataType.dataType);
+          expectedRegs.add(cReg);
+        } else if (fDefined) {
+          paramNames.add("fpArg" + (i + 1));
+          paramTypes.add(DoubleDataType.dataType);
+          expectedRegs.add(fReg);
+        } else {
+          break;
+        }
+      }
+    } else {
+      int cpuCount = 0;
+      for (var name : cpuRegs) {
+        var reg = program.getRegister(name);
+        if (reg == null) return null;
+        var base = reg.getBaseRegister();
+        if (base.equals(callTargetBase)) break;
+        var state = DartRegisterLiveness.preparedArg(program, caller, call, base);
+        if (state != DartRegisterLiveness.State.DEFINED) break;
+        cpuCount++;
+        paramNames.add("arg" + cpuCount);
+        paramTypes.add(Undefined8DataType.dataType);
+        expectedRegs.add(reg);
+      }
+      int fpCount = 0;
+      for (var name : fpRegs) {
+        var reg = program.getRegister(name);
+        if (reg == null) return null;
+        var state = DartRegisterLiveness.preparedArg(program, caller, call, reg.getBaseRegister());
+        if (state != DartRegisterLiveness.State.DEFINED) break;
+        fpCount++;
+        paramNames.add("fpArg" + fpCount);
+        paramTypes.add(DoubleDataType.dataType);
+        expectedRegs.add(reg);
+      }
     }
 
     DataType returnType = inferReturnType(program, caller, match.leaveEnd(), target);
@@ -177,14 +209,9 @@ public final class DartLeafCalls {
     checkTypes[0] = returnType;
     for (int i = 0; i < paramTypes.size(); i++) checkTypes[i + 1] = paramTypes.get(i);
     var storage = model.getStorageLocations(program, checkTypes, true, false);
-    for (int i = 0; i < cpuCount; i++) {
-      var expected = program.getRegister(cpuRegs.get(i));
-      if (!storage[i + 1].isRegisterStorage() || storage[i + 1].size() != 8
-          || !storage[i + 1].getFirstVarnode().getAddress().equals(expected.getAddress())) return null;
-    }
-    for (int i = 0; i < fpCount; i++) {
-      var expected = program.getRegister(fpRegs.get(i));
-      var loc = storage[cpuCount + 1 + i];
+    for (int i = 0; i < expectedRegs.size(); i++) {
+      var expected = expectedRegs.get(i);
+      var loc = storage[i + 1];
       if (!loc.isRegisterStorage() || loc.size() != 8
           || !loc.getFirstVarnode().getAddress().equals(expected.getAddress())) return null;
     }
@@ -198,9 +225,25 @@ public final class DartLeafCalls {
     @Override public String prototype(Program program) { return null; }
   }
 
-  private static boolean isWin64(Program program) {
+  private enum X64Abi { SYSV, WIN64, UNKNOWN }
+
+  /**
+   * Determine the native x64 C ABI without assuming Windows binaries are PE
+   * (Windows Flutter AOT ships ELF {@code app.so}). Combine file format,
+   * persisted OS metadata when present, and Dart VM's mandatory Win64 32-byte
+   * shadow space ({@code SUB RSP, >= 0x20} after {@code AND RSP, -0x10}).
+   */
+  private static X64Abi x64Abi(Program program, Match match) {
     String fmt = program.getExecutableFormat();
-    return fmt != null && fmt.contains("PE");
+    if (fmt != null && fmt.contains("PE")) return X64Abi.WIN64;
+    if (fmt != null && fmt.contains("Mach-O")) return X64Abi.SYSV;
+    String os = program.getOptions("ghidart.L2").getString("targetOs", "");
+    if ("windows".equalsIgnoreCase(os)) return X64Abi.WIN64;
+    if ("linux".equalsIgnoreCase(os) || "macos".equalsIgnoreCase(os)
+        || "android".equalsIgnoreCase(os)) {
+      return match.win64ShadowSpace() ? X64Abi.UNKNOWN : X64Abi.SYSV;
+    }
+    return match.win64ShadowSpace() ? X64Abi.WIN64 : X64Abi.SYSV;
   }
 
   private static Match matchFromCall(Program program, Function caller, Instruction call) {
@@ -299,9 +342,14 @@ public final class DartLeafCalls {
       }
       if (step.getFlowType().isJump() || step.getFlowType().isTerminal()) return null;
       if (writesBase(step, savedSpReg) || (enter != null && readsBase(step, fp))) return null;
-      if (writesBase(step, vmsp) && !isConstSpSub(step, vmsp)) return null;
-      if ("mov".equals(step.getMnemonicString()) && csp.equals(step.getRegister(0))
-          && vmsp.equals(step.getRegister(1))) {
+      boolean isMovSp = "mov".equals(step.getMnemonicString()) && csp.equals(step.getRegister(0))
+          && vmsp.equals(step.getRegister(1));
+      boolean isSpSub = isConstSpSub(step, vmsp);
+      if (writesBase(step, vmsp) && !isSpSub) return null;
+      // Reject if the aligned stack pointer is observed (e.g. stack-passed C
+      // arguments, stack-address escape, or frame accesses off aligned SP).
+      if ((readsBase(step, vmsp) || readsBase(step, csp)) && !isMovSp && !isSpSub) return null;
+      if (isMovSp) {
         sawMovSp = true;
       }
       if ("str".equals(step.getMnemonicString()) && step.getRegister(0) != null) {
@@ -332,6 +380,7 @@ public final class DartLeafCalls {
         break;
       }
       if (writesBase(step, savedSpReg) || (enter != null && readsBase(step, fp))) return null;
+      if (readsBase(step, vmsp) || readsBase(step, csp)) return null;
       if (writesBase(step, csp)) sawRestoreSp = true;
       if ("mov".equals(step.getMnemonicString()) && step.getRegister(0) != null
           && scalarEquals(step, 1, K_DART_TAG_ID)) {
@@ -356,7 +405,7 @@ public final class DartLeafCalls {
       if (after == null || !writesBase(after, csp)) return null;
       leaveEnd = after;
     }
-    return new Match(enter, align, call, leaveEnd, provedVmTag);
+    return new Match(enter, align, call, leaveEnd, provedVmTag, false);
   }
 
   private static Match matchX64(Program program, Function caller, Instruction align) {
@@ -385,6 +434,7 @@ public final class DartLeafCalls {
     Long preTagOffset = null;
     Register preTagReg = null;
     Instruction call = null;
+    long postAlignReserve = 0;
     var step = straightLineNext(program, caller, align);
     for (int i = 0; i < PRE_CALL_LIMIT && step != null; i++) {
       if (step.getFlowType().isCall()) {
@@ -396,7 +446,14 @@ public final class DartLeafCalls {
       }
       if (step.getFlowType().isJump() || step.getFlowType().isTerminal()) return null;
       if (writesBase(step, rbp) || readsBase(step, rbp)) return null;
-      if (writesBase(step, rsp) && !isConstSpSub(step, rsp)) return null;
+      boolean isSpSub = isConstSpSub(step, rsp);
+      if (writesBase(step, rsp) && !isSpSub) return null;
+      // Reject if the aligned RSP is observed (stack args, address-of-stack,
+      // PUSH, or memory accesses relative to aligned RSP).
+      if (readsBase(step, rsp) && !isSpSub) return null;
+      if (isSpSub && step.getScalar(1) != null) {
+        postAlignReserve += step.getScalar(1).getUnsignedValue();
+      }
       if ("MOV".equals(step.getMnemonicString()) && step.getRegister(1) != null) {
         Long off = thrMemOffset(step, 0, thr);
         if (off != null) {
@@ -411,7 +468,7 @@ public final class DartLeafCalls {
       preTagOffset = null;
     }
 
-    // 3. Post-call epilogue: optional vm_tag = 8, optional LEA RSP, [RBP], MOV RSP, RBP; POP RBP.
+    // 3. Post-call epilogue: optional vm_tag = 8, optional ADD RSP, #imm, optional LEA RSP, [RBP], MOV RSP, RBP; POP RBP.
     Long provedVmTag = null;
     Instruction restoreRsp = null;
     step = straightLineNext(program, caller, call);
@@ -428,6 +485,9 @@ public final class DartLeafCalls {
           && !("LEA".equals(step.getMnemonicString()) && rsp.equals(step.getRegister(0)))) {
         return null;
       }
+      boolean isSpAdd = "ADD".equals(step.getMnemonicString()) && rsp.equals(step.getRegister(0))
+          && step.getScalar(1) != null;
+      if (readsBase(step, rsp) && !isSpAdd) return null;
       if ("MOV".equals(step.getMnemonicString()) && preTagOffset != null
           && scalarEquals(step, 1, K_DART_TAG_ID)) {
         Long off = thrMemOffset(step, 0, thr);
@@ -439,7 +499,7 @@ public final class DartLeafCalls {
     var pop = straightLineNext(program, caller, restoreRsp);
     if (pop == null || !"POP".equals(pop.getMnemonicString())
         || !rbp.equals(pop.getRegister(0))) return null;
-    return new Match(enter, align, call, pop, provedVmTag);
+    return new Match(enter, align, call, pop, provedVmTag, postAlignReserve >= 0x20);
   }
 
   private static DataType inferReturnType(Program program, Function caller, Instruction leaveEnd,

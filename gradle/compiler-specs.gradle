@@ -95,20 +95,36 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
         managedCall('__dart_call_suspend_typed', ['RAX', 'RDX'])
         managedCall('__dart_call_suspend_return', [], [16, 8])
         // Inline C-ABI leaf runtime / FFI calls (SysV and Win64).
-        def x64Leaf = { name, cpuInputs, fpCount, savedRegs, killedRegs ->
-            def model = x64.appendNode('prototype', [name: name, extrapop: 8, stackshift: 8,
-                strategy: 'register'])
+        def x64Leaf = { name, cpuInputs, fpCount, savedRegs, killedRegs, grouped ->
+            def attrs = grouped
+                ? [name: name, extrapop: 8, stackshift: 8]
+                : [name: name, extrapop: 8, stackshift: 8, strategy: 'register']
+            def model = x64.appendNode('prototype', attrs)
             def inp = model.appendNode('input')
-            (0..<fpCount).each { i ->
-                inp.appendNode('pentry', [minsize: 1, maxsize: 16, storage: 'float'])
-                    .appendNode('register', [name: 'XMM' + i])
+            if (grouped) {
+                // Win64 x64 ABI (kArgumentIntRegXorFpuReg = true): slots 0..3 share
+                // positional indices between XMM0..3 and RCX/RDX/R8/R9.
+                (0..<fpCount).each { i ->
+                    def grp = inp.appendNode('group')
+                    grp.appendNode('pentry', [minsize: 4, maxsize: 8, metatype: 'float'])
+                        .appendNode('register', [name: 'XMM' + i + '_Qa'])
+                    grp.appendNode('pentry', [minsize: 1, maxsize: 8])
+                        .appendNode('register', [name: cpuInputs[i]])
+                }
+                inp.appendNode('pentry', [minsize: 1, maxsize: 500, align: 8])
+                    .appendNode('addr', [offset: 40, space: 'stack'])
+            } else {
+                (0..<fpCount).each { i ->
+                    inp.appendNode('pentry', [minsize: 1, maxsize: 16, storage: 'float'])
+                        .appendNode('register', [name: 'XMM' + i])
+                }
+                cpuInputs.each { r ->
+                    inp.appendNode('pentry', [minsize: 1, maxsize: 8])
+                        .appendNode('register', [name: r])
+                }
+                inp.appendNode('pentry', [minsize: 1, maxsize: 500, align: 8])
+                    .appendNode('addr', [offset: 8, space: 'stack'])
             }
-            cpuInputs.each { r ->
-                inp.appendNode('pentry', [minsize: 1, maxsize: 8])
-                    .appendNode('register', [name: r])
-            }
-            inp.appendNode('pentry', [minsize: 1, maxsize: 500, align: 8])
-                .appendNode('addr', [offset: 8, space: 'stack'])
             def out = model.appendNode('output')
             out.appendNode('pentry', [minsize: 1, maxsize: 8, storage: 'float'])
                 .appendNode('register', [name: 'XMM0_Qa'])
@@ -122,12 +138,12 @@ def prepare = tasks.register('prepareDartCompilerSpecs') {
         x64Leaf('__dart_leaf_c', ['RDI', 'RSI', 'RDX', 'RCX', 'R8', 'R9'], 8,
             ['RSP', 'RBP', 'RBX', 'R12', 'R13', 'THR', 'PP', 'CFRAME_FP'],
             ['RAX', 'RCX', 'RDX', 'RSI', 'RDI', 'R8', 'R9', 'R10', 'R11']
-                + (0..15).collect { 'XMM' + it })
+                + (0..15).collect { 'XMM' + it }, false)
         x64Leaf('__dart_leaf_c_win64', ['RCX', 'RDX', 'R8', 'R9'], 4,
             ['RSP', 'RBP', 'RBX', 'RDI', 'RSI', 'R12', 'R13', 'THR', 'PP', 'CFRAME_FP']
                 + (6..15).collect { 'XMM' + it },
             ['RAX', 'RCX', 'RDX', 'R8', 'R9', 'R10', 'R11']
-                + (0..5).collect { 'XMM' + it })
+                + (0..5).collect { 'XMM' + it }, true)
         // ArgumentsDescriptor counts stack words separately. The normal model
         // would consume every unused CPU register before reaching those words.
         def callLayouts = { spec, firstHidden, descriptor ->

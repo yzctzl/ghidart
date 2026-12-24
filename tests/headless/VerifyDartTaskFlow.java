@@ -1967,6 +1967,14 @@ public class VerifyDartTaskFlow extends GhidraScript {
     require("SwitchableCall: dyn:foo // user note".equals(
         p.getListing().getComment(ghidra.program.model.listing.CommentType.PRE, a(0x5dc0))),
         "Round 4: user-edited SwitchableCall PRE comment must never be deleted or overwritten");
+
+    // --- Round 5 (0.6.3): ARM64 C-frame alignment safety (reject observed aligned SP) ---
+    var r5AlignedObs = fn(0x5e00, "r5_arm64_aligned_sp_observed",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "and x15,x15,#-0x10",
+        "mov sp,x15", "str x0,[sp]", "blr x9",
+        "mov sp,x19", "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    require(!ghidart.analysis.DartLeafCalls.isProvedAlign(p, a(0x5e08)),
+        "ARM64 C-frame align must be rejected when aligned SP is observed via `str x0, [sp]`");
   }
 
   private ghidra.program.model.listing.FunctionSignature readOverride(Address site) {

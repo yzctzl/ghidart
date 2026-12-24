@@ -126,7 +126,7 @@ public final class DartStubContracts {
       if (fn == null) continue;
       var spec = contract(program, entry.getKey(), entry.getValue());
       if (spec != null && applyFixedPrototype(program, fn, spec.name(), spec.parameters(),
-          spec.returnType(), spec.noReturn())) {
+          spec.parameterTypes(), spec.returnType(), spec.noReturn())) {
         updated++;
       }
     }
@@ -150,13 +150,21 @@ public final class DartStubContracts {
 
   private static boolean applyFixedPrototype(Program program, Function function,
       String callingConvention, List<String> paramNames, DataType returnType, boolean noReturn) {
+    return applyFixedPrototype(program, function, callingConvention, paramNames, null, returnType, noReturn);
+  }
+
+  private static boolean applyFixedPrototype(Program program, Function function,
+      String callingConvention, List<String> paramNames, List<DataType> paramTypes,
+      DataType returnType, boolean noReturn) {
     if (function == null || function.isExternal()) return false;
     if (!function.getSignatureSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)) return false;
     if (program.getCompilerSpec().getCallingConvention(callingConvention) == null) return false;
     try {
       var params = new java.util.ArrayList<ghidra.program.model.listing.Parameter>(paramNames.size());
-      for (String name : paramNames) {
-        params.add(new ghidra.program.model.listing.ParameterImpl(name, Undefined8DataType.dataType, program));
+      for (int i = 0; i < paramNames.size(); i++) {
+        DataType type = paramTypes != null && i < paramTypes.size()
+            ? paramTypes.get(i) : Undefined8DataType.dataType;
+        params.add(new ghidra.program.model.listing.ParameterImpl(paramNames.get(i), type, program));
       }
       var ret = new ghidra.program.model.listing.ReturnParameterImpl(returnType, program);
       function.updateFunction(callingConvention, ret, params,
@@ -172,15 +180,28 @@ public final class DartStubContracts {
 
   enum Role {
     TYPE_TEST, SUBTYPE_TEST_CACHE, INSTANCE_OF, INSTANTIATE_TYPE, ASSERT_SUBTYPE,
+    DOUBLE_TO_INTEGER,
     STATIC_INIT, GUARD, GUARD_FPU, RANGE_ERROR, RANGE_ERROR_FPU, MINT, MINT_FPU,
     ARRAY_BARRIER, NULL_ERROR, LATE_INITIALIZATION_ERROR, THROW, RETHROW
   }
 
   // Keep the signature and control-flow effects independent of physical storage.
   // The built-in compiler models describe which registers survive each call.
-  record Fixed(Role role, String name, List<String> parameters, DataType returnType, boolean noReturn)
-      implements DartThreadCalls.Contract {
+  record Fixed(Role role, String name, List<String> parameters, List<DataType> parameterTypes,
+      DataType returnType, boolean noReturn) implements DartThreadCalls.Contract {
+    Fixed(Role role, String name, List<String> parameters, DataType returnType, boolean noReturn) {
+      this(role, name, parameters, null, returnType, noReturn);
+    }
     public String prototype(Program program) { return null; }
+  }
+
+  /** Dynamic inline TypeTestingStub call (e.g. TypeParameter resolved at runtime
+   * from TypeArguments): takes (instance, dst_type) in TypeTestABI while preserving
+   * instance and type arguments across the check.
+   */
+  static DartThreadCalls.Contract inlineTypeTest() {
+    return new Fixed(Role.TYPE_TEST, "__dart_type_test",
+        List.of("instance", "dst_type"), VoidDataType.dataType, false);
   }
 
   static DartThreadCalls.Contract contract(Program program, Address target, Role role) {
@@ -240,6 +261,7 @@ public final class DartStubContracts {
       case INSTANCE_OF -> "__dart_instance_of";
       case INSTANTIATE_TYPE -> "__dart_instantiate_type";
       case ASSERT_SUBTYPE -> "__dart_assert_subtype";
+      case DOUBLE_TO_INTEGER -> "__dart_double_to_int";
       case STATIC_INIT -> {
         if (target == DartTarget.ARM64) {
           throw new IllegalArgumentException("ARM64 static initializer selects x0 or x2 dynamically");
@@ -278,6 +300,9 @@ public final class DartStubContracts {
       case ASSERT_SUBTYPE -> new Fixed(role, cc,
           List.of("sub_type", "super_type", "instantiator_ta", "function_ta", "dst_name"),
           nothing, false);
+      case DOUBLE_TO_INTEGER -> new Fixed(role, cc,
+          List.of("value"), List.of(ghidra.program.model.data.DoubleDataType.dataType),
+          Undefined8DataType.dataType, false);
       case STATIC_INIT -> new Fixed(role, cc, List.of("field"), Undefined8DataType.dataType, false);
     };
   }
@@ -445,6 +470,8 @@ public final class DartStubContracts {
           "stub.InstantiateTypeNullableFunctionTypeParameter" ->
               Role.INSTANTIATE_TYPE;
       case "stub.AssertSubtype" -> Role.ASSERT_SUBTYPE;
+      case "stub.DoubleToInteger", "object_store.double_to_integer_stub" ->
+          Role.DOUBLE_TO_INTEGER;
       default -> null;
     };
   }
@@ -544,7 +571,8 @@ public final class DartStubContracts {
       case TYPE_TEST, ASSERT_SUBTYPE, GUARD, GUARD_FPU, ARRAY_BARRIER -> ReturnKind.VOID;
       case RANGE_ERROR, RANGE_ERROR_FPU, NULL_ERROR, THROW, RETHROW,
           LATE_INITIALIZATION_ERROR -> ReturnKind.NO_RETURN;
-      case MINT, MINT_FPU, STATIC_INIT, INSTANCE_OF, INSTANTIATE_TYPE -> ReturnKind.WORD;
+      case MINT, MINT_FPU, STATIC_INIT, INSTANCE_OF, INSTANTIATE_TYPE,
+          DOUBLE_TO_INTEGER -> ReturnKind.WORD;
       // Subtype*TestCache returns in x7 (ARM64) / R8 (x64), not x0/RAX.
       case SUBTYPE_TEST_CACHE -> null;
     };

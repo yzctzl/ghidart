@@ -38,6 +38,88 @@ final class DartRegisterLiveness {
     return walkAllPreds(program, function, point, targetBase, false);
   }
 
+  /**
+   * Return {@code true} iff on every non-cyclic path from {@code caller}'s entry
+   * to {@code point}, {@code targetBase} is neither written, read, nor clobbered
+   * by any intervening call (a pure pass-through input register).
+   */
+  static boolean unmodifiedAndUnread(Program program, Function caller, Instruction point,
+      Register targetBase) {
+    var preds = predecessors(program, caller, point);
+    if (preds == null || preds.isEmpty()) return preds != null;
+    var memo = new HashMap<Address, Boolean>();
+    var visiting = new HashSet<Address>();
+    int[] budget = {2048};
+    for (var pred : preds) {
+      Boolean ok = walkUntouched(program, caller, pred, targetBase, visiting, memo, budget);
+      if (ok != null && !ok) return false;
+    }
+    return true;
+  }
+
+  private static Boolean walkUntouched(Program program, Function caller, Instruction start,
+      Register targetBase, Set<Address> visiting, Map<Address, Boolean> memo, int[] budget) {
+    var startAddr = start.getAddress();
+    var cached = memo.get(startAddr);
+    if (cached != null) return cached;
+    if (visiting.contains(startAddr)) return null;
+    if (--budget[0] < 0) return Boolean.FALSE;
+    visiting.add(startAddr);
+    var trail = new ArrayList<Address>();
+    trail.add(startAddr);
+    Boolean result = Boolean.TRUE;
+    try {
+      var cur = start;
+      while (cur != null) {
+        if (--budget[0] < 0) { result = Boolean.FALSE; return result; }
+        if (cur.getFlowType().isCall()) {
+          if (!callPreserves(program, caller, cur, targetBase)) {
+            result = Boolean.FALSE;
+            return result;
+          }
+        } else {
+          for (var out : cur.getResultObjects()) {
+            if (out instanceof Register r && r.getBaseRegister().equals(targetBase)) {
+              result = Boolean.FALSE;
+              return result;
+            }
+          }
+          for (var in : cur.getInputObjects()) {
+            if (in instanceof Register r && r.getBaseRegister().equals(targetBase)) {
+              result = Boolean.FALSE;
+              return result;
+            }
+          }
+        }
+        var preds = predecessors(program, caller, cur);
+        if (preds == null) { result = Boolean.FALSE; return result; }
+        if (preds.isEmpty()) { result = Boolean.TRUE; return result; }
+        if (preds.size() == 1) {
+          var nextAddr = preds.get(0).getAddress();
+          var hit = memo.get(nextAddr);
+          if (hit != null) { result = hit; return result; }
+          if (visiting.contains(nextAddr)) { result = null; return null; }
+          visiting.add(nextAddr);
+          trail.add(nextAddr);
+          cur = preds.get(0);
+          continue;
+        }
+        for (var pred : preds) {
+          Boolean ok = walkUntouched(program, caller, pred, targetBase, visiting, memo, budget);
+          if (ok != null && !ok) { result = Boolean.FALSE; return result; }
+        }
+        result = Boolean.TRUE;
+        return result;
+      }
+      return result;
+    } finally {
+      for (var addr : trail) {
+        visiting.remove(addr);
+        if (result != null) memo.put(addr, result);
+      }
+    }
+  }
+
   private static State walkAllPreds(Program program, Function caller, Instruction point,
       Register targetBase, boolean rejectAfterRead) {
     var preds = predecessors(program, caller, point);

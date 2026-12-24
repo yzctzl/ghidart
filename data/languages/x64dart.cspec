@@ -80,6 +80,10 @@
   <prototype name="__dart_type_test" extrapop="8" stackshift="8">
     <input>
       <pentry minsize="8" maxsize="8"><register name="RAX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="RBX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="RDX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="RCX"/></pentry>
+      <pentry minsize="8" maxsize="8"><register name="R9"/></pentry>
     </input>
     <output/>
     <unaffected>
@@ -164,6 +168,21 @@
       <pentry minsize="8" maxsize="8"><register name="R9"/></pentry>
     </input>
     <output/>
+    <unaffected>
+      <register name="THR"/>
+      <register name="PP"/>
+      <register name="RBP"/>
+      <register name="RSP"/>
+    </unaffected>
+  </prototype>
+  <!-- Stub_DoubleToInteger: takes unboxed double in XMM0, returns tagged int in RAX. -->
+  <prototype name="__dart_double_to_int" extrapop="8" stackshift="8">
+    <input>
+      <pentry minsize="8" maxsize="8" storage="float"><register name="XMM0_Qa"/></pentry>
+    </input>
+    <output>
+      <pentry minsize="8" maxsize="8"><register name="RAX"/></pentry>
+    </output>
     <unaffected>
       <register name="THR"/>
       <register name="PP"/>

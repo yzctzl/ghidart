@@ -1539,6 +1539,137 @@ public class VerifyDartTaskFlow extends GhidraScript {
     require(plainStorage.isVoidStorage() || plainStorage.isUnassignedStorage(),
         "ARM64 plain non-async infinite loop must stay void/unassigned: "
             + rc13PlainLoop.getPrototypeString(false, true));
+
+    // --- RC-14: Stale ANALYSIS __thiscall on class-namespaced Dart setter must heal to __dart ---
+    var rc14Class = p.getSymbolTable().createClass(p.getGlobalNamespace(), "rc14_lib_dart", SourceType.ANALYSIS);
+    var rc14Setter = fn(0x57c0, "rc14_set_dilation",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "fadd d0,d0,d0", "str d0,[x26,#0x80]",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    rc14Setter.setParentNamespace(rc14Class);
+    rc14Setter.setCallingConvention("__thiscall");
+    rc14Setter.setReturn(ghidra.program.model.data.VoidDataType.dataType,
+        ghidra.program.model.listing.VariableStorage.VOID_STORAGE, SourceType.ANALYSIS);
+    var rc14Caller = fn(0x57e0, "rc14_caller",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldr d0,[x27,#0x20]", "bl 0x57c0",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var rc14UserThiscall = fn(0x5800, "rc14_user_thiscall",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "str d0,[x26,#0x80]",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    rc14UserThiscall.setParentNamespace(rc14Class);
+    rc14UserThiscall.setCallingConvention("__thiscall");
+    rc14UserThiscall.setSignatureSource(SourceType.USER_DEFINED);
+    var rc14Scope = ghidart.analysis.DartAbiAnalyzer.localCallGraph(p, rc14Caller, monitor, log);
+    require(rc14Scope.contains(rc14Setter.getEntryPoint()),
+        "ARM64 localCallGraph must include stale ANALYSIS __thiscall callee");
+    rc14Scope.add(rc14UserThiscall.getEntryPoint());
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, rc14Scope, monitor, log), log.toString());
+    require("__dart".equals(rc14Setter.getCallingConventionName())
+        && rc14Setter.getParameterCount() == 1
+        && rc14Setter.getParameter(0).getDataType() instanceof ghidra.program.model.data.DoubleDataType,
+        "ARM64 stale __thiscall double setter must heal to __dart(double): "
+            + rc14Setter.getPrototypeString(false, true));
+    require("__thiscall".equals(rc14UserThiscall.getCallingConventionName()),
+        "ARM64 USER_DEFINED __thiscall must be preserved");
+
+    // --- RC-15: Stub_DoubleToInteger ABI ((double d0) -> word x0) ---
+    var rc15Stub = fn(0x5840, "Stub_DoubleToInteger",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "str d0,[x26,#0x8a0]", "mov x0,#0x2",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    Address rc15Code = vmRoot.add(20 * 8L);
+    Address rc15Root = vmRoot.add(120 * 8L);
+    facts.add(rc15Code, "{\"kind\":\"Code\",\"object\":{\"refId\":20,\"ownerRef\":0}}");
+    facts.add(rc15Root, "{\"kind\":\"RootReference\",\"name\":\"stub.DoubleToInteger\",\"value\":20}");
+    DartObjectGraph.link(p, rc15Code, rc15Stub.getEntryPoint(), RefType.DATA);
+    DartObjectGraph.link(p, rc15Root, rc15Code, RefType.DATA);
+    var rc15Caller = fn(0x5880, "rc15_d2i_caller",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldur d0,[x1,#7]", "bl 0x5840",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    require(new ghidart.analysis.DartAbiAnalyzer().added(
+        p, new AddressSet(rc15Caller.getEntryPoint()), monitor, log), log.toString());
+    var rc15Sig = readOverride(a(0x588c));
+    require(rc15Sig != null && "__dart_double_to_int".equals(rc15Sig.getCallingConventionName())
+        && rc15Sig.getArguments().length == 1
+        && rc15Sig.getArguments()[0].getDataType() instanceof ghidra.program.model.data.DoubleDataType,
+        "ARM64 Stub_DoubleToInteger must recover __dart_double_to_int(double): " + rc15Sig);
+
+    // --- RC-16: Inline TypeTestingStub calls (Form A static pool Type + Form B dynamic TypeParam) ---
+    var rc16Tts = fn(0x58c0, "TypeTestingStub_Rc16", "ret");
+    Address rc16Slot = root.add(120 * 8L);
+    Address rc16Type = root.add(121 * 8L);
+    Address rc16Code = root.add(122 * 8L);
+    Address rc16Cache = root.add(123 * 8L);
+    facts.add(rc16Slot, "{\"poolRef\":42,\"index\":120,\"bits\":17,\"kind\":\"TAGGED\",\"refId\":121,\"imm\":0,\"stableTaggedBits\":17,\"patchable\":false}");
+    facts.add(rc16Type, "{\"type\":{\"refId\":121,\"cid\":49,\"refs\":[122]}}");
+    facts.add(rc16Code, "{\"kind\":\"Code\",\"object\":{\"refId\":122,\"ownerRef\":121}}");
+    facts.add(rc16Cache, "{\"poolRef\":42,\"index\":123,\"bits\":1,\"kind\":\"TAGGED\",\"refId\":1,\"imm\":0,\"stableTaggedBits\":17,\"patchable\":true}");
+    DartObjectGraph.link(p, rc16Slot, rc16Type, RefType.DATA);
+    DartObjectGraph.link(p, rc16Type, rc16Code, RefType.DATA);
+    DartObjectGraph.link(p, rc16Code, rc16Tts.getEntryPoint(), RefType.DATA);
+    // Form A: ldr x8, [PP, #0x90]; ldur x9, [x8, #7]; ldr x3, [PP, #0x98]; blr x9
+    var rc16Static = fn(0x58e0, "rc16_static_tts",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "mov x0,x1", "ldr x8,[x27,#0x90]", "ldur x9,[x8,#7]", "ldr x3,[x27,#0x98]", "blr x9",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    DartObjectGraph.link(p, a(0x58ec), rc16Slot, RefType.READ);
+    DartObjectGraph.link(p, a(0x58f4), rc16Cache, RefType.READ);
+    // Form B: ldur x4, [x2, #0x27]; ldr x8, [PP, #0x90]; ldur x9, [x4, #7]; ldr x3, [PP, #0x98]; blr x9
+    var rc16Dynamic = fn(0x5920, "rc16_dynamic_tts",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "mov x0,x1", "ldur x4,[x2,#0x27]", "ldr x8,[x27,#0x90]", "ldur x9,[x4,#7]", "ldr x3,[x27,#0x98]", "blr x9",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    DartObjectGraph.link(p, a(0x5930), rc16Slot, RefType.READ);
+    DartObjectGraph.link(p, a(0x5938), rc16Cache, RefType.READ);
+    var rc16Entries = new AddressSet();
+    rc16Entries.add(rc16Static.getEntryPoint());
+    rc16Entries.add(rc16Dynamic.getEntryPoint());
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, rc16Entries, monitor, log), log.toString());
+    require(hasRef(0x58f8, rc16Tts.getEntryPoint(), RefType.CALL_OVERRIDE_UNCONDITIONAL),
+        "ARM64 static inline TTS must install CALL_OVERRIDE_UNCONDITIONAL to TypeTestingStub");
+    var rc16DynSig = readOverride(a(0x593c));
+    require(rc16DynSig != null && "__dart_type_test".equals(rc16DynSig.getCallingConventionName())
+        && rc16DynSig.getArguments().length == 2,
+        "ARM64 dynamic inline TTS must recover 2-arg __dart_type_test(instance, dst_type): " + rc16DynSig);
+
+    // --- RC-17: Pass-through register GDT argument recovery (positive + spilled counterexample) ---
+    var rc17Wrap = fn(0x5960, "rc17_gdt_passthrough",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldur x0,[x1,#7]", "ldur x1,[x0,#-1]", "ubfx x1,x1,#12,#20",
+        "mov x16,x0", "mov x0,x1", "mov x1,x16",
+        "sub x30,x0,#0x10", "ldr x30,[x21,x30,LSL #3]", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var rc17Caller = fn(0x59b0, "rc17_caller",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "mov x2,#0x2a", "bl 0x5960",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // Counterexample: x2 is read/spilled before GDT call, so must NOT be treated as pass-through GDT arg.
+    var rc17Spilled = fn(0x59e0, "rc17_gdt_spilled_x2",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "sub x15,x15,#0x10",
+        "stur x2,[x29,#-8]",
+        "ldur x0,[x1,#7]", "ldur x1,[x0,#-1]", "ubfx x1,x1,#12,#20",
+        "mov x16,x0", "mov x0,x1", "mov x1,x16",
+        "sub x30,x0,#0x10", "ldr x30,[x21,x30,LSL #3]", "blr x30",
+        "ldur x0,[x29,#-8]",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var rc17SpillCaller = fn(0x5a40, "rc17_spill_caller",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "mov x2,#0x2a", "bl 0x59e0",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    var rc17Entries = new AddressSet();
+    rc17Entries.add(rc17Wrap.getEntryPoint());
+    rc17Entries.add(rc17Caller.getEntryPoint());
+    rc17Entries.add(rc17Spilled.getEntryPoint());
+    rc17Entries.add(rc17SpillCaller.getEntryPoint());
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, rc17Entries, monitor, log), log.toString());
+    require(rc17Wrap.getParameterCount() == 2,
+        "ARM64 pass-through GDT wrapper must recover 2 params (receiver + forwarded x2): "
+            + rc17Wrap.getPrototypeString(false, true));
+    var rc17SpillSig = readOverride(a(0x5a10));
+    require(rc17SpillSig != null && rc17SpillSig.getArguments().length == 1,
+        "ARM64 spilled x2 before GDT call must stay 1-arg (not pass-through): " + rc17SpillSig);
   }
 
   private ghidra.program.model.listing.FunctionSignature readOverride(Address site) {

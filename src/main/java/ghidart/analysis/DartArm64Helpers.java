@@ -98,6 +98,9 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
     if (contract == null && call.getFlowType().isComputed()) {
       var owner = program.getFunctionManager().getFunctionContaining(call.getAddress());
       contract = owner == null ? null : suspendReturn(program, owner);
+      if (contract == null && DartPoolReferences.isInlineTypeTestCall(program, caller, call)) {
+        contract = DartStubContracts.inlineTypeTest();
+      }
       if (contract == null) contract = DartLeafCalls.recognize(program, caller, call);
     }
     return contract;

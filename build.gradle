@@ -31,6 +31,7 @@ def prepareX64Language = tasks.register('prepareX64Language') {
     inputs.file(source)
     inputs.files(assets.collect { new File(x86, it) })
     inputs.property('inferptrbounds', 'ram:0-0')
+    inputs.property('disabledAnalyzers', 'Stack,x86 Constant Reference Analyzer,Apply Data Archives,Non-Returning Functions - Discovered,Call Convention ID')
     outputs.file(spec)
     outputs.files(assets.collect { new File(languageDir, it) })
     doLast {
@@ -45,7 +46,7 @@ def prepareX64Language = tasks.register('prepareX64Language') {
         xml.properties[0].appendNode('property', [key: 'pcodeInjectLibraryClass',
             value: 'ghidart.analysis.DartPcodeInjectLibrary'])
         ['Stack', 'x86 Constant Reference Analyzer', 'Apply Data Archives',
-         'Non-Returning Functions - Discovered'].each { name ->
+         'Non-Returning Functions - Discovered', 'Call Convention ID'].each { name ->
             xml.properties[0].appendNode('property', [key: "Analyzers.${name}", value: 'false'])
         }
         xml.appendNode('inferptrbounds').appendNode('range', [space: 'ram', first: '0', last: '0'])

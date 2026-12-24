@@ -1071,6 +1071,126 @@ public class VerifyDartX64 extends GhidraScript {
     require(plainStorage.isVoidStorage() || plainStorage.isUnassignedStorage(),
         "x64 plain non-async infinite loop must stay void/unassigned: "
             + rc13PlainLoop.getPrototypeString(false, true));
+
+    // --- RC-14: x64 stale ANALYSIS __thiscall double setter must heal to __dart ---
+    var rc14Class = p.getSymbolTable().createClass(p.getGlobalNamespace(), "x64_rc14_lib_dart", SourceType.ANALYSIS);
+    // 0x2c00: push rbp; mov rbp,rsp; addsd xmm1,xmm1; movsd [r14+0x80],xmm1; mov rsp,rbp; pop rbp; ret
+    var rc14Setter = synthetic(0x2c00, "x64_rc14_set_dilation",
+        "554889e5f20f58c9f2410f118e800000004889ec5dc3");
+    rc14Setter.setParentNamespace(rc14Class);
+    rc14Setter.setCallingConvention("__thiscall");
+    rc14Setter.setReturn(ghidra.program.model.data.VoidDataType.dataType,
+        ghidra.program.model.listing.VariableStorage.VOID_STORAGE, SourceType.ANALYSIS);
+    // 0x2c20: push rbp; mov rbp,rsp; movsd xmm1,[rdi+8]; call 0x2c00; mov rsp,rbp; pop rbp; ret
+    // 0x2c20: 55 (1) 4889e5 (3) f20f104f08 (5) -> 0x2c29: e8 (0x2c00-0x2c2e=-0x2e=d2ffffff) 4889ec 5d c3
+    var rc14Caller = synthetic(0x2c20, "x64_rc14_caller",
+        "554889e5f20f104f08e8d2ffffff4889ec5dc3");
+    var rc14User = synthetic(0x2c40, "x64_rc14_user_thiscall",
+        "554889e5f2410f1186800000004889ec5dc3");
+    rc14User.setParentNamespace(rc14Class);
+    rc14User.setCallingConvention("__thiscall");
+    rc14User.setSignatureSource(SourceType.USER_DEFINED);
+    var rc14Scope = DartAbiAnalyzer.localCallGraph(p, rc14Caller, monitor, log);
+    require(rc14Scope.contains(rc14Setter.getEntryPoint()),
+        "x64 localCallGraph must include stale ANALYSIS __thiscall callee");
+    rc14Scope.add(rc14User.getEntryPoint());
+    require(new DartAbiAnalyzer().added(p, rc14Scope, monitor, log), log.toString());
+    require("__dart".equals(rc14Setter.getCallingConventionName())
+        && rc14Setter.getParameterCount() == 1
+        && rc14Setter.getParameter(0).getDataType() instanceof ghidra.program.model.data.DoubleDataType,
+        "x64 stale __thiscall double setter must heal to __dart(double): "
+            + rc14Setter.getPrototypeString(false, true));
+    require("__thiscall".equals(rc14User.getCallingConventionName()),
+        "x64 USER_DEFINED __thiscall must be preserved");
+
+    // --- RC-15: x64 Stub_DoubleToInteger ((double XMM0_Qa) -> word RAX) ---
+    var rc15Stub = synthetic(0x2c60, "Stub_DoubleToInteger",
+        "554889e5f2410f118658080000b8020000004889ec5dc3");
+    Address rc15Code = vmRoot.add(20 * 8L);
+    Address rc15Root = vmRoot.add(120 * 8L);
+    facts.add(rc15Code, "{\"kind\":\"Code\",\"object\":{\"refId\":20,\"ownerRef\":0}}");
+    facts.add(rc15Root, "{\"kind\":\"RootReference\",\"name\":\"stub.DoubleToInteger\",\"value\":20}");
+    DartObjectGraph.link(p, rc15Code, rc15Stub.getEntryPoint(), RefType.DATA);
+    DartObjectGraph.link(p, rc15Root, rc15Code, RefType.DATA);
+    // 0x2c80: push rbp; mov rbp,rsp; movsd xmm0,[rdi+7]; call 0x2c60; mov rsp,rbp; pop rbp; ret
+    var rc15Caller = synthetic(0x2c80, "x64_rc15_d2i_caller",
+        "554889e5f20f104707e8d2ffffff4889ec5dc3");
+    require(new DartAbiAnalyzer().added(
+        p, new AddressSet(rc15Caller.getEntryPoint()), monitor, log), log.toString());
+    var rc15Sig = overrideSignature(0x2c89);
+    require(rc15Sig != null && "__dart_double_to_int".equals(rc15Sig.getCallingConventionName())
+        && rc15Sig.getArguments().length == 1
+        && rc15Sig.getArguments()[0].getDataType() instanceof ghidra.program.model.data.DoubleDataType,
+        "x64 Stub_DoubleToInteger must recover __dart_double_to_int(double): " + rc15Sig);
+
+    // --- RC-16: x64 inline TypeTestingStub (Form A static pool Type + Form B dynamic TypeParam) ---
+    var rc16Tts = synthetic(0x2ca0, "TypeTestingStub_Rc16", "c3");
+    Address rc16Slot = root.add(120 * 8L);
+    Address rc16Type = root.add(121 * 8L);
+    Address rc16Code = root.add(122 * 8L);
+    Address rc16Cache = root.add(123 * 8L);
+    facts.add(rc16Slot, "{\"poolRef\":42,\"index\":120,\"bits\":17,\"kind\":\"TAGGED\",\"refId\":121,\"imm\":0,\"stableTaggedBits\":17,\"patchable\":false}");
+    facts.add(rc16Type, "{\"type\":{\"refId\":121,\"cid\":49,\"refs\":[122]}}");
+    facts.add(rc16Code, "{\"kind\":\"Code\",\"object\":{\"refId\":122,\"ownerRef\":121}}");
+    facts.add(rc16Cache, "{\"poolRef\":42,\"index\":123,\"bits\":1,\"kind\":\"TAGGED\",\"refId\":1,\"imm\":0,\"stableTaggedBits\":17,\"patchable\":true}");
+    DartObjectGraph.link(p, rc16Slot, rc16Type, RefType.DATA);
+    DartObjectGraph.link(p, rc16Type, rc16Code, RefType.DATA);
+    DartObjectGraph.link(p, rc16Code, rc16Tts.getEntryPoint(), RefType.DATA);
+    // 0x2cb0: push rbp; mov rbp,rsp; mov rax,rdi; mov rbx,[r15+0x70]; mov r9,[r15+0x78]; call [rbx+7]; mov rsp,rbp; pop rbp; ret
+    var rc16Static = synthetic(0x2cb0, "x64_rc16_static_tts",
+        "554889e54889f8498b9f700000004d8b4f78ff53074889ec5dc3");
+    DartObjectGraph.link(p, toAddr(0x2cb7), rc16Slot, RefType.READ);
+    DartObjectGraph.link(p, toAddr(0x2cbe), rc16Cache, RefType.READ);
+    // 0x2cd0: push rbp; mov rbp,rsp; mov rax,rdi; mov r10,[rdx+0x27]; mov rbx,[r15+0x70]; mov r9,[r15+0x78]; call [r10+7]; mov rsp,rbp; pop rbp; ret
+    var rc16Dynamic = synthetic(0x2cd0, "x64_rc16_dynamic_tts",
+        "554889e54889f84c8b5227498b9f700000004d8b4f7841ff52074889ec5dc3");
+    DartObjectGraph.link(p, toAddr(0x2cdb), rc16Slot, RefType.READ);
+    DartObjectGraph.link(p, toAddr(0x2ce2), rc16Cache, RefType.READ);
+    var rc16Entries = new AddressSet();
+    rc16Entries.add(rc16Static.getEntryPoint());
+    rc16Entries.add(rc16Dynamic.getEntryPoint());
+    require(new DartAbiAnalyzer().added(p, rc16Entries, monitor, log), log.toString());
+    boolean sawRc16StaticRef = false;
+    for (var ref : p.getReferenceManager().getReferencesFrom(toAddr(0x2cc2))) {
+      if (ref.getToAddress().equals(rc16Tts.getEntryPoint())
+          && ref.getReferenceType() == RefType.CALL_OVERRIDE_UNCONDITIONAL) {
+        sawRc16StaticRef = true;
+      }
+    }
+    require(sawRc16StaticRef, "x64 static inline TTS must install CALL_OVERRIDE_UNCONDITIONAL");
+    var rc16DynSig = overrideSignature(0x2ce6);
+    require(rc16DynSig != null && "__dart_type_test".equals(rc16DynSig.getCallingConventionName())
+        && rc16DynSig.getArguments().length == 2,
+        "x64 dynamic inline TTS must recover 2-arg __dart_type_test(instance, dst_type): " + rc16DynSig);
+
+    // --- RC-17: x64 pass-through register GDT arg recovery (positive + spilled counterexample) ---
+    // 0x2d00: push rbp; mov rbp,rsp; mov rdi,[rdi+7]; mov ecx,[rdi-1]; shr ecx,12; mov rax,[r14+0x60]; call [rax+rcx*8+0x20]; mov rsp,rbp; pop rbp; ret
+    var rc17Wrap = synthetic(0x2d00, "x64_rc17_gdt_passthrough",
+        "554889e5488b7f078b4fffc1e90c498b4660ff54c8204889ec5dc3");
+    // 0x2d20: push rbp; mov rbp,rsp; mov rsi,0x2a; call 0x2d00; mov rsp,rbp; pop rbp; ret
+    // 0x2d20: 55 (1) 4889e5 (3) 48c7c62a000000 (7) -> 0x2d2b: e8 (0x2d00-0x2d30=-0x30=d0ffffff) 4889ec 5d c3
+    var rc17Caller = synthetic(0x2d20, "x64_rc17_caller",
+        "554889e548c7c62a000000e8d0ffffff4889ec5dc3");
+    // Counterexample 0x2d40: push rbp; mov rbp,rsp; sub rsp,0x10; mov [rbp-8],rsi; mov rdi,[rdi+7]; mov ecx,[rdi-1]; shr ecx,12; mov rax,[r14+0x60]; call [rax+rcx*8+0x20]; mov rax,[rbp-8]; mov rsp,rbp; pop rbp; ret
+    // 0x2d40: 55(1) 4889e5(3) 4883ec10(4) 488975f8(4) 488b7f07(4) 8b4fff(3) c1e90c(3) 498b4660(4) -> 0x2d5a: ff54c820(4) 488b45f8(4) 4889ec(3) 5d(1) c3(1)
+    var rc17Spilled = synthetic(0x2d40, "x64_rc17_gdt_spilled_rsi",
+        "554889e54883ec10488975f8488b7f078b4fffc1e90c498b4660ff54c820488b45f84889ec5dc3");
+    // 0x2d70: push rbp; mov rbp,rsp; mov rsi,0x2a; call 0x2d40; mov rsp,rbp; pop rbp; ret
+    // 0x2d70: 55(1) 4889e5(3) 48c7c62a000000(7) -> 0x2d7b: e8 (0x2d40-0x2d80=-0x40=c0ffffff) 4889ec 5d c3
+    var rc17SpillCaller = synthetic(0x2d70, "x64_rc17_spill_caller",
+        "554889e548c7c62a000000e8c0ffffff4889ec5dc3");
+    var rc17Entries = new AddressSet();
+    rc17Entries.add(rc17Wrap.getEntryPoint());
+    rc17Entries.add(rc17Caller.getEntryPoint());
+    rc17Entries.add(rc17Spilled.getEntryPoint());
+    rc17Entries.add(rc17SpillCaller.getEntryPoint());
+    require(new DartAbiAnalyzer().added(p, rc17Entries, monitor, log), log.toString());
+    require(rc17Wrap.getParameterCount() == 2,
+        "x64 pass-through GDT wrapper must recover 2 params (receiver + forwarded RSI): "
+            + rc17Wrap.getPrototypeString(false, true));
+    var rc17SpillSig = overrideSignature(0x2d5a);
+    require(rc17SpillSig != null && rc17SpillSig.getArguments().length == 1,
+        "x64 spilled RSI before GDT call must stay 1-arg (not pass-through): " + rc17SpillSig);
   }
 
   private void namespaceMigration() throws Exception {

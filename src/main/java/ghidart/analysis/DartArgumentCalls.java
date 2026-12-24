@@ -469,6 +469,194 @@ final class DartArgumentCalls {
     return receiverReg != null && receiverInRegister(caller, load, dispatch, receiverReg);
   }
 
+  /** Build a pre-Parameter-ID contract for a proved non-descriptor, non-stack
+   * register-passed GDT call, recovering both locally-prepared positional args
+   * and unmodified pass-through caller args (e.g. SharedPreferences::getString
+   * forwarding `key` into Map.operator[]). Tagged "dispatch_reg" so
+   * DartDispatchCalls can upgrade it whenever concrete target narrowing yields
+   * a sharper signature.
+   */
+  DartThreadCalls.Contract registerDispatchContract(Function caller, Instruction call) {
+    if (!DartAbiAnalyzer.automatic(caller)) return null;
+    try {
+      var sig = registerDispatchSignature(caller, call, null);
+      if (sig == null) return null;
+      var names = new ArrayList<String>();
+      var types = new ArrayList<DataType>();
+      for (var arg : sig.getArguments()) {
+        names.add(arg.getName());
+        types.add(arg.getDataType());
+      }
+      String cc = sig.getCallingConventionName();
+      DataType ret = sig.getReturnType();
+      return new DartThreadCalls.Contract() {
+        public String name() { return cc; }
+        public List<String> parameters() { return names; }
+        public List<DataType> parameterTypes() { return types; }
+        public DataType returnType() { return ret; }
+        public boolean noReturn() { return false; }
+        public String prototype(Program p) { return null; }
+      };
+    } catch (InvalidInputException e) {
+      return null;
+    }
+  }
+
+  /** Recover the proved receiver plus contiguous CPU/FP positional arguments
+   * for a non-descriptor register-passed GDT call. Supports both locally
+   * prepared arguments and pure pass-through arguments supplied by all direct
+   * callers of {@code caller}.
+   */
+  FunctionDefinitionDataType registerDispatchSignature(Function caller, Instruction call,
+      ghidra.program.model.pcode.PcodeOp op) throws InvalidInputException {
+    if (call == null || !proveRegisterDispatch(caller, call)) return null;
+
+    var abi = DartTarget.of(program).abi();
+    var argTypes = new ArrayList<DataType>();
+    var argNames = new ArrayList<String>();
+    argTypes.add(ghidra.program.model.data.Undefined.getUndefinedDataType(8));
+    argNames.add("receiver");
+
+    int cpuCount = 0;
+    for (int i = 1; i < abi.cpuPositional().size(); i++) {
+      var reg = program.getRegister(abi.cpuPositional().get(i));
+      if (reg == null) return null;
+      var base = reg.getBaseRegister();
+      var state = DartRegisterLiveness.preparedArg(program, caller, call, base);
+      if (state == DartRegisterLiveness.State.UNKNOWN) return null;
+      if (state == DartRegisterLiveness.State.ABSENT
+          && !isPassThroughArg(caller, call, base, 2, new HashSet<>())) {
+        break;
+      }
+      cpuCount++;
+      argTypes.add(ghidra.program.model.data.Undefined.getUndefinedDataType(8));
+      argNames.add("arg" + cpuCount);
+    }
+    int fpCount = 0;
+    for (var name : abi.fpPositional()) {
+      var reg = program.getRegister(name);
+      if (reg == null) return null;
+      var state = DartRegisterLiveness.preparedArg(program, caller, call, reg.getBaseRegister());
+      if (state == DartRegisterLiveness.State.UNKNOWN) return null;
+      if (state == DartRegisterLiveness.State.ABSENT) break;
+      fpCount++;
+      argTypes.add(DoubleDataType.dataType);
+      argNames.add("fpArg" + fpCount);
+    }
+
+    var spec = program.getCompilerSpec();
+    var model = spec.getDefaultCallingConvention();
+    var pair = spec.getCallingConvention("__dart_pair");
+    var pairType = ghidra.program.model.data.Undefined.getUndefinedDataType(16);
+    var joined = pair == null ? ghidra.program.model.listing.VariableStorage.UNASSIGNED_STORAGE
+        : pair.getStorageLocations(program, new DataType[] {pairType}, true, false)[0];
+    boolean both = joined.isCompoundStorage()
+        && DartAbiAnalyzer.pairUseAt(caller, call, joined.getVarnodes()) == DartAbiAnalyzer.PairUse.BOTH;
+    DataType returnType;
+    if (both) {
+      model = pair;
+      returnType = pairType;
+    } else if (consumesFloatResult(caller, call, op)) {
+      returnType = DoubleDataType.dataType;
+    } else {
+      returnType = ghidra.program.model.data.Undefined.getUndefinedDataType(8);
+    }
+
+    var types = new DataType[argTypes.size() + 1];
+    types[0] = returnType;
+    for (int i = 0; i < argTypes.size(); i++) types[i + 1] = argTypes.get(i);
+    var storage = model.getStorageLocations(program, types, true, false);
+    var receiverReg = program.getRegister(abi.receiver());
+    if (!storage[1].isRegisterStorage() || storage[1].size() != 8
+        || !storage[1].getFirstVarnode().getAddress().equals(receiverReg.getAddress())) return null;
+    for (int i = 0; i < cpuCount; i++) {
+      var expected = program.getRegister(abi.cpuPositional().get(i + 1));
+      var loc = storage[i + 2];
+      if (!loc.isRegisterStorage() || loc.size() != 8
+          || !loc.getFirstVarnode().getAddress().equals(expected.getAddress())) return null;
+    }
+    for (int i = 0; i < fpCount; i++) {
+      var expected = program.getRegister(abi.fpPositional().get(i));
+      var loc = storage[cpuCount + 2 + i];
+      if (!loc.isRegisterStorage() || loc.size() != 8
+          || !loc.getFirstVarnode().getAddress().equals(expected.getAddress())) return null;
+    }
+
+    var argsDef = new ParameterDefinition[argTypes.size()];
+    for (int i = 0; i < argsDef.length; i++) {
+      argsDef[i] = new ParameterDefinitionImpl(argNames.get(i), argTypes.get(i), null);
+    }
+    var signature = new FunctionDefinitionDataType("dispatch_reg", program.getDataTypeManager());
+    signature.setCallingConvention(model.getName());
+    signature.setReturnType(returnType);
+    signature.setArguments(argsDef);
+    return signature;
+  }
+
+  private boolean isPassThroughArg(Function caller, Instruction call, Register targetBase,
+      int depth, HashSet<ghidra.program.model.address.Address> seen) {
+    if (depth <= 0 || !seen.add(caller.getEntryPoint())) return false;
+    if (!DartRegisterLiveness.unmodifiedAndUnread(program, caller, call, targetBase)) {
+      return false;
+    }
+    int directCallers = 0;
+    for (var ref : program.getReferenceManager().getReferencesTo(caller.getEntryPoint())) {
+      if (!ref.getReferenceType().isCall()) continue;
+      var site = program.getListing().getInstructionAt(ref.getFromAddress());
+      if (site == null || site.getFlowType().isComputed()) continue;
+      var owner = program.getFunctionManager().getFunctionContaining(site.getAddress());
+      if (owner == null || owner.equals(caller)) continue;
+      var state = DartRegisterLiveness.preparedArg(program, owner, site, targetBase);
+      if (state == DartRegisterLiveness.State.UNKNOWN) return false;
+      if (state == DartRegisterLiveness.State.ABSENT
+          && !isPassThroughArg(owner, site, targetBase, depth - 1, seen)) {
+        return false;
+      }
+      if (++directCallers >= 32) break;
+    }
+    return directCallers > 0;
+  }
+
+  private boolean consumesFloatResult(Function caller, Instruction call,
+      ghidra.program.model.pcode.PcodeOp op) {
+    var fpStorage = DartTarget.resultStorage(program, DoubleDataType.dataType);
+    var wordStorage = DartTarget.wordResult(program);
+    if (!fpStorage.isRegisterStorage() || !wordStorage.isRegisterStorage()) return false;
+    var fpReg = program.getRegister(fpStorage.getFirstVarnode().getAddress(), 8);
+    var wordReg = program.getRegister(wordStorage.getFirstVarnode().getAddress(), 8);
+    if (fpReg == null || wordReg == null) return false;
+    var fpBase = fpReg.getBaseRegister();
+    var wordBase = wordReg.getBaseRegister();
+    if (op != null && op.getOutput() != null) {
+      var outReg = program.getRegister(op.getOutput().getAddress(), op.getOutput().getSize());
+      if (outReg != null && outReg.getBaseRegister().equals(fpBase)) return true;
+    }
+    boolean fpLive = true;
+    boolean wordLive = true;
+    var cur = call.getNext();
+    for (int i = 0; i < 16 && cur != null && caller.getBody().contains(cur.getAddress()); i++) {
+      if (cur.getFlowType().isTerminal()) {
+        return fpLive && caller.getReturnType() instanceof DoubleDataType;
+      }
+      if (cur.getFlowType().isCall() || !cur.getFlowType().isFallthrough()) return false;
+      for (var in : cur.getInputObjects()) {
+        if (!(in instanceof Register r)) continue;
+        var base = r.getBaseRegister();
+        if (wordLive && base.equals(wordBase)) return false;
+        if (fpLive && base.equals(fpBase)) return true;
+      }
+      for (var out : cur.getResultObjects()) {
+        if (!(out instanceof Register r)) continue;
+        var base = r.getBaseRegister();
+        if (base.equals(wordBase)) wordLive = false;
+        if (base.equals(fpBase)) fpLive = false;
+      }
+      if (!fpLive) return false;
+      cur = cur.getNext();
+    }
+    return false;
+  }
+
   private boolean hasOutgoingStackStore(Instruction at) {
     int dest = storeDestOperand(at);
     if (dest < 0 || at.getRegister(dest) != null) return false;

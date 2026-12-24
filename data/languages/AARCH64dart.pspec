@@ -19,6 +19,10 @@
          preserves ExceptionHandlers catch blocks. Ghidra's heuristic analyzer
          rewrites caller bodies via fixupFunctionBody, stripping catch entries. -->
     <property key="Analyzers.Non-Returning Functions - Discovered" value="false" />
+    <!-- Dart never uses C++ __thiscall. Ghidra's Call Convention ID converts
+         Dart library namespaces into GhidraClasses and injects phantom `this`
+         parameters onto 1-arg functions (overwriting double/word parameters). -->
+    <property key="Analyzers.Call Convention ID" value="false" />
     <property key="emulateInstructionStateModifierClass" value="ghidra.program.emulation.AARCH64EmulateInstructionStateModifier" />
     <property key="pcodeInjectLibraryClass" value="ghidart.analysis.DartPcodeInjectLibrary" />
     <property key="useropLibs" value="aarch64,ghidart.pool" />

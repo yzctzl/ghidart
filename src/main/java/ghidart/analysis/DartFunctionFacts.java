@@ -82,9 +82,10 @@ final class DartFunctionFacts implements AutoCloseable {
     if (function.getSignatureSource() == SourceType.DEFAULT
         || (facts != null && facts.hasProperty(entry))) return true;
     var prepared = manager.getVoidPropertyMap(ABI_PREPARED);
-    return (prepared == null || !prepared.hasProperty(entry))
-        && function.getSignatureSource() == SourceType.ANALYSIS
-        && function.getParameterCount() == 0
+    if (prepared != null && prepared.hasProperty(entry)) return false;
+    if (function.getSignatureSource() != SourceType.ANALYSIS) return false;
+    if ("__thiscall".equals(function.getCallingConventionName())) return true;
+    return function.getParameterCount() == 0
         && DartStubContracts.hasProvedReturn(program, function);
   }
 

@@ -125,6 +125,9 @@ public final class DartX64Helpers implements DartThreadCalls.Helpers {
       if (guard != null) return guard;
     }
     if (call.getFlowType().isComputed()) {
+      if (DartPoolReferences.isInlineTypeTestCall(program, caller, call)) {
+        return DartStubContracts.inlineTypeTest();
+      }
       return DartLeafCalls.recognize(program, caller, call);
     }
     return null;

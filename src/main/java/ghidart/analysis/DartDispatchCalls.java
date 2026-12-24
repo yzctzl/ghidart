@@ -82,21 +82,29 @@ final class DartDispatchCalls {
     for (var it = high.getPcodeOps(); it.hasNext();) {
       var op = it.next();
       var site = op.getSeqnum().getTarget();
-      if (op.getOpcode() != PcodeOp.CALLIND
-          || DartRuntimeCalls.hasOverride(program, caller, site)) continue;
+      if (op.getOpcode() != PcodeOp.CALLIND) continue;
+      var existing = DartRuntimeCalls.callSignature(program, caller, site);
+      boolean heuristic = existing != null
+          && DartThreadCalls.isHeuristicDispatch(program, caller, site);
+      if (existing != null && !heuristic) continue;
       var entries = targets.get(site);
       try {
         if (entries != null && values.dispatchLoad(op.getInput(0))) {
           var signature = commonSignature(site, entries, index);
           if (signature != null) {
-            DartThreadCalls.install(program, caller, site, signature);
-            installed.put(site, entries);
+            if (!heuristic || !sameSignature(existing, signature)) {
+              DartThreadCalls.installConcreteDispatch(program, caller, site, signature);
+              installed.put(site, entries);
+            }
             continue;
           }
         }
-        var fallback = unresolvedRegisterSignature(site, op);
+        if (existing != null) continue;
+        var call = program.getListing().getInstructionAt(site);
+        if (dispatchMatcher == null) dispatchMatcher = new DartArgumentCalls(program);
+        var fallback = dispatchMatcher.registerDispatchSignature(caller, call, op);
         if (fallback != null) {
-          DartThreadCalls.install(program, caller, site, fallback);
+          DartThreadCalls.installHeuristicDispatch(program, caller, site, fallback);
           unresolvedSites.add(site);
         }
       } catch (InvalidInputException e) {
@@ -106,15 +114,42 @@ final class DartDispatchCalls {
     return !installed.isEmpty() || !unresolvedSites.isEmpty();
   }
 
+  private static boolean sameSignature(ghidra.program.model.listing.FunctionSignature a,
+      FunctionDefinitionDataType b) {
+    if (!a.getCallingConventionName().equals(b.getCallingConventionName())) return false;
+    if (!a.getReturnType().isEquivalent(b.getReturnType())) return false;
+    var pa = a.getArguments();
+    var pb = b.getArguments();
+    if (pa.length != pb.length) return false;
+    for (int i = 0; i < pa.length; i++) {
+      if (!pa[i].getDataType().isEquivalent(pb[i].getDataType())) return false;
+    }
+    return true;
+  }
+
   // A register may pass through the caller without a local definition.
   // Reopen parameter recovery once for resolved sites; unresolved receiver
   // overrides only need a fresh decompile and must not disturb caller contracts.
   HighFunction reanalyze() throws CancelledException {
     if (!installed.isEmpty()) {
+      var savedReturn = caller.getReturn();
+      var savedReturnType = savedReturn.getDataType();
+      var savedStorage = savedReturn.getVariableStorage();
+      boolean hadReturn = savedStorage.isRegisterStorage() || savedStorage.isCompoundStorage();
       caller.setSignatureSource(SourceType.DEFAULT);
       var cmd = new DecompilerParameterIdCmd("Dart dispatch", new AddressSet(caller.getEntryPoint()),
           SourceType.DEFAULT, true, false, timeout);
       if (!cmd.applyTo(program, monitor)) return null;
+      // Preserve a managed return contract recovered by DartAbiAnalyzer if
+      // DecompilerParameterIdCmd drops it back to unassigned/void.
+      var afterStorage = caller.getReturn().getVariableStorage();
+      if (hadReturn && (afterStorage.isUnassignedStorage() || afterStorage.isVoidStorage())) {
+        try {
+          caller.setReturn(savedReturnType, savedStorage, SourceType.ANALYSIS);
+        } catch (InvalidInputException e) {
+          // Keep Parameter ID return if restoration is rejected.
+        }
+      }
       // The caller was entirely automatic before Parameter ID. When a new
       // argument precedes an existing one, HighFunctionDBUtil can create a
       // unique non-default name via ParameterImpl with source USER_DEFINED.
@@ -226,133 +261,5 @@ final class DartDispatchCalls {
       inputs.add(new Input(storage, prototype.getParam(i).getDataType() instanceof DoubleDataType));
     }
     return inputs;
-  }
-
-  // When a polymorphic GDT dispatch cannot be narrowed to a finite target set,
-  // Ghidra's untyped CALLIND heuristic drops x1/RDI whenever [recv - 1] read
-  // the receiver directly, and can pick up dead registers after ABI holes.
-  // Recover the proved receiver plus contiguous, all-paths prepared CPU/FP args.
-  private FunctionDefinitionDataType unresolvedRegisterSignature(Address site, PcodeOp op)
-      throws InvalidInputException {
-    var call = program.getListing().getInstructionAt(site);
-    if (call == null) return null;
-    if (dispatchMatcher == null) dispatchMatcher = new DartArgumentCalls(program);
-    if (!dispatchMatcher.proveRegisterDispatch(caller, call)) return null;
-
-    var abi = DartTarget.of(program).abi();
-    var argTypes = new ArrayList<DataType>();
-    var argNames = new ArrayList<String>();
-    argTypes.add(Undefined.getUndefinedDataType(8));
-    argNames.add("receiver");
-
-    int cpuCount = 0;
-    for (int i = 1; i < abi.cpuPositional().size(); i++) {
-      var reg = program.getRegister(abi.cpuPositional().get(i));
-      if (reg == null) return null;
-      var state = DartRegisterLiveness.preparedArg(program, caller, call, reg.getBaseRegister());
-      if (state == DartRegisterLiveness.State.UNKNOWN) return null;
-      if (state == DartRegisterLiveness.State.ABSENT) break;
-      cpuCount++;
-      argTypes.add(Undefined.getUndefinedDataType(8));
-      argNames.add("arg" + cpuCount);
-    }
-    int fpCount = 0;
-    for (var name : abi.fpPositional()) {
-      var reg = program.getRegister(name);
-      if (reg == null) return null;
-      var state = DartRegisterLiveness.preparedArg(program, caller, call, reg.getBaseRegister());
-      if (state == DartRegisterLiveness.State.UNKNOWN) return null;
-      if (state == DartRegisterLiveness.State.ABSENT) break;
-      fpCount++;
-      argTypes.add(DoubleDataType.dataType);
-      argNames.add("fpArg" + fpCount);
-    }
-
-    var spec = program.getCompilerSpec();
-    var model = spec.getDefaultCallingConvention();
-    var pair = spec.getCallingConvention("__dart_pair");
-    var pairType = Undefined.getUndefinedDataType(16);
-    var joined = pair == null ? VariableStorage.UNASSIGNED_STORAGE
-        : pair.getStorageLocations(program, new DataType[] {pairType}, true, false)[0];
-    boolean both = joined.isCompoundStorage()
-        && DartAbiAnalyzer.pairUseAt(caller, call, joined.getVarnodes()) == DartAbiAnalyzer.PairUse.BOTH;
-    DataType returnType;
-    if (both) {
-      model = pair;
-      returnType = pairType;
-    } else if (consumesFloatResult(call, op)) {
-      returnType = DoubleDataType.dataType;
-    } else {
-      returnType = Undefined.getUndefinedDataType(8);
-    }
-
-    var types = new DataType[argTypes.size() + 1];
-    types[0] = returnType;
-    for (int i = 0; i < argTypes.size(); i++) types[i + 1] = argTypes.get(i);
-    var storage = model.getStorageLocations(program, types, true, false);
-    var receiverReg = program.getRegister(abi.receiver());
-    if (!storage[1].isRegisterStorage() || storage[1].size() != 8
-        || !storage[1].getFirstVarnode().getAddress().equals(receiverReg.getAddress())) return null;
-    for (int i = 0; i < cpuCount; i++) {
-      var expected = program.getRegister(abi.cpuPositional().get(i + 1));
-      var loc = storage[i + 2];
-      if (!loc.isRegisterStorage() || loc.size() != 8
-          || !loc.getFirstVarnode().getAddress().equals(expected.getAddress())) return null;
-    }
-    for (int i = 0; i < fpCount; i++) {
-      var expected = program.getRegister(abi.fpPositional().get(i));
-      var loc = storage[cpuCount + 2 + i];
-      if (!loc.isRegisterStorage() || loc.size() != 8
-          || !loc.getFirstVarnode().getAddress().equals(expected.getAddress())) return null;
-    }
-
-    var args = new ParameterDefinition[argTypes.size()];
-    for (int i = 0; i < args.length; i++) {
-      args[i] = new ParameterDefinitionImpl(argNames.get(i), argTypes.get(i), null);
-    }
-    var signature = new FunctionDefinitionDataType("dispatch", program.getDataTypeManager());
-    signature.setCallingConvention(model.getName());
-    signature.setReturnType(returnType);
-    signature.setArguments(args);
-    return signature;
-  }
-
-  private boolean consumesFloatResult(Instruction call, PcodeOp op) {
-    var fpStorage = DartTarget.resultStorage(program, DoubleDataType.dataType);
-    var wordStorage = DartTarget.wordResult(program);
-    if (!fpStorage.isRegisterStorage() || !wordStorage.isRegisterStorage()) return false;
-    var fpReg = program.getRegister(fpStorage.getFirstVarnode().getAddress(), 8);
-    var wordReg = program.getRegister(wordStorage.getFirstVarnode().getAddress(), 8);
-    if (fpReg == null || wordReg == null) return false;
-    var fpBase = fpReg.getBaseRegister();
-    var wordBase = wordReg.getBaseRegister();
-    if (op.getOutput() != null) {
-      var outReg = program.getRegister(op.getOutput().getAddress(), op.getOutput().getSize());
-      if (outReg != null && outReg.getBaseRegister().equals(fpBase)) return true;
-    }
-    boolean fpLive = true;
-    boolean wordLive = true;
-    var cur = call.getNext();
-    for (int i = 0; i < 16 && cur != null && caller.getBody().contains(cur.getAddress()); i++) {
-      if (cur.getFlowType().isTerminal()) {
-        return fpLive && caller.getReturnType() instanceof DoubleDataType;
-      }
-      if (cur.getFlowType().isCall() || !cur.getFlowType().isFallthrough()) return false;
-      for (var in : cur.getInputObjects()) {
-        if (!(in instanceof Register r)) continue;
-        var base = r.getBaseRegister();
-        if (wordLive && base.equals(wordBase)) return false;
-        if (fpLive && base.equals(fpBase)) return true;
-      }
-      for (var out : cur.getResultObjects()) {
-        if (!(out instanceof Register r)) continue;
-        var base = r.getBaseRegister();
-        if (base.equals(wordBase)) wordLive = false;
-        if (base.equals(fpBase)) fpLive = false;
-      }
-      if (!fpLive) return false;
-      cur = cur.getNext();
-    }
-    return false;
   }
 }

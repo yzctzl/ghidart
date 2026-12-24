@@ -124,6 +124,7 @@ final class DartThreadCalls {
       // instruction iterator. Inspect our namespace facts before visiting code.
       removeOwned(program, caller, generated, (site, signature) ->
           !callBody.contains(site) || program.getListing().getInstructionAt(site) == null);
+      var deferredRegisterDispatch = new ArrayList<Instruction>();
       var instructions = program.getListing().getInstructions(callBody, true);
       while (instructions.hasNext()) {
         monitor.checkCancelled();
@@ -144,67 +145,100 @@ final class DartThreadCalls {
         var contract = helpers.recognize(caller, call);
         if (contract == null) contract = argumentsAtCall.recognize(caller, call);
         if (contract == null) {
-          if (owned) {
+          if (call.getFlowType().isComputed()) {
+            deferredRegisterDispatch.add(call);
+          } else if (owned) {
             clearContract(program, caller, call.getAddress(), generated);
           }
           continue;
         }
-        String name = contract.name();
-        var paramTypes = contract.parameterTypes();
-        if (owned && name.equals(existing.getCallingConventionName())
-            && contract.parameters().equals(java.util.Arrays.stream(existing.getArguments())
-                .map(ghidra.program.model.data.ParameterDefinition::getName).toList())
-            && contract.noReturn() == existing.hasNoReturn()
-            && sameTypes(existing, contract.returnType(), paramTypes)) {
-          applyPreComment(program, call.getAddress(), contract.comment());
-          continue;
-        }
-        if (owned) {
-          clearContract(program, caller, call.getAddress(), generated);
-        }
-        if (!caller.getSignatureSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)) {
-          continue;
-        }
-        var arguments = contract.parameters();
-        try {
-          String xml = contract.prototype(program);
-          if (xml != null) {
-            var prior = ghidra.program.database.SpecExtension.getCompilerSpecExtension(
-                program, ghidra.program.database.SpecExtension.Type.PROTOTYPE_MODEL, name);
-            if (prior != null && !prior.equals(xml)) {
-              log.appendMsg("Dart ABI", "Existing helper convention differs: " + name);
-              continue;
-            }
-            if (prior == null) {
-              new ghidra.program.database.SpecExtension(program).addReplaceCompilerSpecExtension(
-                  xml, monitor);
-            }
-          }
-          var signature = new ghidra.program.model.data.FunctionDefinitionDataType(
-              name, program.getDataTypeManager());
-          signature.setCallingConvention(name);
-          signature.setNoReturn(contract.noReturn());
-          signature.setReturnType(contract.returnType());
-          var parameters = new ArrayList<ghidra.program.model.data.ParameterDefinition>();
-          for (int i = 0; i < arguments.size(); i++) {
-            DataType type = paramTypes != null && i < paramTypes.size()
-                ? paramTypes.get(i) : ghidra.program.model.data.Undefined8DataType.dataType;
-            parameters.add(new ghidra.program.model.data.ParameterDefinitionImpl(
-                arguments.get(i), type, null));
-          }
-          signature.setArguments(
-              parameters.toArray(ghidra.program.model.data.ParameterDefinition[] ::new));
-          install(program, caller, call.getAddress(), signature);
-          applyPreComment(program, call.getAddress(), contract.comment());
+        if (applyContract(program, caller, call, contract, existing, owned, false, generated, monitor, log)) {
           recovered++;
-        } catch (ghidra.util.exception.InvalidInputException | ghidra.framework.store.LockException
-            | org.xml.sax.SAXException | ghidra.xml.XmlParseException e) {
-          log.appendMsg("Dart ABI",
-              "Helper contract rejected at " + call.getAddress() + ": " + e.getMessage());
+        }
+      }
+      // Run register-passed GDT dispatch recovery after all helper contracts in
+      // this caller are installed (so stack-overflow slow-path guards at the end
+      // of the function already report register preservation to liveness checks).
+      for (Instruction call : deferredRegisterDispatch) {
+        monitor.checkCancelled();
+        var existing = DartRuntimeCalls.callSignature(program, caller, call.getAddress());
+        String record = ownedEntry(generated, caller, call.getAddress());
+        boolean owned = existing != null && fingerprint(existing).equals(stripTag(record));
+        if (existing != null && !owned) continue;
+        // Preserve a sharper concrete target signature already upgraded by DartDispatchCalls.
+        if (owned && isConcreteTag(record)) continue;
+        var contract = argumentsAtCall.registerDispatchContract(caller, call);
+        if (contract == null) {
+          if (owned) clearContract(program, caller, call.getAddress(), generated);
+          continue;
+        }
+        if (applyContract(program, caller, call, contract, existing, owned, true, generated, monitor, log)) {
+          recovered++;
         }
       }
     }
     return recovered;
+  }
+
+  private static boolean applyContract(Program program, Function caller, Instruction call,
+      Contract contract, ghidra.program.model.listing.FunctionSignature existing, boolean owned,
+      boolean heuristicDispatch, ghidra.program.model.util.StringPropertyMap generated,
+      TaskMonitor monitor, MessageLog log) throws CancelledException {
+    String name = contract.name();
+    var paramTypes = contract.parameterTypes();
+    if (owned && name.equals(existing.getCallingConventionName())
+        && isHeuristicTag(ownedEntry(generated, caller, call.getAddress())) == heuristicDispatch
+        && contract.parameters().equals(java.util.Arrays.stream(existing.getArguments())
+            .map(ghidra.program.model.data.ParameterDefinition::getName).toList())
+        && contract.noReturn() == existing.hasNoReturn()
+        && sameTypes(existing, contract.returnType(), paramTypes)) {
+      applyPreComment(program, call.getAddress(), contract.comment());
+      return false;
+    }
+    if (owned) {
+      clearContract(program, caller, call.getAddress(), generated);
+    }
+    if (!caller.getSignatureSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)) {
+      return false;
+    }
+    var arguments = contract.parameters();
+    try {
+      String xml = contract.prototype(program);
+      if (xml != null) {
+        var prior = ghidra.program.database.SpecExtension.getCompilerSpecExtension(
+            program, ghidra.program.database.SpecExtension.Type.PROTOTYPE_MODEL, name);
+        if (prior != null && !prior.equals(xml)) {
+          log.appendMsg("Dart ABI", "Existing helper convention differs: " + name);
+          return false;
+        }
+        if (prior == null) {
+          new ghidra.program.database.SpecExtension(program).addReplaceCompilerSpecExtension(
+              xml, monitor);
+        }
+      }
+      var signature = new ghidra.program.model.data.FunctionDefinitionDataType(
+          name, program.getDataTypeManager());
+      signature.setCallingConvention(name);
+      signature.setNoReturn(contract.noReturn());
+      signature.setReturnType(contract.returnType());
+      var parameters = new ArrayList<ghidra.program.model.data.ParameterDefinition>();
+      for (int i = 0; i < arguments.size(); i++) {
+        DataType type = paramTypes != null && i < paramTypes.size()
+            ? paramTypes.get(i) : ghidra.program.model.data.Undefined8DataType.dataType;
+        parameters.add(new ghidra.program.model.data.ParameterDefinitionImpl(
+            arguments.get(i), type, null));
+      }
+      signature.setArguments(
+          parameters.toArray(ghidra.program.model.data.ParameterDefinition[] ::new));
+      installWithTag(program, caller, call.getAddress(), signature, heuristicDispatch ? "H:" : "");
+      applyPreComment(program, call.getAddress(), contract.comment());
+      return true;
+    } catch (ghidra.util.exception.InvalidInputException | ghidra.framework.store.LockException
+        | org.xml.sax.SAXException | ghidra.xml.XmlParseException e) {
+      log.appendMsg("Dart ABI",
+          "Helper contract rejected at " + call.getAddress() + ": " + e.getMessage());
+      return false;
+    }
   }
 
   private static boolean sameTypes(ghidra.program.model.listing.FunctionSignature existing,
@@ -227,7 +261,43 @@ final class DartThreadCalls {
 
   static void install(Program program, Function caller, Address site,
       ghidra.program.model.data.FunctionDefinitionDataType signature) throws InvalidInputException {
+    installWithTag(program, caller, site, signature, "");
+  }
+
+  static void installConcreteDispatch(Program program, Function caller, Address site,
+      ghidra.program.model.data.FunctionDefinitionDataType signature) throws InvalidInputException {
+    installWithTag(program, caller, site, signature, "D:");
+  }
+
+  static void installHeuristicDispatch(Program program, Function caller, Address site,
+      ghidra.program.model.data.FunctionDefinitionDataType signature) throws InvalidInputException {
+    installWithTag(program, caller, site, signature, "H:");
+  }
+
+  static boolean isHeuristicDispatch(Program program, Function caller, Address site) {
     var generated = program.getUsrPropertyManager().getStringPropertyMap(HELPER_CALLS);
+    String entry = ownedEntry(generated, caller, site);
+    if (!isHeuristicTag(entry)) return false;
+    var existing = DartRuntimeCalls.callSignature(program, caller, site);
+    return existing != null && fingerprint(existing).equals(stripTag(entry));
+  }
+
+  private static void installWithTag(Program program, Function caller, Address site,
+      ghidra.program.model.data.FunctionDefinitionDataType signature, String tag)
+      throws InvalidInputException {
+    var generated = program.getUsrPropertyManager().getStringPropertyMap(HELPER_CALLS);
+    if (generated == null) {
+      try {
+        generated = program.getUsrPropertyManager().createStringPropertyMap(HELPER_CALLS);
+      } catch (ghidra.util.exception.DuplicateNameException e) {
+        throw new IllegalStateException(e);
+      }
+    }
+    var existing = DartRuntimeCalls.callSignature(program, caller, site);
+    if (existing != null && fingerprint(existing).equals(ownedFingerprint(generated, caller, site))) {
+      var old = DartRuntimeCalls.overrideSymbol(program, caller, site);
+      if (old != null) old.delete();
+    }
     // writeOverride(clearold=true) deletes other functions' symbols at
     // this address. Dart shared tails legitimately have several owners.
     var namespace = ghidra.program.model.pcode.HighFunction.findCreateOverrideSpace(caller);
@@ -237,19 +307,21 @@ final class DartThreadCalls {
             program.getDataTypeManager(), false);
     var written = DartRuntimeCalls.callSignature(program, caller, site);
     if (written != null) {
-      saveFingerprint(generated, caller, site, fingerprint(written));
+      saveFingerprint(generated, caller, site, tag + fingerprint(written));
     }
   }
 
-  // Dispatch contracts depend on the caller's SSA. Withdraw them along
-  // with value facts, even if the next run skips the ABI pass.
+  // Concrete dispatch contracts depend on the caller's SSA. Withdraw them along
+  // with value facts, even if the next run skips the ABI pass, without disturbing
+  // L1 machine-level heuristic dispatch overrides owned by DartAbiAnalyzer.
   static void clearDispatch(Program program, Function caller) {
     var generated = program.getUsrPropertyManager().getStringPropertyMap(HELPER_CALLS);
     if (generated == null) return;
     var convention = program.getCompilerSpec().getDefaultCallingConvention().getName();
     removeOwned(program, caller, generated, (site, signature) ->
-        convention.equals(signature.getCallingConventionName())
-            || "__dart_pair".equals(signature.getCallingConventionName()));
+        !isHeuristicTag(ownedEntry(generated, caller, site))
+            && (convention.equals(signature.getCallingConventionName())
+                || "__dart_pair".equals(signature.getCallingConventionName())));
   }
 
   private static void removeOwned(Program program, Function caller,
@@ -276,14 +348,34 @@ final class DartThreadCalls {
    * Keep their ownership independently so reanalyzing one caller cannot orphan
    * another's generated override. Read old single-owner records in place.
    */
-  private static String ownedFingerprint(ghidra.program.model.util.StringPropertyMap map,
+  private static String ownedEntry(ghidra.program.model.util.StringPropertyMap map,
       Function caller, Address site) {
+    if (map == null) return null;
     String raw = map.getString(site);
     if (raw == null) return null;
     if (!raw.startsWith("{")) return caller.getBody().contains(site) ? raw : null;
     var owners = com.google.gson.JsonParser.parseString(raw).getAsJsonObject();
     var value = owners.get(caller.getEntryPoint().toString());
     return value == null ? null : value.getAsString();
+  }
+
+  private static String stripTag(String entry) {
+    if (entry == null) return null;
+    if (entry.startsWith("H:") || entry.startsWith("D:")) return entry.substring(2);
+    return entry;
+  }
+
+  private static boolean isConcreteTag(String entry) {
+    return entry != null && entry.startsWith("D:");
+  }
+
+  private static boolean isHeuristicTag(String entry) {
+    return entry != null && entry.startsWith("H:");
+  }
+
+  private static String ownedFingerprint(ghidra.program.model.util.StringPropertyMap map,
+      Function caller, Address site) {
+    return stripTag(ownedEntry(map, caller, site));
   }
 
   private static void saveFingerprint(ghidra.program.model.util.StringPropertyMap map,
@@ -311,9 +403,12 @@ final class DartThreadCalls {
 
   static boolean blocksResult(Program program, Function caller, Address site,
       ghidra.program.model.listing.FunctionSignature signature) {
-    if (!DartArgumentCalls.inputsOnly(signature.getCallingConventionName())) return true;
     var owned = program.getUsrPropertyManager().getStringPropertyMap(HELPER_CALLS);
-    return owned == null || !fingerprint(signature).equals(ownedFingerprint(owned, caller, site));
+    if (owned == null) return true;
+    String entry = ownedEntry(owned, caller, site);
+    if (entry == null || !fingerprint(signature).equals(stripTag(entry))) return true;
+    if (isHeuristicTag(entry)) return false;
+    return !DartArgumentCalls.inputsOnly(signature.getCallingConventionName());
   }
 
   private static String fingerprint(ghidra.program.model.listing.FunctionSignature signature) {

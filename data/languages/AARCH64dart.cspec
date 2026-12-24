@@ -208,10 +208,10 @@
   <prototype name="__dart_type_test" extrapop="0" stackshift="0">
     <input>
       <pentry minsize="8" maxsize="8"><register name="x0" /></pentry>
-      <pentry minsize="8" maxsize="8"><register name="x1" /></pentry>
-      <pentry minsize="8" maxsize="8"><register name="x2" /></pentry>
-      <pentry minsize="8" maxsize="8"><register name="x3" /></pentry>
       <pentry minsize="8" maxsize="8"><register name="x8" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x2" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x1" /></pentry>
+      <pentry minsize="8" maxsize="8"><register name="x3" /></pentry>
     </input>
     <output />
     <unaffected>
@@ -316,6 +316,26 @@
       <pentry minsize="8" maxsize="8"><register name="x3" /></pentry>
     </input>
     <output />
+    <unaffected>
+      <register name="x15" />
+      <register name="x21" />
+      <register name="x22" />
+      <register name="x26" />
+      <register name="x27" />
+      <register name="x28" />
+      <register name="x29" />
+      <register name="x30" />
+      <register name="sp" />
+    </unaffected>
+  </prototype>
+  <!-- Stub_DoubleToInteger: takes unboxed double in d0, returns tagged int in x0. -->
+  <prototype name="__dart_double_to_int" extrapop="0" stackshift="0">
+    <input>
+      <pentry minsize="8" maxsize="8" storage="float"><register name="d0" /></pentry>
+    </input>
+    <output>
+      <pentry minsize="8" maxsize="8"><register name="x0" /></pentry>
+    </output>
     <unaffected>
       <register name="x15" />
       <register name="x21" />

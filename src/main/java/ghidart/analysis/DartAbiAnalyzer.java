@@ -210,9 +210,18 @@ public final class DartAbiAnalyzer {
     // stale inputs. An automatic void return must not lock yesterday's inferred
     // parameters as well. Keep its existing type as an unlocked starting point;
     // native recovery may revise it. Preserve imported/user signatures completely.
+    var automaticBefore = new HashSet<Address>();
     for (Function function : bottomUp) {
       monitor.checkCancelled();
+      if (automatic(function)) automaticBefore.add(function.getEntryPoint());
       if (function.getSignatureSource() == SourceType.ANALYSIS && automatic(function)) {
+        if ("__thiscall".equals(function.getCallingConventionName())) {
+          try {
+            function.setCallingConvention("__dart");
+          } catch (InvalidInputException e) {
+            throw new IllegalStateException(e);
+          }
+        }
         function.setSignatureSource(SourceType.DEFAULT);
         if (!function.getReturnType().isEquivalent(ghidra.program.model.data.VoidDataType.dataType)) {
           try {
@@ -239,6 +248,17 @@ public final class DartAbiAnalyzer {
     }
     monitor.checkCancelled();
     for (Function function : bottomUp) {
+      // HighFunctionDBUtil can synthesize a collision-avoiding name (e.g.
+      // param_2_00) with source USER_DEFINED when an automatic signature's
+      // parameter layout changes. Only functions that were entirely automatic
+      // before Parameter ID may have those generated names reclassified.
+      if (automaticBefore.contains(function.getEntryPoint())) {
+        for (var parameter : function.getParameters()) {
+          if (parameter.getSource() == SourceType.USER_DEFINED) {
+            parameter.getSymbol().setSource(SourceType.ANALYSIS);
+          }
+        }
+      }
       DartFunctionFacts.markAbiPrepared(program, function);
     }
 
@@ -400,7 +420,9 @@ public final class DartAbiAnalyzer {
   // separate consumers unless they are known to call the same body.
   static PairUse pairUseAt(Function caller, Instruction call, Varnode[] parts) {
     var program = caller.getProgram();
-    if (call.getFallThrough() == null || DartRuntimeCalls.hasOverride(program, caller, call.getAddress()))
+    if (call.getFallThrough() == null
+        || (DartRuntimeCalls.hasOverride(program, caller, call.getAddress())
+            && !DartThreadCalls.isHeuristicDispatch(program, caller, call.getAddress())))
       return PairUse.NONE;
     var first = program.getListing().getInstructionAt(call.getFallThrough());
     var refs = program.getReferenceManager();

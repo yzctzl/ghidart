@@ -107,7 +107,7 @@ public final class DartConstantPool extends ConstantPool {
     }
     Boolean boolValue = arm64BoolConstant(program, site);
     if (boolValue != null) {
-      return new Evidence(null, boolValue ? "true" : "false",
+      return new Evidence(null, boolValue ? "DartTrue" : "DartFalse",
           "Dart ARM64 Bool::" + (boolValue ? "True (NULL + 0x20)" : "False (NULL + 0x30)") + " singleton.",
           POINTER_FIELD, "bool", boolValue ? 1L : 0L, "DartBoolRef");
     }
@@ -240,7 +240,11 @@ public final class DartConstantPool extends ConstantPool {
     if ((key & BOOL_CONST_FLAG) != 0) {
       var record = new Record();
       record.tag = POINTER_FIELD;
-      record.token = key == BOOL_TRUE_KEY ? "true" : "false";
+      // Dart Bool singletons are tagged heap objects (bit 4 distinguishes
+      // False=NULL+0x30 from True=NULL+0x20). Use explicit object names rather
+      // than C true/false so bit-4 tests (`>> 4 & 1`) and `^ 0x10` flips never
+      // contradict C boolean integer semantics (1/0).
+      record.token = key == BOOL_TRUE_KEY ? "DartTrue" : "DartFalse";
       record.type = dartRefType("DartBoolRef");
       return record;
     }

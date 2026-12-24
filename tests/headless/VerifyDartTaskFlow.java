@@ -887,24 +887,34 @@ public class VerifyDartTaskFlow extends GhidraScript {
         "ARM64 manual leaf override replaced during reanalysis");
   }
 
-  // ARM64 Bool singletons (NULL+0x20/0x30) lift to true/false via CPOOLREF,
-  // unrelated NULL/GPR adds stay untouched, and Dart operators disambiguate.
+  // ARM64 Bool singletons (NULL+0x20/0x30) lift to DartTrue/DartFalse object
+  // tokens (never C true/false, which would contradict bit-4 `>> 4 & 1` and
+  // `^ 0x10` consumers), unrelated NULL/GPR adds stay untouched, and Dart
+  // operators disambiguate.
   private void verifyBooleansAndOperators() throws Exception {
     var retBool = fn(0x4b00, "ret_bool",
         "cbz x1,0x4b0c", "add x0,x22,#0x20", "ret", "add x0,x22,#0x30", "ret");
-    var otherAdd = fn(0x4b40, "non_bool_add",
+    var bit4Bool = fn(0x4b20, "bit4_bool_consumer",
+        "cbz x1,0x4b2c", "add x0,x22,#0x20", "b 0x4b30",
+        "add x0,x22,#0x30", "tbnz w0,#4,0x4b3c", "mov x0,#1", "ret", "mov x0,#2", "ret");
+    var otherAdd = fn(0x4b50, "non_bool_add",
         "add x0,x22,#0x40", "add x1,x1,#0x20", "add x0,x0,x1", "ret");
     var dc = new ghidra.app.decompiler.DecompInterface();
     try {
       require(dc.openProgram(p), dc.getLastMessage());
       String boolC = dc.decompileFunction(retBool, 20, monitor).getDecompiledFunction().getC();
-      require(boolC.contains("true") && boolC.contains("false")
-          && !boolC.contains("NULL + 0x20") && !boolC.contains("NULL + 0x30"),
-          "ARM64 Bool singletons must lift to true/false:\n" + boolC);
+      require(boolC.contains("DartTrue") && boolC.contains("DartFalse")
+          && !boolC.contains("NULL + 0x20") && !boolC.contains("NULL + 0x30")
+          && !boolC.contains("return true;") && !boolC.contains("return false;"),
+          "ARM64 Bool singletons must lift to DartTrue/DartFalse:\n" + boolC);
+      String bit4C = dc.decompileFunction(bit4Bool, 20, monitor).getDecompiledFunction().getC();
+      require(bit4C.contains("DartTrue") && bit4C.contains("DartFalse")
+          && !bit4C.contains("(uint)false") && !bit4C.contains("(uint)true"),
+          "ARM64 Bool consumer with bit-4 test must use DartTrue/DartFalse, never C true/false:\n" + bit4C);
       String otherC = dc.decompileFunction(otherAdd, 20, monitor).getDecompiledFunction().getC();
-      require(!otherC.contains("true") && !otherC.contains("false")
+      require(!otherC.contains("DartTrue") && !otherC.contains("DartFalse")
           && otherC.contains("NULL") && otherC.contains("0x60"),
-          "Non-bool ARM64 adds must not lift to true/false:\n" + otherC);
+          "Non-bool ARM64 adds must not lift to DartTrue/DartFalse:\n" + otherC);
     } finally {
       dc.dispose();
     }

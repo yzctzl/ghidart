@@ -1157,6 +1157,10 @@ public final class DartSnapshotAnalyzer {
     complete &= enhance(program, scope, PublishStep.SLOT_VIEWS, refreshViews, () -> {
       ghidart.listing.DartSlotViews.publishPools(program, scope, snapshot.objects(), anchor, monitor);
     }, monitor, log) != StepOutcome.FAILED;
+    complete &= enhance(program, scope, PublishStep.POOL_REFERENCES, false, () -> {
+      int links = DartPoolReferences.publish(program, snapshot, anchor, monitor);
+      log.appendMsg("Dart AOT Objects", scope + ": " + links + " PP slot references.");
+    }, monitor, log) != StepOutcome.FAILED;
     complete &= enhance(program, scope, PublishStep.THREAD_REFERENCES, false, () -> {
       var ranges = new AddressSet();
       for (var payload : snapshot.table().uniqueRanges) {
@@ -1166,10 +1170,6 @@ public final class DartSnapshotAnalyzer {
       int links = ghidart.analysis.DartThreadAnalyzer.publishThreadAccesses(
           program, "snapshot:" + scope, ranges, monitor);
       log.appendMsg("Dart AOT Objects", scope + ": " + links + " observed THR accesses (no layout required).");
-    }, monitor, log) != StepOutcome.FAILED;
-    complete &= enhance(program, scope, PublishStep.POOL_REFERENCES, false, () -> {
-      int links = DartPoolReferences.publish(program, snapshot, anchor, monitor);
-      log.appendMsg("Dart AOT Objects", scope + ": " + links + " PP slot references.");
     }, monitor, log) != StepOutcome.FAILED;
     complete &= enhance(program, scope, PublishStep.EXCEPTION_HANDLERS, false, () -> {
       DartAotAnalyzer.repairExceptionBodies(program, snapshot.units(), monitor, log);

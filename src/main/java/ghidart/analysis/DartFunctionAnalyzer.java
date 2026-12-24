@@ -795,6 +795,10 @@ public final class DartFunctionAnalyzer {
       // set. No pool bytes, instruction patterns or partial target guesses.
       DartSsaValues.jumpTargets(program, candidate, result.getHighFunction(), monitor)
           .forEach(jumps::putIfAbsent);
+      // Dart AOT IndirectGotoInstr uses immutable ObjectPool Int32 TypedData
+      // offset tables relative to a PC-relative code base.
+      DartSwitchTables.findInBody(program, trace.body(), region, monitor)
+          .forEach(jumps::putIfAbsent);
       for (var jump : jumps.entrySet()) {
         Address branch = jump.getKey();
         var targets = jump.getValue();

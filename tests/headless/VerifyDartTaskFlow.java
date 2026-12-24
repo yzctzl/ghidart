@@ -1852,6 +1852,71 @@ public class VerifyDartTaskFlow extends GhidraScript {
     require(conflictStorage.isVoidStorage() || conflictStorage.isUnassignedStorage(),
         "ARM64 conflicting sibling return contracts (word vs double) must abort propagation: "
             + conflictTarget.getPrototypeString(false, true));
+
+    // --- Round 3 (0.6.3): Dart AOT IndirectGotoInstr Int32 TypedData switch jump table ---
+    // Table bytes at 0x5d80: 3 signed int32 offsets from 0x5cc0 -> 0x5ce0 (+0x20), 0x5ce8 (+0x28), 0x5cf0 (+0x30)
+    p.getMemory().setInt(a(0x5d80), 0x20);
+    p.getMemory().setInt(a(0x5d84), 0x28);
+    p.getMemory().setInt(a(0x5d88), 0x30);
+    // Function at 0x5cc0: ldr x1,[x27,#0x40]; add x16,x1,x0,LSL #1; ldursw x1,[x16,#0x17];
+    //                     adr x2,0x5cc0; add x2,x2,x1; br x2
+    // Case blocks at 0x5ce0, 0x5ce8, 0x5cf0 (initially undecoded / outside function body!)
+    Assemblers.getAssembler(p).assemble(a(0x5cc0),
+        "ldr x1,[x27,#0x40]", "add x16,x1,x0,LSL #1", "ldursw x1,[x16,#0x17]",
+        "adr x2,0x5cc0", "add x2,x2,x1", "br x2");
+    Assemblers.getAssembler(p).assemble(a(0x5ce0), "mov x0,#0x10", "ret");
+    Assemblers.getAssembler(p).assemble(a(0x5ce8), "mov x0,#0x20", "ret");
+    Assemblers.getAssembler(p).assemble(a(0x5cf0), "mov x0,#0x30", "ret");
+    p.getListing().clearCodeUnits(a(0x5ce0), a(0x5cf7), false, monitor);
+    var swFn = p.getFunctionManager().createFunction("r3_typeddata_switch", a(0x5cc0),
+        new AddressSet(a(0x5cc0), a(0x5cd7)), SourceType.ANALYSIS);
+    swFn.addTag(ghidart.analysis.DartFunctionAnalyzer.INCOMPLETE_TAG);
+    // Register TypedData CID in isolate.cids (preserving existing keys if any)
+    String oldCids = p.getOptions("ghidart.L2").getString("ghidart.L2.isolate.cids", "{}");
+    p.getOptions("ghidart.L2").setString("ghidart.L2.isolate.cids",
+        oldCids.endsWith("}") ? oldCids.substring(0, oldCids.length() - 1) + ",\"typedData\":132}" : "{\"typedData\":132}");
+    Address tdRec = root.add(190 * 8L);
+    Address tdSlot = root.add(191 * 8L);
+    facts.add(tdRec, "{\"serialized\":{\"refId\":190,\"cid\":132,\"references\":[],"
+        + "\"scalars\":[3,4,-1],\"dataOffset\":0,\"dataLength\":12}}");
+    DartObjectGraph.link(p, tdRec, a(0x5d80), RefType.DATA);
+    facts.add(tdSlot, "{\"poolRef\":1,\"index\":8,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":190,\"imm\":0,\"stableTaggedBits\":17,\"patchable\":false}");
+    DartObjectGraph.link(p, tdSlot, tdRec, RefType.DATA);
+    DartObjectGraph.link(p, a(0x5cc0), tdSlot, RefType.READ);
+    // Negative counterexample: elemSize=1 TypedData must NOT be treated as Int32 jump table.
+    var badSwFn = fn(0x5d10, "r3_bad_uint8_switch",
+        "ldr x1,[x27,#0x48]", "add x16,x1,x0,LSL #1", "ldursw x1,[x16,#0x17]",
+        "adr x2,0x5d10", "add x2,x2,x1", "br x2");
+    Address badTdRec = root.add(192 * 8L);
+    Address badTdSlot = root.add(193 * 8L);
+    facts.add(badTdRec, "{\"serialized\":{\"refId\":192,\"cid\":132,\"references\":[],"
+        + "\"scalars\":[3,1,-1],\"dataOffset\":0,\"dataLength\":3}}");
+    DartObjectGraph.link(p, badTdRec, a(0x5d80), RefType.DATA);
+    facts.add(badTdSlot, "{\"poolRef\":1,\"index\":9,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":192,\"imm\":0,\"stableTaggedBits\":17,\"patchable\":false}");
+    DartObjectGraph.link(p, badTdSlot, badTdRec, RefType.DATA);
+    DartObjectGraph.link(p, a(0x5d10), badTdSlot, RefType.READ);
+    var r3Set = new AddressSet();
+    r3Set.add(swFn.getEntryPoint());
+    r3Set.add(badSwFn.getEntryPoint());
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, r3Set, monitor, log), log.toString());
+    require(!swFn.getTags().stream().anyMatch(t -> t.getName().equals(ghidart.analysis.DartFunctionAnalyzer.INCOMPLETE_TAG)),
+        "ARM64 TypedData switch recovery must clear incomplete tag");
+    require(p.getListing().getInstructionAt(a(0x5cd4)).getFlows().length == 3,
+        "ARM64 TypedData switch must install all 3 COMPUTED_JUMP flows");
+    require(p.getListing().getInstructionAt(a(0x5d24)).getFlows().length == 0,
+        "ARM64 elemSize=1 TypedData must NOT install switch flows");
+    var r3Dc = new ghidra.app.decompiler.DecompInterface();
+    try {
+      require(r3Dc.openProgram(p), r3Dc.getLastMessage());
+      String swC = r3Dc.decompileFunction(swFn, 20, monitor).getDecompiledFunction().getC();
+      require(swC.contains("switch(") && swC.contains("0x10") && swC.contains("0x20") && swC.contains("0x30")
+          && !swC.contains("Could not recover jumptable"),
+          "ARM64 TypedData switch must decompile all 3 cases without warning:\n" + swC);
+    } finally {
+      r3Dc.dispose();
+    }
   }
 
   private ghidra.program.model.listing.FunctionSignature readOverride(Address site) {

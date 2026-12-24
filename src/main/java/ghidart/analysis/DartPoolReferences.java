@@ -87,7 +87,7 @@ public final class DartPoolReferences {
     if (!"vm".equals(snapshot.scope())) {
       ghidart.listing.DartSlotViews.clearAnalysisPoolAccesses(program, monitor);
     }
-    return scan(program, snapshot.ranges(), (site, offset, type) -> {
+    Access access = (site, offset, type) -> {
       Address target = slots.get(offset);
       if (target == null) return false;
       ghidart.snapshot.DartObjectGraph.link(program, site, target, type);
@@ -102,7 +102,13 @@ public final class DartPoolReferences {
         }
       }
       return true;
-    }, stableCodeTargets, monitor);
+    };
+    int links = scan(program, snapshot.ranges(), access, stableCodeTargets, monitor);
+    var expandedSwitchRanges = DartSwitchTables.recoverForRanges(program, snapshot.ranges(), monitor);
+    if (!expandedSwitchRanges.isEmpty()) {
+      links += scan(program, expandedSwitchRanges, access, stableCodeTargets, monitor);
+    }
+    return links;
   }
 
   /** Resolve a non-patchable PP slot pointing either to a VM-/isolate-scope

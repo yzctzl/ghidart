@@ -163,6 +163,13 @@ public final class DartAbiAnalyzer {
         unreadableTypes.add(function.getEntryPoint());
       }
     }
+    // Recover Dart AOT IndirectGotoInstr PP Int32 TypedData switch jump tables
+    // before skipping incomplete CFGs, so already-imported functions with switch
+    // tables recover their full CFG and return values.
+    int switches = DartSwitchTables.recoverForFunctions(program, bottomUp, monitor);
+    if (switches != 0) {
+      log.appendMsg(getName(), switches + " Dart TypedData switch jump tables recovered.");
+    }
     // An unresolved successor makes return/parameter inference incomplete.
     // Keep its conservative ABI and warning instead of publishing a precise
     // signature inferred only from the visible subset of paths.

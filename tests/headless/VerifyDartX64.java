@@ -1313,6 +1313,43 @@ public class VerifyDartX64 extends GhidraScript {
     var full32Sig = overrideSignature(0x2ef3);
     require(full32Sig != null && full32Sig.getArguments().length == 2,
         "x64 zero-extending 32-bit `mov esi, 1` must be inferred as a 64-bit GDT argument: " + full32Sig);
+
+    // --- Round 3 (0.6.3): x64 Dart AOT IndirectGotoInstr Int32 TypedData switch jump table ---
+    // Table bytes at 0x2f80: 3 signed int32 offsets from 0x2f10 -> 0x2f30 (+0x20), 0x2f38 (+0x28), 0x2f40 (+0x30)
+    p.getMemory().setInt(toAddr(0x2f80), 0x20);
+    p.getMemory().setInt(toAddr(0x2f84), 0x28);
+    p.getMemory().setInt(toAddr(0x2f88), 0x30);
+    // 0x2f10: mov rcx, [r15+0x47] (49 8b 4f 47) [4B]
+    // 0x2f14: movsxd rcx, dword ptr [rcx + rax*2 + 0x17] (48 63 4c 41 17) [5B]
+    // 0x2f19: lea r11, [rip - 0x10] -> 0x2f10 (4c 8d 1d f0 ff ff ff) [7B]
+    // 0x2f20: add r11, rcx (49 01 cb) [3B]
+    // 0x2f23: jmp r11 (41 ff e3) [3B] -> ends at 0x2f25
+    var x64SwFn = synthetic(0x2f10, "x64_r3_typeddata_switch",
+        "498b4f4748634c41174c8d1df0ffffff4901cb41ffe3");
+    // Case blocks at 0x2f30, 0x2f38, 0x2f40: mov eax, 0x10/0x20/0x30; ret (b8 XX 00 00 00 c3)
+    p.getMemory().setBytes(toAddr(0x2f30), java.util.HexFormat.of().parseHex("b810000000c3"));
+    p.getMemory().setBytes(toAddr(0x2f38), java.util.HexFormat.of().parseHex("b820000000c3"));
+    p.getMemory().setBytes(toAddr(0x2f40), java.util.HexFormat.of().parseHex("b830000000c3"));
+    String oldCids = p.getOptions("ghidart.L2").getString("ghidart.L2.isolate.cids", "{}");
+    p.getOptions("ghidart.L2").setString("ghidart.L2.isolate.cids",
+        oldCids.endsWith("}") ? oldCids.substring(0, oldCids.length() - 1) + ",\"typedData\":132}" : "{\"typedData\":132}");
+    Address tdRec = root.add(190 * 8L);
+    Address tdSlot = root.add(191 * 8L);
+    facts.add(tdRec, "{\"serialized\":{\"refId\":190,\"cid\":132,\"references\":[],"
+        + "\"scalars\":[3,4,-1],\"dataOffset\":0,\"dataLength\":12}}");
+    DartObjectGraph.link(p, tdRec, toAddr(0x2f80), RefType.DATA);
+    facts.add(tdSlot, "{\"poolRef\":1,\"index\":8,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":190,\"imm\":0,\"stableTaggedBits\":17,\"patchable\":false}");
+    DartObjectGraph.link(p, tdSlot, tdRec, RefType.DATA);
+    DartObjectGraph.link(p, toAddr(0x2f10), tdSlot, RefType.READ);
+    require(new DartAbiAnalyzer().added(p, new AddressSet(x64SwFn.getEntryPoint()), monitor, log),
+        log.toString());
+    require(p.getListing().getInstructionAt(toAddr(0x2f23)).getFlows().length == 3,
+        "x64 TypedData switch must install all 3 COMPUTED_JUMP flows");
+    String x64SwC = decompile(x64SwFn);
+    require(x64SwC.contains("switch(") && x64SwC.contains("0x10") && x64SwC.contains("0x20")
+        && x64SwC.contains("0x30") && !x64SwC.contains("Could not recover jumptable"),
+        "x64 TypedData switch must decompile all 3 cases without warning:\n" + x64SwC);
   }
 
   private void namespaceMigration() throws Exception {

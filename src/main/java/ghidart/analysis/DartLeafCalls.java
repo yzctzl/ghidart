@@ -229,20 +229,15 @@ public final class DartLeafCalls {
 
   /**
    * Determine the native x64 C ABI without assuming Windows binaries are PE
-   * (Windows Flutter AOT ships ELF {@code app.so}). Combine file format,
-   * persisted OS metadata when present, and Dart VM's mandatory Win64 32-byte
-   * shadow space ({@code SUB RSP, >= 0x20} after {@code AND RSP, -0x10}).
+   * (Windows Flutter AOT ships ELF {@code app.so}). Use file format when
+   * definitive (PE -> Win64, Mach-O -> SysV), and for ELF rely on Dart VM's
+   * mandatory Win64 32-byte shadow space ({@code SUB RSP, >= 0x20} after
+   * {@code AND RSP, -0x10}, per {@code assembler_x64.cc}).
    */
   private static X64Abi x64Abi(Program program, Match match) {
     String fmt = program.getExecutableFormat();
     if (fmt != null && fmt.contains("PE")) return X64Abi.WIN64;
     if (fmt != null && fmt.contains("Mach-O")) return X64Abi.SYSV;
-    String os = program.getOptions("ghidart.L2").getString("targetOs", "");
-    if ("windows".equalsIgnoreCase(os)) return X64Abi.WIN64;
-    if ("linux".equalsIgnoreCase(os) || "macos".equalsIgnoreCase(os)
-        || "android".equalsIgnoreCase(os)) {
-      return match.win64ShadowSpace() ? X64Abi.UNKNOWN : X64Abi.SYSV;
-    }
     return match.win64ShadowSpace() ? X64Abi.WIN64 : X64Abi.SYSV;
   }
 

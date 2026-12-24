@@ -21,6 +21,7 @@ import ghidra.program.model.pcode.JumpTable;
 import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.scalar.Scalar;
 import ghidra.program.model.symbol.RefType;
+import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.SourceType;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.exception.DuplicateNameException;
@@ -47,6 +48,7 @@ import java.util.Set;
 final class DartSwitchTables {
   private static final int MAX_BACKWARD_STEPS = 20;
   private static final int MAX_TABLE_ENTRIES = 4096;
+  private static final String JUMPS_PROP = "ghidart.L1.jumps.v1";
 
   private DartSwitchTables() {}
 
@@ -55,11 +57,12 @@ final class DartSwitchTables {
       AddressSetView region, TaskMonitor monitor) throws CancelledException {
     var result = new LinkedHashMap<Address, Set<Address>>();
     var arch = DartTarget.of(program);
-    if (arch == null) return result;
+    if (arch == null || body == null || body.isEmpty()) return result;
+    Address minEntry = body.getMinAddress();
     for (var ins : program.getListing().getInstructions(body, true)) {
       monitor.checkCancelled();
       if (!ins.getFlowType().isJump() || !ins.getFlowType().isComputed()) continue;
-      var targets = resolveTargets(program, body, ins, region, arch);
+      var targets = resolveTargets(program, body, minEntry, ins, region, arch);
       if (targets != null && !targets.isEmpty()) {
         result.put(ins.getAddress(), new LinkedHashSet<>(targets));
       }
@@ -70,52 +73,24 @@ final class DartSwitchTables {
   /**
    * Recover Dart TypedData switch jump tables for existing functions (including
    * already-imported L2/L1 databases) before ABI analysis skips incomplete CFGs.
-   * Disassembles uncovered targets, installs {@code COMPUTED_JUMP} references,
-   * expands the function body when non-overlapping, and clears {@code INCOMPLETE_TAG}
-   * if no unresolved indirect jumps remain.
+   * Newly disassembled case blocks are immediately linked against the persisted
+   * PP slot table so switch-arm constants lift without requiring a full re-import.
    */
   static int recoverForFunctions(Program program, List<Function> functions, TaskMonitor monitor)
       throws CancelledException {
     var arch = DartTarget.of(program);
-    if (arch == null) return 0;
-    var region = program.getMemory().getExecuteSet()
+    if (arch == null || functions == null || functions.isEmpty()) return 0;
+    var execRegion = program.getMemory().getExecuteSet()
         .intersect(program.getMemory().getLoadedAndInitializedAddressSet());
     int recovered = 0;
     for (var function : functions) {
       monitor.checkCancelled();
       if (function == null || function.isExternal() || function.isThunk()) continue;
-      boolean changed = false;
-      for (var ins : program.getListing().getInstructions(function.getBody(), true)) {
-        monitor.checkCancelled();
-        if (!ins.getFlowType().isJump() || !ins.getFlowType().isComputed()) continue;
-        boolean hasFlows = ins.getFlows().length != 0;
-        boolean hasOverride = hasJumpTableOverride(program, function, ins.getAddress());
-        if (hasFlows && hasOverride) continue;
-        var targets = resolveTargets(program, function.getBody(), ins, region, arch);
-        if (targets == null || targets.isEmpty()) continue;
-        if (!hasFlows
-            && !installJumpTargets(program, function, ins.getAddress(), new LinkedHashSet<>(targets),
-                region, monitor)) {
-          continue;
-        }
-        if (!hasOverride) {
-          installJumpTableOverride(function, ins.getAddress(), targets);
-        }
-        recovered++;
-        changed = true;
-      }
-      if (changed) {
-        var expanded = CreateFunctionCmd.getFunctionBody(program, function.getEntryPoint(), false, monitor);
-        if (expanded != null && !expanded.isEmpty()) {
-          try {
-            function.setBody(expanded);
-          } catch (OverlappingFunctionException ignored) {
-            // Keep existing L2/user body if expansion collides with a neighbor.
-          }
-        }
-        if (DartFunctionAnalyzer.incomplete(function) && !hasUnresolvedIndirectJump(program, function)) {
-          function.removeTag(DartFunctionAnalyzer.INCOMPLETE_TAG);
-        }
+      var allowed = payloadRegionForFunction(program, function, execRegion);
+      int count = recoverForFunction(program, function, allowed, arch, monitor);
+      if (count > 0) {
+        recovered += count;
+        DartPoolReferences.linkFunctionPoolAccesses(program, function, monitor);
       }
     }
     return recovered;
@@ -130,58 +105,115 @@ final class DartSwitchTables {
       List<DartPoolReferences.Range> ranges, TaskMonitor monitor) throws CancelledException {
     var arch = DartTarget.of(program);
     if (arch == null || ranges == null || ranges.isEmpty()) return List.of();
+    var execRegion = program.getMemory().getExecuteSet()
+        .intersect(program.getMemory().getLoadedAndInitializedAddressSet());
     var fm = program.getFunctionManager();
-    var candidates = new ArrayList<Function>();
     var seen = new HashSet<Address>();
+    var expandedRanges = new ArrayList<DartPoolReferences.Range>();
     for (var range : ranges) {
       monitor.checkCancelled();
       var fn = fm.getFunctionAt(range.start());
-      if (fn != null && seen.add(fn.getEntryPoint())) {
-        candidates.add(fn);
-      }
-    }
-    var expandedRanges = new ArrayList<DartPoolReferences.Range>();
-    var region = program.getMemory().getExecuteSet()
-        .intersect(program.getMemory().getLoadedAndInitializedAddressSet());
-    for (var fn : candidates) {
-      monitor.checkCancelled();
-      if (fn.isExternal() || fn.isThunk()) continue;
-      boolean changed = false;
-      for (var ins : program.getListing().getInstructions(fn.getBody(), true)) {
-        monitor.checkCancelled();
-        if (!ins.getFlowType().isJump() || !ins.getFlowType().isComputed()) continue;
-        boolean hasFlows = ins.getFlows().length != 0;
-        boolean hasOverride = hasJumpTableOverride(program, fn, ins.getAddress());
-        if (hasFlows && hasOverride) continue;
-        var targets = resolveTargets(program, fn.getBody(), ins, region, arch);
-        if (targets == null || targets.isEmpty()) continue;
-        if (!hasFlows
-            && !installJumpTargets(program, fn, ins.getAddress(), new LinkedHashSet<>(targets),
-                region, monitor)) {
-          continue;
-        }
-        if (!hasOverride) {
-          installJumpTableOverride(fn, ins.getAddress(), targets);
-        }
-        changed = true;
-      }
-      if (changed) {
-        var expanded = CreateFunctionCmd.getFunctionBody(program, fn.getEntryPoint(), false, monitor);
-        if (expanded != null && !expanded.isEmpty()) {
-          try {
-            fn.setBody(expanded);
-          } catch (OverlappingFunctionException ignored) {
-          }
-        }
-        if (DartFunctionAnalyzer.incomplete(fn) && !hasUnresolvedIndirectJump(program, fn)) {
-          fn.removeTag(DartFunctionAnalyzer.INCOMPLETE_TAG);
-        }
+      if (fn == null || fn.isExternal() || fn.isThunk() || !seen.add(fn.getEntryPoint())) continue;
+      var allowed = new AddressSet(range.start(), range.end()).intersect(execRegion);
+      if (recoverForFunction(program, fn, allowed, arch, monitor) > 0) {
         for (var r : fn.getBody().getAddressRanges()) {
           expandedRanges.add(new DartPoolReferences.Range(r.getMinAddress(), r.getMaxAddress()));
         }
       }
     }
     return expandedRanges;
+  }
+
+  /**
+   * Unified switch-recovery and body-expansion pipeline for a single function.
+   * Guarantees atomic rollback if body expansion collides with another function,
+   * and never clears {@code INCOMPLETE_TAG} unless all targets are inside the
+   * function body and no unresolved computed jumps remain.
+   */
+  private static int recoverForFunction(Program program, Function function,
+      AddressSetView allowedRegion, DartTarget arch, TaskMonitor monitor)
+      throws CancelledException {
+    if (allowedRegion == null || allowedRegion.isEmpty()) return 0;
+    int recovered = 0;
+    boolean changed = false;
+    for (var ins : program.getListing().getInstructions(function.getBody(), true)) {
+      monitor.checkCancelled();
+      if (!ins.getFlowType().isJump() || !ins.getFlowType().isComputed()) continue;
+      boolean hasFlows = ins.getFlows().length != 0;
+      boolean hasOverride = hasJumpTableOverride(program, function, ins.getAddress());
+      if (hasFlows && hasOverride) continue;
+      var targets = resolveTargets(program, function.getBody(), function.getEntryPoint(),
+          ins, allowedRegion, arch);
+      if (targets == null || targets.isEmpty()) continue;
+
+      var addedRefs = List.<Reference>of();
+      if (!hasFlows) {
+        addedRefs = installJumpTargets(program, function, ins.getAddress(),
+            new LinkedHashSet<>(targets), allowedRegion, monitor);
+        if (addedRefs == null) continue;
+      }
+
+      if (!expandFunctionBody(program, function, targets, monitor)) {
+        // Roll back any COMPUTED_JUMP references we added if the expanded body
+        // collides with another function or does not cover all targets.
+        rollbackJumpTargets(program, ins.getAddress(), addedRefs);
+        continue;
+      }
+      if (!hasOverride) {
+        installJumpTableOverride(function, ins.getAddress(), targets);
+      }
+      recovered++;
+      changed = true;
+    }
+    if (changed && DartFunctionAnalyzer.incomplete(function)
+        && !hasUnresolvedIndirectJump(program, function)) {
+      function.removeTag(DartFunctionAnalyzer.INCOMPLETE_TAG);
+    }
+    return recovered;
+  }
+
+  /**
+   * Bound an existing function's allowed switch-target region to its contiguous
+   * code payload window {@code [entry, nextFunctionInSameBlock - 1]} rather than
+   * the entire executable image.
+   */
+  private static AddressSetView payloadRegionForFunction(Program program, Function function,
+      AddressSetView execRegion) {
+    Address entry = function.getEntryPoint();
+    var block = program.getMemory().getBlock(entry);
+    if (block == null) return new AddressSet();
+    Address end = block.getEnd();
+    var it = program.getFunctionManager().getFunctions(entry, true);
+    while (it.hasNext()) {
+      var next = it.next();
+      Address nextEntry = next.getEntryPoint();
+      if (nextEntry.compareTo(entry) <= 0) continue;
+      if (nextEntry.compareTo(end) <= 0) {
+        end = nextEntry.previous();
+      }
+      break;
+    }
+    if (end.compareTo(entry) < 0) return new AddressSet();
+    return new AddressSet(entry, end).intersect(execRegion);
+  }
+
+  private static boolean expandFunctionBody(Program program, Function function,
+      List<Address> targets, TaskMonitor monitor) throws CancelledException {
+    var expanded = CreateFunctionCmd.getFunctionBody(program, function.getEntryPoint(), false, monitor);
+    if (expanded == null || expanded.isEmpty()) return false;
+    for (var target : targets) {
+      if (!expanded.contains(target)) return false;
+    }
+    try {
+      function.setBody(expanded);
+    } catch (OverlappingFunctionException e) {
+      return false;
+    }
+    var body = function.getBody();
+    for (var target : targets) {
+      if (!body.contains(target)) return false;
+    }
+    return true;
   }
 
   private static boolean hasUnresolvedIndirectJump(Program program, Function function) {
@@ -194,13 +226,14 @@ final class DartSwitchTables {
     return false;
   }
 
-  private static boolean installJumpTargets(Program program, Function function, Address branch,
-      Set<Address> targets, AddressSetView region, TaskMonitor monitor) throws CancelledException {
+  private static List<Reference> installJumpTargets(Program program, Function function,
+      Address branch, Set<Address> targets, AddressSetView region, TaskMonitor monitor)
+      throws CancelledException {
     var destinations = new AddressSet();
     for (var target : targets) {
       var owner = program.getFunctionManager().getFunctionContaining(target);
       if (owner != null && !owner.getEntryPoint().equals(function.getEntryPoint())) {
-        return false;
+        return null;
       }
       destinations.add(target);
     }
@@ -209,10 +242,10 @@ final class DartSwitchTables {
     decode.applyTo(program, monitor);
     monitor.checkCancelled();
     for (var target : targets) {
-      if (program.getListing().getInstructionAt(target) == null) return false;
+      if (program.getListing().getInstructionAt(target) == null) return null;
     }
     var refs = program.getReferenceManager();
-    var added = new ArrayList<ghidra.program.model.symbol.Reference>();
+    var added = new ArrayList<Reference>();
     for (var target : targets) {
       if (refs.getReference(branch, target, -1) == null) {
         added.add(refs.addMemoryReference(branch, target,
@@ -220,10 +253,10 @@ final class DartSwitchTables {
       }
     }
     if (!added.isEmpty()) {
-      var property = program.getUsrPropertyManager().getStringPropertyMap("ghidart.L1.jumps.v1");
+      var property = program.getUsrPropertyManager().getStringPropertyMap(JUMPS_PROP);
       if (property == null) {
         try {
-          property = program.getUsrPropertyManager().createStringPropertyMap("ghidart.L1.jumps.v1");
+          property = program.getUsrPropertyManager().createStringPropertyMap(JUMPS_PROP);
         } catch (DuplicateNameException e) {
           throw new IllegalStateException(e);
         }
@@ -231,7 +264,19 @@ final class DartSwitchTables {
       property.add(branch, String.join(";",
           added.stream().map(r -> r.getToAddress().toString()).toList()));
     }
-    return true;
+    return added;
+  }
+
+  private static void rollbackJumpTargets(Program program, Address branch, List<Reference> added) {
+    if (added == null || added.isEmpty()) return;
+    var refs = program.getReferenceManager();
+    for (var ref : added) {
+      refs.delete(ref);
+    }
+    var property = program.getUsrPropertyManager().getStringPropertyMap(JUMPS_PROP);
+    if (property != null) {
+      property.remove(branch);
+    }
   }
 
   private static boolean hasJumpTableOverride(Program program, Function function, Address branch) {
@@ -260,7 +305,7 @@ final class DartSwitchTables {
   private record TypedTable(Address dataAddress, int length) {}
 
   private static List<Address> resolveTargets(Program program, AddressSetView body,
-      Instruction branch, AddressSetView region, DartTarget arch) {
+      Address entryPoint, Instruction branch, AddressSetView region, DartTarget arch) {
     Register jumpReg = jumpTargetRegister(branch, arch);
     if (jumpReg == null) return null;
     Register jumpBase = jumpReg.getBaseRegister();
@@ -366,6 +411,7 @@ final class DartSwitchTables {
     }
 
     if (codeBase == null || table == null) return null;
+    if (!region.contains(codeBase)) return null;
 
     var targets = new ArrayList<Address>(table.length());
     var memory = program.getMemory();
@@ -377,6 +423,9 @@ final class DartSwitchTables {
         return null;
       }
       Address target = codeBase.add(signedOffset);
+      if (entryPoint != null && target.compareTo(entryPoint) < 0) {
+        return null;
+      }
       if (!arch.aligned(target.getOffset()) || !region.contains(target)) {
         return null;
       }
@@ -482,18 +531,59 @@ final class DartSwitchTables {
     return null;
   }
 
+  /**
+   * Validate Dart's tagged TypedData payload displacement ({@code data_offset() - kHeapObjectTag},
+   * e.g. {@code 0x17} on 64-bit, {@code 0x0f} on compressed/32-bit) and optional index scale.
+   */
+  private static boolean isValidTypedDataPayloadDisp(long disp) {
+    return disp >= 0x07L && disp <= 0x20L && (disp & 1L) == 1L;
+  }
+
   private static Set<Register> extractSigned32LoadBases(Instruction ins, Register dstBase, DartTarget arch) {
     String m = ins.getMnemonicString();
     if (arch == DartTarget.ARM64
         && ("ldursw".equalsIgnoreCase(m) || "ldrsw".equalsIgnoreCase(m))) {
       var r0 = ins.getRegister(0);
       if (r0 == null || !r0.getBaseRegister().equals(dstBase)) return null;
-      return collectOperandBaseRegs(ins.getOpObjects(1));
+      var objects = ins.getOpObjects(1);
+      if (objects == null) return null;
+      boolean sawValidDisp = false;
+      var regs = new HashSet<Register>();
+      for (Object obj : objects) {
+        if (obj instanceof Register r) {
+          regs.add(r.getBaseRegister());
+        } else if (obj instanceof Scalar s) {
+          long v = s.getSignedValue();
+          if (isValidTypedDataPayloadDisp(v)) {
+            sawValidDisp = true;
+          } else {
+            return null;
+          }
+        }
+      }
+      return sawValidDisp && !regs.isEmpty() ? regs : null;
     }
     if (arch == DartTarget.X64 && "MOVSXD".equalsIgnoreCase(m)) {
       var r0 = ins.getRegister(0);
       if (r0 == null || !r0.getBaseRegister().equals(dstBase)) return null;
-      return collectOperandBaseRegs(ins.getOpObjects(1));
+      var objects = ins.getOpObjects(1);
+      if (objects == null) return null;
+      boolean sawValidDisp = false;
+      var regs = new HashSet<Register>();
+      for (Object obj : objects) {
+        if (obj instanceof Register r) {
+          regs.add(r.getBaseRegister());
+        } else if (obj instanceof Scalar s) {
+          long v = s.getSignedValue();
+          if (isValidTypedDataPayloadDisp(v)) {
+            sawValidDisp = true;
+          } else if (v != 2L && v != 4L) {
+            // Only Smi (*2) or unboxed int (*4) element scaling is valid for Int32 TypedData.
+            return null;
+          }
+        }
+      }
+      return sawValidDisp && !regs.isEmpty() ? regs : null;
     }
     return null;
   }
@@ -505,54 +595,70 @@ final class DartSwitchTables {
       if (r0 == null || !r0.getBaseRegister().equals(dstBase)) return null;
       var bases = new HashSet<Register>();
       for (int i = 1; i < ins.getNumOperands(); i++) {
-        bases.addAll(collectOperandBaseRegs(ins.getOpObjects(i)));
+        var objects = ins.getOpObjects(i);
+        if (objects == null) continue;
+        for (Object obj : objects) {
+          if (obj instanceof Register r) {
+            bases.add(r.getBaseRegister());
+          } else if (obj instanceof Scalar s) {
+            long shift = s.getSignedValue();
+            // ARM64 IndirectGotoInstr emits `add tmp, table, idx, lsl #1` (Smi) or `#2` (unboxed).
+            if (shift != 1L && shift != 2L) return null;
+          }
+        }
       }
-      return bases.isEmpty() ? null : bases;
+      return bases.size() >= 2 ? bases : null;
     }
     if (arch == DartTarget.X64 && ("ADD".equalsIgnoreCase(m) || "LEA".equalsIgnoreCase(m))) {
       var r0 = ins.getRegister(0);
       if (r0 == null || !r0.getBaseRegister().equals(dstBase)) return null;
       var bases = new HashSet<Register>();
       if ("ADD".equalsIgnoreCase(m)) bases.add(dstBase);
-      bases.addAll(collectOperandBaseRegs(ins.getOpObjects(1)));
-      return bases.isEmpty() ? null : bases;
+      var objects = ins.getOpObjects(1);
+      if (objects != null) {
+        for (Object obj : objects) {
+          if (obj instanceof Register r) {
+            bases.add(r.getBaseRegister());
+          } else if (obj instanceof Scalar s) {
+            long v = s.getSignedValue();
+            if (v != 2L && v != 4L) return null;
+          }
+        }
+      }
+      return bases.size() >= 2 ? bases : null;
     }
     return null;
   }
 
-  private static Set<Register> collectOperandBaseRegs(Object[] objects) {
-    var regs = new HashSet<Register>();
-    if (objects == null) return regs;
-    for (Object obj : objects) {
-      if (obj instanceof Register r) {
-        regs.add(r.getBaseRegister());
-      } else if (obj instanceof Scalar) {
-        // Ignore displacement / scale constants.
-      }
-    }
-    return regs;
-  }
-
+  /**
+   * Verify that the PP slot holds an immutable internal {@code Int32List}
+   * ({@code kTypedDataInt32ArrayCid = typedDataInt8ArrayCid + 5 * typedDataCidStride}),
+   * rejecting {@code Uint32List}, {@code Float32List}, views, and external arrays.
+   */
   private static TypedTable resolveInt32TypedData(Program program, Address loadSite) {
     var info = DartPoolValues.resolve(program, loadSite);
     if (info == null || !info.stable() || info.kind() != DartPoolValues.Kind.TYPED_DATA
         || info.fileTarget() == null || info.targetRecord() == null) {
       return null;
     }
-    var facts = program.getUsrPropertyManager().getStringPropertyMap(DartObjectGraph.FACTS);
-    if (facts == null) return null;
-    String raw = facts.getString(info.targetRecord());
-    if (raw == null) return null;
-    try {
-      var obj = JsonParser.parseString(raw).getAsJsonObject();
-      var scalars = DartObjectFacts.serializedScalars(obj);
-      if (scalars == null || scalars.size() < 2) return null;
-      long len = scalars.get(0).getAsLong();
-      long elemSize = scalars.get(1).getAsLong();
-      if (elemSize != 4 || len < 2 || len > MAX_TABLE_ENTRIES) return null;
-      return new TypedTable(info.fileTarget(), (int) len);
-    } catch (RuntimeException e) {
+    var objectFacts = DartObjectFacts.open(program);
+    if (objectFacts == null) return null;
+    var obj = objectFacts.jsonAt(info.targetRecord());
+    if (obj == null) return null;
+    var cids = objectFacts.cidsFor(info.targetRecord());
+    Integer int8Cid = cids.get("typedDataInt8ArrayCid");
+    Integer stride = cids.get("typedDataCidStride");
+    if (int8Cid == null || int8Cid <= 0 || stride == null || stride <= 0) {
       return null;
     }
+    int cid = DartObjectFacts.serializedCid(obj);
+    int int32ArrayCid = int8Cid + 5 * stride;
+    if (cid != int32ArrayCid) return null;
+    var scalars = DartObjectFacts.serializedScalars(obj);
+    if (scalars == null || scalars.size() < 2) return null;
+    long len = scalars.get(0).getAsLong();
+    long elemSize = scalars.get(1).getAsLong();
+    if (elemSize != 4 || len < 2 || len > MAX_TABLE_ENTRIES) return null;
+    return new TypedTable(info.fileTarget(), (int) len);
   }
 }

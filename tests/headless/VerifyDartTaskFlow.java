@@ -1894,10 +1894,13 @@ public class VerifyDartTaskFlow extends GhidraScript {
     var swFn = p.getFunctionManager().createFunction("r3_typeddata_switch", a(0x5cc0),
         new AddressSet(a(0x5cc0), a(0x5cd7)), SourceType.ANALYSIS);
     swFn.addTag(ghidart.analysis.DartFunctionAnalyzer.INCOMPLETE_TAG);
-    // Register TypedData CID in isolate.cids (preserving existing keys if any)
+    // Register TypedData CID range in isolate.cids (int8=112, stride=4 -> Int32Array=132, Uint32Array=136, Float32Array=148)
     String oldCids = p.getOptions("ghidart.L2").getString("ghidart.L2.isolate.cids", "{}");
+    String tdCids = "\"typedData\":69,\"typedDataInt8ArrayCid\":112,\"typedDataCidStride\":4,\"byteDataViewCid\":168";
     p.getOptions("ghidart.L2").setString("ghidart.L2.isolate.cids",
-        oldCids.endsWith("}") ? oldCids.substring(0, oldCids.length() - 1) + ",\"typedData\":132}" : "{\"typedData\":132}");
+        oldCids.endsWith("}") && oldCids.length() > 2
+            ? oldCids.substring(0, oldCids.length() - 1) + "," + tdCids + "}"
+            : "{" + tdCids + "}");
     Address tdRec = root.add(190 * 8L);
     Address tdSlot = root.add(191 * 8L);
     facts.add(tdRec, "{\"serialized\":{\"refId\":190,\"cid\":132,\"references\":[],"
@@ -1907,29 +1910,45 @@ public class VerifyDartTaskFlow extends GhidraScript {
         + "\"refId\":190,\"imm\":0,\"stableTaggedBits\":17,\"patchable\":false}");
     DartObjectGraph.link(p, tdSlot, tdRec, RefType.DATA);
     DartObjectGraph.link(p, a(0x5cc0), tdSlot, RefType.READ);
-    // Negative counterexample: elemSize=1 TypedData must NOT be treated as Int32 jump table.
-    var badSwFn = fn(0x5d10, "r3_bad_uint8_switch",
+    // Negative counterexample 1: Float32List (cid=148, elemSize=4) must NOT be treated as Int32 jump table.
+    var badSwFn = fn(0x5d10, "r3_bad_float32_switch",
         "ldr x1,[x27,#0x48]", "add x16,x1,x0,LSL #1", "ldursw x1,[x16,#0x17]",
         "adr x2,0x5d10", "add x2,x2,x1", "br x2");
     Address badTdRec = root.add(192 * 8L);
     Address badTdSlot = root.add(193 * 8L);
-    facts.add(badTdRec, "{\"serialized\":{\"refId\":192,\"cid\":132,\"references\":[],"
-        + "\"scalars\":[3,1,-1],\"dataOffset\":0,\"dataLength\":3}}");
+    facts.add(badTdRec, "{\"serialized\":{\"refId\":192,\"cid\":148,\"references\":[],"
+        + "\"scalars\":[3,4,-1],\"dataOffset\":0,\"dataLength\":12}}");
     DartObjectGraph.link(p, badTdRec, a(0x5d80), RefType.DATA);
     facts.add(badTdSlot, "{\"poolRef\":1,\"index\":9,\"bits\":17,\"kind\":\"TAGGED\","
         + "\"refId\":192,\"imm\":0,\"stableTaggedBits\":17,\"patchable\":false}");
     DartObjectGraph.link(p, badTdSlot, badTdRec, RefType.DATA);
     DartObjectGraph.link(p, a(0x5d10), badTdSlot, RefType.READ);
+    // Negative counterexample 2: Uint32List (cid=136, elemSize=4) must NOT be treated as Int32 jump table.
+    var badUint32SwFn = fn(0x5d40, "r3_bad_uint32_switch",
+        "ldr x1,[x27,#0x48]", "add x16,x1,x0,LSL #1", "ldursw x1,[x16,#0x17]",
+        "adr x2,0x5d40", "add x2,x2,x1", "br x2");
+    Address badU32Rec = root.add(194 * 8L);
+    Address badU32Slot = root.add(197 * 8L);
+    facts.add(badU32Rec, "{\"serialized\":{\"refId\":194,\"cid\":136,\"references\":[],"
+        + "\"scalars\":[3,4,-1],\"dataOffset\":0,\"dataLength\":12}}");
+    DartObjectGraph.link(p, badU32Rec, a(0x5d80), RefType.DATA);
+    facts.add(badU32Slot, "{\"poolRef\":1,\"index\":11,\"bits\":17,\"kind\":\"TAGGED\","
+        + "\"refId\":194,\"imm\":0,\"stableTaggedBits\":17,\"patchable\":false}");
+    DartObjectGraph.link(p, badU32Slot, badU32Rec, RefType.DATA);
+    DartObjectGraph.link(p, a(0x5d40), badU32Slot, RefType.READ);
     var r3Set = new AddressSet();
     r3Set.add(swFn.getEntryPoint());
     r3Set.add(badSwFn.getEntryPoint());
+    r3Set.add(badUint32SwFn.getEntryPoint());
     require(new ghidart.analysis.DartAbiAnalyzer().added(p, r3Set, monitor, log), log.toString());
     require(!swFn.getTags().stream().anyMatch(t -> t.getName().equals(ghidart.analysis.DartFunctionAnalyzer.INCOMPLETE_TAG)),
         "ARM64 TypedData switch recovery must clear incomplete tag");
     require(p.getListing().getInstructionAt(a(0x5cd4)).getFlows().length == 3,
         "ARM64 TypedData switch must install all 3 COMPUTED_JUMP flows");
     require(p.getListing().getInstructionAt(a(0x5d24)).getFlows().length == 0,
-        "ARM64 elemSize=1 TypedData must NOT install switch flows");
+        "ARM64 Float32List (cid=148, elemSize=4) must NOT install switch flows");
+    require(p.getListing().getInstructionAt(a(0x5d54)).getFlows().length == 0,
+        "ARM64 Uint32List (cid=136, elemSize=4) must NOT install switch flows");
     var r3Dc = new ghidra.app.decompiler.DecompInterface();
     try {
       require(r3Dc.openProgram(p), r3Dc.getLastMessage());
@@ -1975,13 +1994,34 @@ public class VerifyDartTaskFlow extends GhidraScript {
         log.toString());
     require(!hasRef(0x5dc0, r4Target.getEntryPoint(), RefType.CALL_OVERRIDE_UNCONDITIONAL),
         "Round 4: stale plugin-owned CALL_OVERRIDE_UNCONDITIONAL must be revoked when evidence disappears");
-    // Non-owned ANALYSIS CALL_OVERRIDE_UNCONDITIONAL must NOT be deleted when evidence is absent!
+    // Non-owned ANALYSIS CALL_OVERRIDE_UNCONDITIONAL must NOT be hijacked when evidence is
+    // present, nor deleted when evidence later disappears!
     p.getReferenceManager().addMemoryReference(a(0x5dc0), r4Target.getEntryPoint(),
         RefType.CALL_OVERRIDE_UNCONDITIONAL, SourceType.ANALYSIS, -1);
+    // Restore PP evidence while the non-owned override already exists:
+    facts.add(r4CodeSlot, "{\"kind\":\"TAGGED\",\"patchable\":false,\"poolRef\":1,\"index\":10,\"refId\":195}");
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, new AddressSet(r4Caller.getEntryPoint()), monitor, log),
+        log.toString());
+    // Now remove PP evidence again: the pre-existing non-owned override MUST survive!
+    facts.add(r4CodeSlot, "{\"kind\":\"TAGGED\",\"patchable\":true,\"poolRef\":1,\"index\":10,\"refId\":195}");
     require(new ghidart.analysis.DartAbiAnalyzer().added(p, new AddressSet(r4Caller.getEntryPoint()), monitor, log),
         log.toString());
     require(hasRef(0x5dc0, r4Target.getEntryPoint(), RefType.CALL_OVERRIDE_UNCONDITIONAL),
-        "Round 4: non-owned ANALYSIS CALL_OVERRIDE_UNCONDITIONAL must be preserved");
+        "Round 4: pre-existing non-owned ANALYSIS CALL_OVERRIDE_UNCONDITIONAL must never be hijacked or revoked");
+    // Multi-instruction (>5 intervening instructions) PP Code +7 indirect call must also be
+    // proved and retained by the unified forward P-code evaluator!
+    var r4LongCaller = fn(0x5e30, "r4_long_code_caller",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldr x1,[x27,#0x50]",
+        "mov x2,#1", "mov x3,#2", "mov x4,#3", "mov x5,#4", "mov x6,#5", "mov x7,#6",
+        "ldur x9,[x1,#7]", "blr x9",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    facts.add(r4CodeSlot, "{\"kind\":\"TAGGED\",\"patchable\":false,\"poolRef\":1,\"index\":10,\"refId\":195}");
+    DartObjectGraph.link(p, a(0x5e38), r4CodeSlot, RefType.READ);
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, new AddressSet(r4LongCaller.getEntryPoint()), monitor, log),
+        log.toString());
+    require(hasRef(0x5e58, r4Target.getEntryPoint(), RefType.CALL_OVERRIDE_UNCONDITIONAL),
+        "Round 4: multi-instruction (>5 steps) PP Code +7 indirect call must be proved by unified forward evaluator");
     // User-edited PRE comment starting with "SwitchableCall: " must be preserved on re-analysis!
     p.getListing().setComment(a(0x5dc0), ghidra.program.model.listing.CommentType.PRE,
         "SwitchableCall: dyn:foo // user note");

@@ -184,26 +184,61 @@ public final class DartPoolReferences {
 
   private static final String CODE_CALL_OVERRIDES = "ghidart.codeCallOverrides.v1";
 
+  /** On-demand PP reference linking for a single function (e.g. newly decoded
+   * switch-table case blocks in an already-imported database), using the
+   * persisted {@code DartSlots_PP} overlay without re-parsing the snapshot.
+   */
+  static int linkFunctionPoolAccesses(Program program,
+      ghidra.program.model.listing.Function function, TaskMonitor monitor)
+      throws CancelledException {
+    var ppBlock = program.getMemory().getBlock("DartSlots_PP");
+    if (ppBlock == null || function == null) return 0;
+    var ranges = new java.util.ArrayList<Range>();
+    for (var r : function.getBody().getAddressRanges()) {
+      ranges.add(new Range(r.getMinAddress(), r.getMaxAddress()));
+    }
+    if (ranges.isEmpty()) return 0;
+    Access access = (site, offset, type) -> {
+      if (offset < 0 || offset >= ppBlock.getSize()) return false;
+      Address model = ppBlock.getStart().add(offset);
+      Address slotRecord = ghidart.snapshot.DartObjectGraph.slotPeer(program, model);
+      if (slotRecord == null) return false;
+      ghidart.snapshot.DartObjectGraph.link(program, site, slotRecord, type);
+      ghidart.listing.DartSlotViews.access(program, site, slotRecord, type);
+      ghidart.importer.B4aFacts.annotatePoolSlot(program, site, slotRecord, offset);
+      if (type == RefType.READ) {
+        var info = ghidart.snapshot.DartPoolValues.describeSlotRecord(program, slotRecord);
+        if (info != null && info.fileTarget() != null) {
+          program.getReferenceManager().addMemoryReference(site, info.fileTarget(),
+              RefType.DATA, SourceType.ANALYSIS, -1);
+        }
+      }
+      return true;
+    };
+    return scan(program, ranges, access, Map.of(), monitor);
+  }
+
   /** On-demand recovery of non-patchable PP Code.entry_point_ (+7) indirect
-   * calls for functions in already-imported databases that predate cross-scope
-   * VM Code override publishing. Preserves user and non-owned call references,
-   * and revokes stale plugin-owned overrides when evidence disappears.
+   * calls using the exact same forward straight-line P-code evaluator as
+   * {@link #scan}, so creation and revocation always share identical evidence.
+   * Preserves user and non-owned call references, and revokes stale
+   * plugin-owned overrides only when forward evidence is absent.
    */
   static int recoverIndirectCodeCalls(Program program,
       List<ghidra.program.model.listing.Function> callers, TaskMonitor monitor)
       throws CancelledException {
     var facts = program.getUsrPropertyManager().getStringPropertyMap(ghidart.snapshot.DartObjectGraph.FACTS);
     var listing = program.getListing();
-    var targetArch = ghidart.target.DartTarget.of(program);
     int added = 0;
     for (var caller : callers) {
       monitor.checkCancelled();
       if (caller == null || caller.isExternal() || caller.isThunk()) continue;
+      var proved = facts == null ? Map.<Address, Address>of()
+          : resolveCodeCallTargetsInFunction(program, facts, caller, monitor);
       for (var ins : listing.getInstructions(caller.getBody(), true)) {
         monitor.checkCancelled();
         if (!ins.getFlowType().isCall() || !ins.getFlowType().isComputed()) continue;
-        Address target = facts == null ? null
-            : resolveIndirectCodeCall(program, facts, caller, ins, targetArch);
+        Address target = proved.get(ins.getAddress());
         if (target != null) {
           if (installCodeCallOverride(program, ins.getAddress(), target)) added++;
         } else {
@@ -214,33 +249,77 @@ public final class DartPoolReferences {
     return added;
   }
 
-  private static Address resolveIndirectCodeCall(Program program,
+  /** Forward straight-line P-code evaluation over a single function's body,
+   * matching {@link #scan}'s exact basic-block and {@code CODE_OBJECT -> +7 ->
+   * CODE_ENTRY -> CALLIND} semantics using persisted {@code DartObjectGraph}
+   * PP read edges.
+   */
+  private static Map<Address, Address> resolveCodeCallTargetsInFunction(Program program,
       ghidra.program.model.util.StringPropertyMap facts,
-      ghidra.program.model.listing.Function caller,
-      ghidra.program.model.listing.Instruction call,
-      ghidart.target.DartTarget arch) {
-    var entryLoad = findPlus7EntryLoad(program, caller, call, arch);
-    if (entryLoad == null) return null;
-    var codeReg = entryLoad.baseReg();
-    var cursor = entryLoad.before();
-    if (codeReg == null || cursor == null) return null;
-    var refs = program.getReferenceManager();
-    // The pool load of `codeReg` is either immediately preceding or at most
-    // 4 straight-line instructions back (e.g. intervening cache/type setup).
-    Address nextExpected = entryLoad.loadSite();
-    for (int step = 0; step < 5 && cursor != null
-        && nextExpected.equals(cursor.getFallThrough())
-        && caller.getBody().contains(cursor.getAddress())
-        && !hasBranchEntry(refs, nextExpected); step++) {
-      if (definesRegister(cursor, codeReg)) {
-        return stableCodeFromPoolLoad(program, facts, cursor.getAddress());
-      }
-      if (cursor.getFlowType().isCall() || cursor.getFlowType().isJump()
-          || cursor.getFlowType().isTerminal()) return null;
-      nextExpected = cursor.getAddress();
-      cursor = cursor.getPrevious();
+      ghidra.program.model.listing.Function caller, TaskMonitor monitor)
+      throws CancelledException {
+    var resolved = new HashMap<Address, Address>();
+    var ranges = new java.util.ArrayList<Range>();
+    for (var r : caller.getBody().getAddressRanges()) {
+      ranges.add(new Range(r.getMinAddress(), r.getMaxAddress()));
     }
-    return null;
+    if (ranges.isEmpty()) return resolved;
+    AddressSet incomingFlow = incomingFlow(program, ranges, monitor);
+    for (var range : ranges) {
+      var values = new HashMap<Key, Value>();
+      Address previous = null;
+      for (var it = program.getListing().getInstructions(range.start(), true); it.hasNext();) {
+        var instruction = it.next();
+        if (instruction.getAddress().compareTo(range.end()) > 0) break;
+        monitor.checkCancelled();
+        if (!instruction.getAddress().equals(previous)
+            || incomingFlow.contains(instruction.getAddress())) {
+          values.clear();
+        }
+        values.keySet().removeIf(k -> k.address().isUniqueAddress());
+        Address poolCodeTarget = stableCodeFromPoolLoad(program, facts, instruction.getAddress());
+        for (var op : instruction.getPcode()) {
+          if (DartPcodeInjectLibrary.isPoolIdentity(program, op)) continue;
+          int opcode = op.getOpcode();
+          Value result = null;
+          if (opcode == PcodeOp.LOAD) {
+            int width = op.getOutput().getSize();
+            var address = read(values, op.getInput(1));
+            if (width == 8 && poolCodeTarget != null) {
+              result = Value.codeObject(poolCodeTarget, 0);
+            } else if (width == 8 && address != null
+                && address.kind() == ValueKind.CODE_OBJECT && address.offset() == 7) {
+              result = Value.codeEntry(address.target());
+            }
+          } else if (opcode == PcodeOp.CALLIND
+              && instruction.getFlowType().isCall() && instruction.getFlowType().isComputed()) {
+            var callee = read(values, op.getInput(0));
+            if (callee != null && callee.kind() == ValueKind.CODE_ENTRY && callee.target() != null) {
+              resolved.put(instruction.getAddress(), callee.target());
+            }
+          } else {
+            result = evaluate(values, op);
+          }
+          var output = op.getOutput();
+          if (output != null) {
+            Key key = key(output);
+            values.keySet().removeIf(k -> overlap(k, key));
+            if (result != null && output.getSize() < 8) {
+              result = result.kind() != ValueKind.CONSTANT ? null : Value.constant(
+                  result.offset() & ((1L << (output.getSize() * 8)) - 1));
+            }
+            if (result != null) values.put(key, result);
+          }
+          if (opcode == PcodeOp.CALL || opcode == PcodeOp.CALLIND
+              || opcode == PcodeOp.BRANCH || opcode == PcodeOp.CBRANCH
+              || opcode == PcodeOp.BRANCHIND || opcode == PcodeOp.RETURN) {
+            values.clear();
+          }
+        }
+        previous = instruction.getFallThrough();
+      }
+    }
+    return resolved;
   }
 
   private record Plus7EntryLoad(ghidra.program.model.lang.Register baseReg,
@@ -496,7 +575,7 @@ public final class DartPoolReferences {
       }
       if (existing.getReferenceType() == RefType.CALL_OVERRIDE_UNCONDITIONAL) {
         if (existing.getToAddress().equals(target)) {
-          if (ownedTarget == null) recordCodeCallOverride(program, site, target);
+          // Never claim ownership of a pre-existing override created by another analyzer.
           return false;
         }
         // Only replace a CALL_OVERRIDE_UNCONDITIONAL that ghidart itself owns.

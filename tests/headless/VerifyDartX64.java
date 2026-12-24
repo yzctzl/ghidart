@@ -1331,8 +1331,11 @@ public class VerifyDartX64 extends GhidraScript {
     p.getMemory().setBytes(toAddr(0x2f38), java.util.HexFormat.of().parseHex("b820000000c3"));
     p.getMemory().setBytes(toAddr(0x2f40), java.util.HexFormat.of().parseHex("b830000000c3"));
     String oldCids = p.getOptions("ghidart.L2").getString("ghidart.L2.isolate.cids", "{}");
+    String tdCids = "\"typedData\":69,\"typedDataInt8ArrayCid\":112,\"typedDataCidStride\":4,\"byteDataViewCid\":168";
     p.getOptions("ghidart.L2").setString("ghidart.L2.isolate.cids",
-        oldCids.endsWith("}") ? oldCids.substring(0, oldCids.length() - 1) + ",\"typedData\":132}" : "{\"typedData\":132}");
+        oldCids.endsWith("}") && oldCids.length() > 2
+            ? oldCids.substring(0, oldCids.length() - 1) + "," + tdCids + "}"
+            : "{" + tdCids + "}");
     Address tdRec = root.add(190 * 8L);
     Address tdSlot = root.add(191 * 8L);
     facts.add(tdRec, "{\"serialized\":{\"refId\":190,\"cid\":132,\"references\":[],"

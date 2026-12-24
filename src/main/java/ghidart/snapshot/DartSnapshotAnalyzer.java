@@ -1217,8 +1217,8 @@ public final class DartSnapshotAnalyzer {
     CLASS_TYPES("classTypes", 7, "class types"),
     FUNCTION_CODES("functionCodes", 1, "Function/Code relationships"),
     SLOT_VIEWS("slotViews", 6, "PP views"),
-    THREAD_REFERENCES("threadReferences", 11, "THR references"),
-    POOL_REFERENCES("poolReferences", 8, "PP references"),
+    THREAD_REFERENCES("threadReferences", 12, "THR references"),
+    POOL_REFERENCES("poolReferences", 9, "PP references"),
     EXCEPTION_HANDLERS("exceptionHandlers", 1, "exception handlers");
 
     final String suffix;

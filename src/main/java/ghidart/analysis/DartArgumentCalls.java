@@ -2,6 +2,8 @@ package ghidart.analysis;
 
 import ghidart.snapshot.DartArguments;
 import ghidart.snapshot.DartObjectFacts;
+import ghidart.snapshot.DartObjectGraph;
+import ghidart.snapshot.DartPoolValues;
 import ghidart.target.DartTarget;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.program.model.address.AddressSetView;
@@ -55,7 +57,9 @@ final class DartArgumentCalls {
       var load = previous(caller, call);
       if (load == null) return null;
       var closure = closure(caller, call, load);
-      return closure != null ? closure : stackDispatch(caller, call, load);
+      if (closure != null) return closure;
+      var switchable = switchableCall(caller, call, load);
+      return switchable != null ? switchable : stackDispatch(caller, call, load);
     }
     if (call.getFlows().length != 1) return null;
     var target = program.getFunctionManager().getFunctionAt(call.getFlows()[0]);
@@ -264,6 +268,137 @@ final class DartArgumentCalls {
     if (desc == null || desc.stackReceiverSlot() < 0) return null;
     if (!stores(caller, load, desc.stack().size(), null, base, desc.stackReceiverSlot())) return null;
     return stackLayout(desc, "closure");
+  }
+
+  // EmitSwitchableCall (il_arm64.cc, il_x64.cc): adjacent patchable PP pair
+  // [targetCode, UnlinkedCall] loaded into (LR, x5) on ARM64 or (RCX, RBX) on
+  // x64, preceded by reloading the receiver from [SP + receiverSlot*8] into
+  // x0/RDX (and clearing ARGS on ARM64). The UnlinkedCall's ArgumentsDescriptor
+  // gives the exact all-stack outgoing layout and selector name.
+  private Layout switchableCall(Function caller, Instruction call, Instruction load) {
+    if (program.getCompilerSpec().getCallingConvention("__dart_stack_args") == null) return null;
+    boolean arm = DartTarget.of(program) == DartTarget.ARM64;
+    var targetReg = call.getRegister(0);
+    var icReg = program.getRegister(arm ? "x5" : "RBX");
+    var recvReg = program.getRegister(arm ? "x0" : "RDX");
+    if (targetReg == null || icReg == null || recvReg == null
+        || targetReg.equals(icReg)) return null;
+
+    DartPoolValues.SlotInfo targetSlot = null;
+    DartPoolValues.SlotInfo unlinkedSlot = null;
+    Instruction earliestLoad = load;
+
+    if (arm && "ldp".equals(load.getMnemonicString())
+        && targetReg.equals(load.getRegister(0)) && icReg.equals(load.getRegister(1))) {
+      for (var edge : DartObjectGraph.from(program, load.getAddress())) {
+        if (edge.getReferenceType() != ghidra.program.model.symbol.RefType.READ) continue;
+        var slot = DartPoolValues.describeSlotRecord(facts, edge.getToAddress());
+        if (slot == null) continue;
+        if (slot.kind() == DartPoolValues.Kind.UNLINKED_CALL) {
+          if (unlinkedSlot != null) return null;
+          unlinkedSlot = slot;
+        } else {
+          if (targetSlot != null) return null;
+          targetSlot = slot;
+        }
+      }
+    } else {
+      // Paired single loads (standard x64 MOV RCX,[PP+k]; MOV RBX,[PP+k+8],
+      // or older ARM64 ldr LR,[PP+k]; ldr x5,[PP+k+8]).
+      var prev = previous(caller, load);
+      if (prev == null) return null;
+      String loadMnem = arm ? "ldr" : "MOV";
+      if (!loadMnem.equals(load.getMnemonicString())
+          || !loadMnem.equals(prev.getMnemonicString())) return null;
+      Instruction targetIns = null, icIns = null;
+      if (icReg.equals(load.getRegister(0)) && targetReg.equals(prev.getRegister(0))) {
+        icIns = load;
+        targetIns = prev;
+      } else if (targetReg.equals(load.getRegister(0)) && icReg.equals(prev.getRegister(0))) {
+        targetIns = load;
+        icIns = prev;
+      } else {
+        return null;
+      }
+      unlinkedSlot = singleReadSlot(icIns);
+      targetSlot = singleReadSlot(targetIns);
+      earliestLoad = prev;
+    }
+
+    if (unlinkedSlot == null || targetSlot == null
+        || unlinkedSlot.kind() != DartPoolValues.Kind.UNLINKED_CALL
+        || !targetSlot.patchable()
+        || targetSlot.ppOffset() + 8 != unlinkedSlot.ppOffset()) return null;
+
+    var targetObj = facts.resolve(unlinkedSlot.targetRecord());
+    if (targetObj == null || targetObj.json() == null) return null;
+    var json = targetObj.json();
+    String selector = null;
+    ghidra.program.model.address.Address descAddr = null;
+    if (json.has("callSite") && json.get("callSite").isJsonObject()) {
+      var cs = json.getAsJsonObject("callSite");
+      if (!"UnlinkedCall".equals(DartObjectFacts.str(cs, "kind"))) return null;
+      selector = DartObjectFacts.str(cs, "selector");
+      String descStr = DartObjectFacts.str(cs, "descriptor");
+      if (descStr != null) descAddr = program.getAddressFactory().getAddress(descStr);
+    }
+    if (descAddr == null) {
+      var refs = DartObjectFacts.serializedRefs(json);
+      if (refs != null && refs.size() >= 2) {
+        descAddr = facts.refAddress(targetObj.address(), refs.get(1).getAsInt());
+      }
+    }
+    var desc = DartArguments.readDescriptor(facts, descAddr);
+    if (desc == null || desc.registers() != 0
+        || desc.stackReceiverSlot() < 0 || desc.stack().isEmpty()) return null;
+
+    long expectedRecvOffset = desc.stackReceiverSlot() * 8L;
+    var recvLoad = findStackLoad(caller, earliestLoad, recvReg, expectedRecvOffset);
+    if (recvLoad == null) return null;
+    if (!stores(caller, recvLoad, desc.stack().size(), null, null, -1)) return null;
+
+    var names = new ArrayList<>(desc.stack());
+    names.set(desc.stackReceiverSlot(), "receiver");
+    String comment = selector != null && !selector.isBlank()
+        ? "SwitchableCall: " + selector : null;
+    return new Layout("__dart_stack_args", names, comment);
+  }
+
+  private DartPoolValues.SlotInfo singleReadSlot(Instruction ins) {
+    DartPoolValues.SlotInfo found = null;
+    for (var edge : DartObjectGraph.from(program, ins.getAddress())) {
+      if (edge.getReferenceType() != ghidra.program.model.symbol.RefType.READ) continue;
+      var slot = DartPoolValues.describeSlotRecord(facts, edge.getToAddress());
+      if (slot == null) continue;
+      if (found != null) return null;
+      found = slot;
+    }
+    return found;
+  }
+
+  private Instruction findStackLoad(Function caller, Instruction before, Register targetReg,
+      long expectedOffset) {
+    boolean arm = DartTarget.of(program) == DartTarget.ARM64;
+    var at = before;
+    for (int i = 0; i < 6; i++) {
+      at = previous(caller, at);
+      if (at == null) return null;
+      for (var out : at.getResultObjects()) {
+        if (out instanceof Register r && r.getBaseRegister().equals(sp)) return null;
+      }
+      if (targetReg.equals(at.getRegister(0))) {
+        String mnem = at.getMnemonicString();
+        if (arm ? (!"ldr".equals(mnem) && !"ldur".equals(mnem)) : !"MOV".equals(mnem)) return null;
+        Long off = spStoreOffset(at, 1);
+        return off != null && off == expectedOffset ? at : null;
+      }
+      for (var out : at.getResultObjects()) {
+        if (out instanceof Register r && r.getBaseRegister().equals(targetReg.getBaseRegister())) {
+          return null;
+        }
+      }
+    }
+    return null;
   }
 
   private static Layout stackLayout(DartArguments desc, String receiver) {
@@ -662,7 +797,9 @@ final class DartArgumentCalls {
     return parts.length == 1 && parts[0] instanceof Scalar scalar && scalar.getUnsignedValue() == value;
   }
 
-  private record Layout(String name, List<String> parameters) implements DartThreadCalls.Contract {
+  private record Layout(String name, List<String> parameters, String comment)
+      implements DartThreadCalls.Contract {
+    Layout(String name, List<String> parameters) { this(name, parameters, null); }
     public boolean noReturn() { return false; }
     public String prototype(Program program) { return null; }
     public ghidra.program.model.data.DataType returnType() { return Undefined8DataType.dataType; }
@@ -834,7 +971,8 @@ final class DartArgumentCalls {
     boolean sawHeader = anchor == null;
     SlotOrigin receiverOrigin = null;
     Register pendingOriginReg = null;
-    for (int i = 0; i < BLOCK_LIMIT; i++) {
+    int limit = Math.max(BLOCK_LIMIT, words * 4);
+    for (int i = 0; i < limit; i++) {
       at = previousStep(caller, at, dispatch);
       if (at == null) return false;
       boolean readsHeader = anchor != null && at.getAddress().equals(anchor.getAddress());

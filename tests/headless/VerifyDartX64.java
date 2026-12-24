@@ -906,6 +906,45 @@ public class VerifyDartX64 extends GhidraScript {
     require(subVoid.getReturn().getVariableStorage().isUnassignedStorage(),
         "x64 GDT ancestor void override must stay void: "
             + subVoid.getPrototypeString(false, true));
+
+    // --- RC-9: x64 SwitchableCall / UnlinkedCall (generic dyn:cast + negative mismatch) ---
+    facts.add(root.add(90 * 8), "{\"integer\":1}");
+    facts.add(root.add(91 * 8),
+        "{\"serialized\":{\"refId\":91,\"cid\":91,\"references\":[40,42,90,90,90,40]}}");
+    facts.add(root.add(92 * 8),
+        "{\"callSite\":{\"kind\":\"UnlinkedCall\",\"selector\":\"dyn:cast\",\"descriptor\":\""
+            + root.add(91 * 8) + "\"}}");
+    facts.add(root.add(93 * 8),
+        "{\"kind\":\"EMPTY\",\"index\":8,\"bits\":97,\"stableTaggedBits\":17,\"patchable\":true,\"poolRef\":42}");
+    facts.add(root.add(94 * 8),
+        "{\"kind\":\"TAGGED\",\"index\":9,\"bits\":1,\"stableTaggedBits\":17,\"patchable\":true,\"poolRef\":42}");
+    DartObjectGraph.link(p, root.add(94 * 8), root.add(92 * 8), RefType.DATA);
+
+    var swOk = synthetic(0x2a20, "x64_rc9_sw_ok",
+        "554889e54883ec10488974240848893c24488b1424498b4f47498b5f4fffd14889ec5dc3");
+    var swBad = synthetic(0x2a60, "x64_rc9_sw_bad_off",
+        "554889e54883ec10488974240848893c24488b542408498b4f47498b5f4fffd14889ec5dc3");
+    DartObjectGraph.link(p, toAddr(0x2a35), root.add(93 * 8), RefType.READ);
+    DartObjectGraph.link(p, toAddr(0x2a39), root.add(94 * 8), RefType.READ);
+    DartObjectGraph.link(p, toAddr(0x2a76), root.add(93 * 8), RefType.READ);
+    DartObjectGraph.link(p, toAddr(0x2a7a), root.add(94 * 8), RefType.READ);
+
+    var swEntries = new AddressSet();
+    swEntries.add(swOk.getEntryPoint());
+    swEntries.add(swBad.getEntryPoint());
+    require(new DartAbiAnalyzer().added(p, swEntries, monitor, log), log.toString());
+
+    var swSig = overrideSignature(0x2a3d);
+    require(swSig != null && "__dart_stack_args".equals(swSig.getCallingConventionName())
+        && swSig.getArguments().length == 2
+        && "receiver".equals(swSig.getArguments()[0].getName())
+        && "typeArguments".equals(swSig.getArguments()[1].getName()),
+        "x64 SwitchableCall must recover __dart_stack_args(receiver, typeArguments): " + swSig);
+    require("SwitchableCall: dyn:cast".equals(
+        p.getListing().getComment(ghidra.program.model.listing.CommentType.PRE, toAddr(0x2a3d))),
+        "x64 SwitchableCall must attach selector PRE comment");
+    require(overrideSignature(0x2a7e) == null,
+        "x64 SwitchableCall with wrong receiver stack offset must NOT match");
   }
 
   private void namespaceMigration() throws Exception {

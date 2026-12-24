@@ -99,7 +99,6 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
       var owner = program.getFunctionManager().getFunctionContaining(call.getAddress());
       contract = owner == null ? null : suspendReturn(program, owner);
       if (contract == null) contract = DartLeafCalls.recognize(program, caller, call);
-      if (contract == null) contract = unlinkedIndex(program, caller, call);
     }
     return contract;
   }
@@ -141,7 +140,6 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
     public List<String> parameters() {
       return switch (name) {
         case "__dart_call_suspend_return" -> List.of("suspend_state", "completion_value");
-        case "__dart_call_index" -> List.of("receiver", "index");
         default -> inputs;
       };
     }
@@ -298,50 +296,6 @@ public final class DartArm64Helpers implements DartThreadCalls.Helpers {
     if (!DartRuntimeCalls.copy(program, body.get(8), "x15", "x29")
         || !stackSave(program, body.get(9), frame, false) || !returnsToLr(program, body.get(10))) return null;
     return new Managed("__dart_call_suspend_return", List.of("8", "0"));
-  }
-
-  /** UnlinkedCall's [] selector proves two stack arguments (receiver, index).
-   * The paired PP load and receiver reload prove the physical dispatch ABI;
-   * nearby strings and logical method counts never establish it.
-   */
-  private static Contract unlinkedIndex(Program program, Function caller, Instruction call) {
-    var pair = program.getListing().getInstructionBefore(call.getAddress());
-    if (!mnemonic(pair, "ldp") || !pair.getMaxAddress().add(1).equals(call.getAddress())) return null;
-    var target = call.getRegister(0);
-    if (target == null || !target.equals(pair.getRegister(0))
-        || !registerOperand(pair, 1, program, "x5")) return null;
-    var block = DartRuntimeCalls.blockBefore(program, caller.getBody(), call);
-    boolean receiver = false, descriptor = false;
-    for (int i = block.size() - 1; i >= 0; i--) {
-      var instruction = block.get(i);
-      if (!receiver && writesRegister(instruction, program.getRegister("x0"))) {
-        if (!mnemonic(instruction, "ldr") || !registerOperand(instruction, 0, program, "x0")
-            || !program.getRegister("VMSP").equals(memoryBase(instruction, 1))
-            || !Long.valueOf(8).equals(displacement(instruction, 1))) return null;
-        receiver = true;
-      }
-      if (!descriptor && writesRegister(instruction, program.getRegister("ARGS"))) {
-        if (!zero(program, instruction, "x4")) return null;
-        descriptor = true;
-      }
-      if (receiver && descriptor) break;
-    }
-    if (!receiver || !descriptor) return null;
-    var facts = program.getUsrPropertyManager().getStringPropertyMap(ghidart.snapshot.DartObjectGraph.FACTS);
-    if (facts == null) return null;
-    for (var edge : ghidart.snapshot.DartObjectGraph.from(program, pair.getAddress())) {
-      if (edge.getReferenceType() != ghidra.program.model.symbol.RefType.READ) continue;
-      for (var value : ghidart.snapshot.DartObjectGraph.from(program, edge.getToAddress())) {
-        String raw = facts.getString(value.getToAddress());
-        if (raw == null || !raw.contains("\"callSite\"")) continue;
-        var info = com.google.gson.JsonParser.parseString(raw).getAsJsonObject().getAsJsonObject("callSite");
-        if (!"UnlinkedCall".equals(info.get("kind").getAsString())) continue;
-        if (java.util.Set.of("[]", "dyn:[]").contains(info.get("selector").getAsString())) {
-          return new Managed("__dart_call_index", List.of("8", "0"));
-        }
-      }
-    }
-    return null;
   }
 
   private static Long targetSlot(Program program, Function function, Instruction call) {

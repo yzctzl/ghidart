@@ -16,17 +16,25 @@ public record DartArguments(int registers, List<String> stack, int stackReceiver
   public static DartArguments read(DartObjectFacts facts, Address load) {
     var slot = DartPoolValues.resolve(facts.program(), load);
     if (slot == null || !slot.stable()) return null;
-    var list = facts.resolve(slot.targetRecord());
-    if (list == null) return null;
-    if (slot.kind() == DartPoolValues.Kind.BASE_OBJECT) {
-      var json = list.json();
-      if (json == null || !json.has("cachedDescriptor")) return null;
+    if (slot.kind() != DartPoolValues.Kind.BASE_OBJECT
+        && slot.kind() != DartPoolValues.Kind.IMMUTABLE_LIST) return null;
+    return readDescriptor(facts, slot.targetRecord());
+  }
+
+  /** Decode an ArgumentsDescriptor directly from its L2 object record (either
+   * a cached BaseObject descriptor or an ImmutableArray descriptor). */
+  public static DartArguments readDescriptor(DartObjectFacts facts, Address record) {
+    if (facts == null || record == null) return null;
+    var list = facts.resolve(record);
+    if (list == null || list.json() == null) return null;
+    var json = list.json();
+    if (json.has("cachedDescriptor") && json.get("cachedDescriptor").isJsonObject()) {
       var descriptor = json.getAsJsonObject("cachedDescriptor");
       long count = descriptor.get("count").getAsLong();
       return decode(List.of(descriptor.get("types").getAsLong(), count, count, count));
     }
-    if (slot.kind() != DartPoolValues.Kind.IMMUTABLE_LIST) return null;
-    var refs = DartObjectFacts.serializedRefs(list.json());
+    if (!DartObjectFacts.matchesCid(list.cids(), "immutableArray", list.cid())) return null;
+    var refs = DartObjectFacts.serializedRefs(json);
     // Array type arguments precede the elements. Bound the descriptor to
     // the stack space representable by our managed compiler model.
     if (refs == null || refs.size() < HEADER + 2 || refs.size() > MAX_REFS) return null;

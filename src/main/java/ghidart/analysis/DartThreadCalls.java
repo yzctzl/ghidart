@@ -29,6 +29,7 @@ final class DartThreadCalls {
     String name();
     List<String> parameters();
     default List<DataType> parameterTypes() { return null; }
+    default String comment() { return null; }
     DataType returnType();
     boolean noReturn();
     String prototype(Program program);
@@ -118,6 +119,7 @@ final class DartThreadCalls {
                 .map(ghidra.program.model.data.ParameterDefinition::getName).toList())
             && contract.noReturn() == existing.hasNoReturn()
             && sameTypes(existing, contract.returnType(), paramTypes)) {
+          applyPreComment(program, call.getAddress(), contract.comment());
           continue;
         }
         if (owned) {
@@ -156,6 +158,7 @@ final class DartThreadCalls {
           signature.setArguments(
               parameters.toArray(ghidra.program.model.data.ParameterDefinition[] ::new));
           install(program, caller, call.getAddress(), signature);
+          applyPreComment(program, call.getAddress(), contract.comment());
           recovered++;
         } catch (ghidra.util.exception.InvalidInputException | ghidra.framework.store.LockException
             | org.xml.sax.SAXException | ghidra.xml.XmlParseException e) {
@@ -337,9 +340,24 @@ final class DartThreadCalls {
     }
   }
 
+  private static void applyPreComment(Program program, Address site, String comment) {
+    if (comment == null) return;
+    var listing = program.getListing();
+    String existing = listing.getComment(ghidra.program.model.listing.CommentType.PRE, site);
+    if (existing == null || existing.startsWith("SwitchableCall: ")) {
+      if (!comment.equals(existing)) {
+        listing.setComment(site, ghidra.program.model.listing.CommentType.PRE, comment);
+      }
+    }
+  }
+
   /** Remove only our unchanged call-site fact, never a user-edited prototype. */
   private static void clearContract(Program program, Function caller, Address address,
       ghidra.program.model.util.StringPropertyMap generated) {
+    var existing = program.getListing().getComment(ghidra.program.model.listing.CommentType.PRE, address);
+    if (existing != null && existing.startsWith("SwitchableCall: ")) {
+      program.getListing().setComment(address, ghidra.program.model.listing.CommentType.PRE, null);
+    }
     var symbol = DartRuntimeCalls.overrideSymbol(program, caller, address);
     if (symbol != null) {
       symbol.delete();

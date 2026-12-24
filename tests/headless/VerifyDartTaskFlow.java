@@ -1301,6 +1301,60 @@ public class VerifyDartTaskFlow extends GhidraScript {
         "ARM64 GDT sibling word override must recover x0 word: "
             + subSib.getPrototypeString(false, true));
     require(superWord != null && superDbl != null && superVoid != null && sibWord != null, "used");
+
+    // --- RC-9: SwitchableCall / UnlinkedCall (generic dyn:cast + negative mismatch) ---
+    // Descriptor [types=2, count=1, size=1, pos=1] -> stack=["receiver","typeArguments"], recvSlot=0
+    facts.add(root.add(90 * 8), "{\"integer\":1}");
+    facts.add(root.add(91 * 8),
+        "{\"serialized\":{\"refId\":91,\"cid\":91,\"references\":[40,42,90,90,90,40]}}");
+    facts.add(root.add(92 * 8),
+        "{\"callSite\":{\"kind\":\"UnlinkedCall\",\"selector\":\"dyn:cast\",\"descriptor\":\""
+            + root.add(91 * 8) + "\"}}");
+    facts.add(root.add(93 * 8),
+        "{\"kind\":\"EMPTY\",\"index\":8,\"bits\":97,\"stableTaggedBits\":17,\"patchable\":true,\"poolRef\":42}");
+    facts.add(root.add(94 * 8),
+        "{\"kind\":\"TAGGED\",\"index\":9,\"bits\":1,\"stableTaggedBits\":17,\"patchable\":true,\"poolRef\":42}");
+    DartObjectGraph.link(p, root.add(94 * 8), root.add(92 * 8), RefType.DATA);
+
+    // Positive: stp x1,x2,[VMSP]; mov ARGS,#0; ldr x0,[VMSP]; ldp LR,x5,[x27,#0x40]; blr LR
+    var swOk = fn(0x5360, "rc9_switchable_ok",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "sub x15,x15,#0x10",
+        "stp x1,x2,[x15]", "mov x4,#0", "ldr x0,[x15]",
+        "ldp x30,x5,[x27,#0x40]", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // Negative: wrong receiver reload offset ([VMSP,#8] instead of [VMSP,#0]).
+    var swBad = fn(0x53a0, "rc9_switchable_bad_off",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15", "sub x15,x15,#0x10",
+        "stp x1,x2,[x15]", "mov x4,#0", "ldr x0,[x15,#8]",
+        "ldp x30,x5,[x27,#0x40]", "blr x30",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    DartObjectGraph.link(p, a(0x5378), root.add(93 * 8), RefType.READ);
+    DartObjectGraph.link(p, a(0x5378), root.add(94 * 8), RefType.READ);
+    DartObjectGraph.link(p, a(0x53b8), root.add(93 * 8), RefType.READ);
+    DartObjectGraph.link(p, a(0x53b8), root.add(94 * 8), RefType.READ);
+
+    var swEntries = new AddressSet();
+    swEntries.add(swOk.getEntryPoint());
+    swEntries.add(swBad.getEntryPoint());
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, swEntries, monitor, log), log.toString());
+
+    var swSig = readOverride(a(0x537c));
+    require(swSig != null && "__dart_stack_args".equals(swSig.getCallingConventionName())
+        && swSig.getArguments().length == 2
+        && "receiver".equals(swSig.getArguments()[0].getName())
+        && "typeArguments".equals(swSig.getArguments()[1].getName()),
+        "ARM64 SwitchableCall must recover __dart_stack_args(receiver, typeArguments): " + swSig);
+    require("SwitchableCall: dyn:cast".equals(
+        p.getListing().getComment(ghidra.program.model.listing.CommentType.PRE, a(0x537c))),
+        "ARM64 SwitchableCall must attach selector PRE comment");
+    require(readOverride(a(0x53bc)) == null,
+        "ARM64 SwitchableCall with wrong receiver stack offset must NOT match");
+    // Preserve custom user PRE comment on reanalysis.
+    p.getListing().setComment(a(0x537c), ghidra.program.model.listing.CommentType.PRE, "user note");
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, swEntries, monitor, log), log.toString());
+    require("user note".equals(
+        p.getListing().getComment(ghidra.program.model.listing.CommentType.PRE, a(0x537c))),
+        "SwitchableCall reanalysis must preserve user PRE comment");
   }
 
   private ghidra.program.model.listing.FunctionSignature readOverride(Address site) {

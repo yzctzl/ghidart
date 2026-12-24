@@ -609,6 +609,172 @@ final class DartObjectUses {
     return DartSsaValues.isHeapBase(program, op);
   }
 
+  /**
+   * Proved upper-bound Dart classes for {@code node} (for GDT selector
+   * narrowing). Includes interface/declared types that cannot be used for raw
+   * struct field layout, while remaining sound under {@code extends} +
+   * {@code implements}.
+   */
+  Set<Address> upperBoundClasses(Varnode node, HighFunction high, Values cache,
+      TaskMonitor monitor) throws CancelledException {
+    return upperBoundClasses(node, high, cache, 0, monitor);
+  }
+
+  private Set<Address> upperBoundClasses(Varnode node, HighFunction high, Values cache,
+      int depth, TaskMonitor monitor) throws CancelledException {
+    monitor.checkCancelled();
+    if (node == null || depth >= 16 || (node.getSize() != 8 && node.getSize() != 4)) return Set.of();
+    var obj = value(node, high, cache, 0, monitor);
+    if (obj != null && obj != CYCLE && !obj.compressed && obj.displacement == 1
+        && !obj.candidates.isEmpty()) {
+      return obj.candidates;
+    }
+    if (node.isInput()) {
+      Address paramCls = declaredParamClassForInput(high.getFunction(), node, false);
+      return paramCls == null ? Set.of() : Set.of(paramCls);
+    }
+    var op = node.getDef();
+    if (op == null) return Set.of();
+    return switch (op.getOpcode()) {
+      case PcodeOp.COPY, PcodeOp.CAST, PcodeOp.INT_ZEXT ->
+          upperBoundClasses(op.getInput(0), high, cache, depth + 1, monitor);
+      case PcodeOp.LOAD -> {
+        var stored = cache.loads.storedValue(op);
+        if (stored != null) {
+          yield upperBoundClasses(stored.getInput(2), high, cache, depth + 1, monitor);
+        }
+        var base = value(op.getInput(1), high, cache, 0, monitor);
+        if (base != null && base != CYCLE && !base.compressed && !base.candidates.isEmpty()) {
+          Address fieldCls = index.fieldDeclaredClass(base.candidates, base.displacement, node.getSize());
+          if (fieldCls != null) yield Set.of(fieldCls);
+        }
+        yield Set.of();
+      }
+      case PcodeOp.CALL -> {
+        if (node.getSize() != 8) yield Set.of();
+        if (DartThreadCalls.blocksResult(program, high.getFunction(), op.getSeqnum().getTarget())) {
+          yield Set.of();
+        }
+        Address target = op.getInput(0).getAddress();
+        var callee = program.getFunctionManager().getFunctionAt(target);
+        if (callee == null || !wordResult.equals(callee.getReturn().getVariableStorage())) {
+          yield Set.of();
+        }
+        Address lateField = lateFieldRecord(op, high);
+        if (lateField != null) {
+          Address fieldCls = index.fieldDeclaredClass(lateField);
+          if (fieldCls != null) yield Set.of(fieldCls);
+        }
+        Address retCls = index.declaredReturnClass(target);
+        yield retCls == null ? Set.of() : Set.of(retCls);
+      }
+      case PcodeOp.INDIRECT -> {
+        if (node.getAddress().isStackAddress() && node.getOffset() < 0
+            && op.getInput(1).isConstant()) {
+          var effect = high.getOpRef((int) op.getInput(1).getOffset());
+          boolean preserves = effect != null
+              && (effect.getOpcode() == PcodeOp.CALL || effect.getOpcode() == PcodeOp.CALLIND)
+              && (DartThreadCalls.preservesSpilledObjectType(
+                      program, high.getFunction(), effect.getSeqnum().getTarget())
+                  || (effect.getOpcode() == PcodeOp.CALL
+                      && index.isAllocator(effect.getInput(0).getAddress())));
+          if (preserves) {
+            yield upperBoundClasses(op.getInput(0), high, cache, depth + 1, monitor);
+          }
+        }
+        yield Set.of();
+      }
+      case PcodeOp.MULTIEQUAL -> {
+        var union = new HashSet<Address>();
+        for (var input : op.getInputs()) {
+          var part = upperBoundClasses(input, high, cache, depth + 1, monitor);
+          if (part.isEmpty()) yield Set.of();
+          union.addAll(part);
+          if (union.size() > 4) yield Set.of();
+        }
+        yield Set.copyOf(union);
+      }
+      default -> Set.of();
+    };
+  }
+
+  /**
+   * Map a physical entry parameter input Varnode to its declared Dart parameter
+   * Class when the function's physical positional parameter list matches its
+   * L2 FunctionType fixed parameter count (no optional/named ambiguity).
+   */
+  private Address declaredParamClassForInput(Function function, Varnode node, boolean layoutOnly) {
+    if (function == null || node == null || !node.isInput() || node.getSize() != 8) return null;
+    var declared = layoutOnly ? index.declaredParamLayoutClasses(function.getEntryPoint())
+        : index.declaredParamClasses(function.getEntryPoint());
+    if (declared == null || declared.isEmpty()) return null;
+    if (function.getSignatureSource().isHigherPriorityThan(SourceType.ANALYSIS)) return null;
+    var cpuRegs = abi.cpuPositional();
+    int regCount = 0;
+    int stackCount = 0;
+    int matchedOrdinal = -1;
+    var argsReg = program.getRegister("ARGS");
+    for (var param : function.getParameters()) {
+      var vs = param.getVariableStorage().getVarnodes();
+      if (vs.length != 1 || vs[0].getSize() > 8) return null;
+      var vn = vs[0];
+      if (vn.isRegister() && argsReg != null && vn.getAddress().equals(argsReg.getAddress())) {
+        continue;
+      }
+      int posIndex;
+      if (vn.isRegister()) {
+        var reg = program.getRegister(vn.getAddress(), 8);
+        if (reg == null) return null;
+        int regIdx = cpuRegs.indexOf(reg.getName());
+        if (regIdx < 0) return null;
+        posIndex = regIdx;
+        regCount++;
+      } else if (vn.getAddress().isStackAddress() && vn.getOffset() >= abi.stackStart()
+          && (vn.getOffset() - abi.stackStart()) % 8 == 0) {
+        stackCount++;
+        // Stack-only arguments are pushed in logical order (highest slot = param 0).
+        int slotFromTop = (int) ((vn.getOffset() - abi.stackStart()) / 8);
+        posIndex = declared.size() - 1 - slotFromTop;
+      } else {
+        return null;
+      }
+      if (vn.getAddress().equals(node.getAddress()) && vn.getSize() == 8) {
+        matchedOrdinal = posIndex;
+      }
+    }
+    // Require exact arity match (either all-register or all-stack matching declared.size()).
+    if (regCount > 0 && stackCount > 0) return null;
+    int total = regCount + stackCount;
+    if (total != declared.size() || matchedOrdinal < 0 || matchedOrdinal >= declared.size()) {
+      return null;
+    }
+    return declared.get(matchedOrdinal);
+  }
+
+  private Address lateFieldRecord(PcodeOp call, HighFunction high) {
+    if (call == null || call.getOpcode() != PcodeOp.CALL) return null;
+    Address target = call.getInput(0).getAddress();
+    if (!index.isLateFieldInitStub(target)) return null;
+    for (int i = 1; i < call.getNumInputs(); i++) {
+      Varnode arg = call.getInput(i);
+      for (int step = 0; arg != null && step < 4; step++) {
+        var def = arg.getDef();
+        if (def == null) break;
+        if (def.getOpcode() == PcodeOp.COPY || def.getOpcode() == PcodeOp.CAST) {
+          arg = def.getInput(0);
+          continue;
+        }
+        if (def.getOpcode() == PcodeOp.CPOOLREF
+            || (def.getOpcode() == PcodeOp.LOAD && singleLoad(high, def))) {
+          Address field = index.fieldRecordAtSite(def.getSeqnum().getTarget());
+          if (field != null) return field;
+        }
+        break;
+      }
+    }
+    return null;
+  }
+
   private ObjectValue value(Varnode node, HighFunction high, Values cache,
       int depth, TaskMonitor monitor) throws CancelledException {
     monitor.checkCancelled();
@@ -628,6 +794,11 @@ final class DartObjectUses {
         var storage = receiverStorage(function, receiver);
         if (storage != null && node.getSize() == 8 && node.getAddress().equals(storage)) {
           result = new ObjectValue(receiver.owner(), null, false);
+        } else if (node.getSize() == 8) {
+          Address paramLayout = declaredParamClassForInput(function, node, true);
+          if (paramLayout != null) {
+            result = new ObjectValue(paramLayout, null, false);
+          }
         }
       } else {
         var op = node.getDef();
@@ -703,6 +874,15 @@ final class DartObjectUses {
                   result = value(op.getInput(parameter + 1), high, cache, depth + 1, monitor);
                 } else {
                   result = returnedObject(callee, op, high, cache, depth + 1, monitor);
+                }
+                if (result == null) {
+                  Address lateField = lateFieldRecord(op, high);
+                  Address retLayout = lateField != null
+                      ? index.fieldLayoutClass(lateField)
+                      : index.declaredReturnLayoutClass(target);
+                  if (retLayout != null) {
+                    result = new ObjectValue(retLayout, null, false);
+                  }
                 }
               }
             }

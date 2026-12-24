@@ -638,6 +638,45 @@ public final class DartObjectFacts {
     return found;
   }
 
+  /** Resolved AbstractType address for a FunctionType's return type, or {@code null}. */
+  public Address functionTypeResultTypeAddress(Address sigAddr) {
+    if (sigAddr == null) return null;
+    var resolved = resolve(sigAddr);
+    if (resolved == null || resolved.json() == null) return null;
+    int ref = functionTypeResultRef(resolved.address(), resolved.json());
+    if (ref <= 0) return null;
+    var target = resolve(refAddress(resolved.address(), ref));
+    return target == null ? null : target.address();
+  }
+
+  /**
+   * Ordered resolved AbstractType addresses for a FunctionType's parameter_types
+   * Array (excluding the Array's leading type_arguments slot), or empty if absent.
+   */
+  public List<Address> functionTypeParamTypeAddresses(Address sigAddr) {
+    if (sigAddr == null) return List.of();
+    var resolved = resolve(sigAddr);
+    if (resolved == null || resolved.json() == null) return List.of();
+    var refs = serializedRefs(resolved.json());
+    if (refs == null || refs.size() < 5) return List.of();
+    // Dart 2.12-3.0 puts parameter_types at references[3]; Dart 3.1+ at references[4].
+    var arr = resolve(refAddress(resolved.address(), refs.get(3).getAsInt()));
+    if (!isArrayObject(arr)) {
+      arr = resolve(refAddress(resolved.address(), refs.get(4).getAsInt()));
+      if (!isArrayObject(arr)) return List.of();
+    }
+    if (arr.json() == null || "empty_array".equals(baseRole(arr))) return List.of();
+    var elemRefs = serializedRefs(arr.json());
+    if (elemRefs == null || elemRefs.size() <= 1 || elemRefs.size() > 64) return List.of();
+    var out = new ArrayList<Address>(elemRefs.size() - 1);
+    for (int i = 1; i < elemRefs.size(); i++) {
+      int elemRef = elemRefs.get(i).getAsInt();
+      var elem = elemRef > 0 ? resolve(refAddress(arr.address(), elemRef)) : null;
+      out.add(elem == null ? null : elem.address());
+    }
+    return out;
+  }
+
   private int functionTypeResultRef(Address sigAddr, JsonObject sigObj) {
     if (sigObj.has("signature") && sigObj.get("signature").isJsonObject()) {
       var sig = sigObj.getAsJsonObject("signature");

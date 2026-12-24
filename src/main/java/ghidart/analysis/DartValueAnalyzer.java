@@ -298,7 +298,8 @@ public final class DartValueAnalyzer {
           monitor.checkCancelled();
           if (result.decompileCompleted() && result.getHighFunction() != null) {
             var values = new DartSsaValues(program, callee, monitor, tables::dispatchTarget);
-            var facts = collect(program, callee, result.getHighFunction(), monitor, values, null, tables);
+            var facts = collect(program, callee, result.getHighFunction(), monitor, values,
+                null, null, null, tables);
             calls = facts.calls();
             returns = facts.returns();
             recovered++;
@@ -415,7 +416,7 @@ public final class DartValueAnalyzer {
                 var postCache = objects.analyze(high, postSsa, dispatch, tables.classIdBits(), monitor);
                 postCache.dispatchResults.putAll(pass.objects().dispatchResults);
                 semantics = objects.collect(function, high, postCache, monitor);
-                facts = collect(program, function, high, monitor, postSsa, index, tables);
+                facts = collect(program, function, high, monitor, postSsa, index, objects, postCache, tables);
                 links += installed;
               } else {
                 writer.revokeOwnedLinks();
@@ -498,11 +499,13 @@ public final class DartValueAnalyzer {
     var function = high.getFunction();
     var values = new DartSsaValues(program, function, monitor, tables::dispatchTarget);
     var cache = objects.analyze(high, values, dispatch, tables.classIdBits(), monitor);
-    return new Pass(values, cache, collect(program, function, high, monitor, values, index, tables));
+    return new Pass(values, cache,
+        collect(program, function, high, monitor, values, index, objects, cache, tables));
   }
 
   private static Facts collect(Program program, Function function, HighFunction high,
       TaskMonitor monitor, DartSsaValues values, DartObjectIndex index,
+      DartObjectUses objects, DartObjectUses.Values objectCache,
       DartDispatchTable tables) throws CancelledException {
     var uses = new LinkedHashSet<Use>();
     var links = new LinkedHashSet<Link>();
@@ -563,6 +566,13 @@ public final class DartValueAnalyzer {
               }
               if (method == null && dispatchCall != null) {
                 method = index.dispatchSelectorMethodName(tables, site, dispatchCall.selectorSlot());
+                if (method == null && objects != null && objectCache != null) {
+                  var bounds = objects.upperBoundClasses(dispatchCall.receiver(), high, objectCache, monitor);
+                  if (!bounds.isEmpty()) {
+                    method = index.dispatchSelectorMethodName(tables, site,
+                        dispatchCall.selectorSlot(), bounds);
+                  }
+                }
               }
               if (method != null) {
                 dispatchMethods.put(site, method);

@@ -30,6 +30,8 @@ final class DartObjectIndex {
   private final Map<Address, ClassInfo> classes = new HashMap<>();
   private final Map<Address, Address> allocations = new HashMap<>();
   private final Set<Address> allocatorStubs = new HashSet<>();
+  private final Set<Address> lateFieldInitStubs = new HashSet<>();
+  private final Set<Address> fieldRecords = new HashSet<>();
   private final Map<String, Address> nativeClasses = new HashMap<>();
   private final Set<Address> conflictingAllocations = new HashSet<>();
   private final Map<Address, Address> instances = new HashMap<>();
@@ -38,6 +40,7 @@ final class DartObjectIndex {
   private final Map<Address, Address> strings = new HashMap<>();
   private final Map<Address, Address> exportedPoolClasses = new HashMap<>();
   private final Map<Address, Address> fieldLayoutClasses = new HashMap<>();
+  private final Map<Address, Address> fieldDeclaredClasses = new HashMap<>();
   private Address contextClass;
   private Address closureClass;
   // A missing fixed count leaves the position of a stack receiver unknown.
@@ -52,7 +55,16 @@ final class DartObjectIndex {
   private final Map<Long, Map<Integer, Address>> allClassesByScope = new HashMap<>();
   private final Map<Address, Integer> allClassCids = new HashMap<>();
   private final Map<Address, Address> allClassParents = new HashMap<>();
+  private final Map<Address, Set<Address>> allClassInterfaces = new HashMap<>();
   private final Map<Address, java.util.List<MethodDecl>> entryMethods = new HashMap<>();
+  private final Map<Address, Address> entryReturnClasses = new HashMap<>();
+  private final Set<Address> conflictingReturnClasses = new HashSet<>();
+  private final Map<Address, Address> entryReturnLayoutClasses = new HashMap<>();
+  private final Set<Address> conflictingReturnLayoutClasses = new HashSet<>();
+  private final Map<Address, java.util.List<Address>> entryParamClasses = new HashMap<>();
+  private final Set<Address> conflictingParamClasses = new HashSet<>();
+  private final Map<Address, java.util.List<Address>> entryParamLayoutClasses = new HashMap<>();
+  private final Set<Address> conflictingParamLayoutClasses = new HashSet<>();
   private final Map<SelectorKey, String> selectorMethodCache = new HashMap<>();
   private ghidart.snapshot.DartObjectFacts objectFacts;
 
@@ -181,6 +193,10 @@ final class DartObjectIndex {
       Address ifacesAddr = relative(entry.getKey(), ifacesRef, cls.get("refId").getAsInt());
       for (var edge : DartObjectGraph.from(program, ifacesAddr)) {
         Address ifaceClass = typeClasses.get(edge.getToAddress());
+        if (ifaceClass != null) {
+          index.allClassInterfaces.computeIfAbsent(entry.getKey(), ignored -> new HashSet<>())
+              .add(ifaceClass);
+        }
         var seen = new HashSet<Address>();
         while (ifaceClass != null && seen.add(ifaceClass)) {
           implemented.add(ifaceClass);
@@ -207,25 +223,32 @@ final class DartObjectIndex {
       monitor.checkCancelled();
       var json = entry.getValue();
       if (!json.get("kind").getAsString().equals("Field") || !json.has("storage")) continue;
+      index.fieldRecords.add(entry.getKey());
       var storage = json.getAsJsonObject("storage");
-      if (storage.get("isStatic").getAsBoolean() || !storage.has("offsetOrId")) continue;
       var field = json.getAsJsonObject("object");
-      Address owner = relative(entry.getKey(), field.get("ownerRefId").getAsInt(), field.get("refId").getAsInt());
-      var cls = index.classes.get(owner);
-      long offset = storage.get("offsetOrId").getAsLong();
-      if (cls != null && offset >= 8 && offset + cls.word <= cls.size) {
-        cls.fields.put(offset, entry.getKey());
-        long slot = offset / cls.word;
-        boolean unboxed = slot >= 0 && slot < 64 && ((cls.unboxed >>> slot) & 1L) != 0;
-        if (!unboxed && field.has("typeRefId") && field.get("typeRefId").getAsInt() > 0) {
-          Address typeAddr = relative(entry.getKey(), field.get("typeRefId").getAsInt(),
-              field.get("refId").getAsInt());
-          Address declared = typeClasses.get(typeAddr);
-          if (declared != null && hasStateBits.contains(declared) && !implemented.contains(declared)) {
-            var targetLayout = index.classes.get(declared);
-            if (targetLayout != null && targetLayout.size > 8 && targetLayout.typePath != null) {
-              index.fieldLayoutClasses.put(entry.getKey(), declared);
-            }
+      boolean isStatic = storage.get("isStatic").getAsBoolean();
+      boolean unboxed = false;
+      if (!isStatic && storage.has("offsetOrId")) {
+        Address owner = relative(entry.getKey(), field.get("ownerRefId").getAsInt(), field.get("refId").getAsInt());
+        var cls = index.classes.get(owner);
+        long offset = storage.get("offsetOrId").getAsLong();
+        if (cls != null && offset >= 8 && offset + cls.word <= cls.size) {
+          cls.fields.put(offset, entry.getKey());
+          long slot = offset / cls.word;
+          unboxed = slot >= 0 && slot < 64 && ((cls.unboxed >>> slot) & 1L) != 0;
+        }
+      }
+      if (!unboxed && field.has("typeRefId") && field.get("typeRefId").getAsInt() > 0) {
+        Address typeAddr = relative(entry.getKey(), field.get("typeRefId").getAsInt(),
+            field.get("refId").getAsInt());
+        Address declared = typeClasses.get(typeAddr);
+        if (declared != null && index.allClassParents.containsKey(declared)) {
+          index.fieldDeclaredClasses.put(entry.getKey(), declared);
+        }
+        if (declared != null && hasStateBits.contains(declared) && !implemented.contains(declared)) {
+          var targetLayout = index.classes.get(declared);
+          if (targetLayout != null && targetLayout.size > 8 && targetLayout.typePath != null) {
+            index.fieldLayoutClasses.put(entry.getKey(), declared);
           }
         }
       }
@@ -295,6 +318,13 @@ final class DartObjectIndex {
         String raw = facts.getString(root.getFromAddress());
         if (raw == null || !raw.contains("\"kind\":\"RootReference\"")) continue;
         String role = JsonParser.parseString(raw).getAsJsonObject().get("name").getAsString();
+        boolean isLateInit = switch (role) {
+          case "object_store.init_late_static_field_stub",
+              "object_store.init_late_final_static_field_stub",
+              "object_store.init_late_instance_field_stub",
+              "object_store.init_late_final_instance_field_stub" -> true;
+          default -> false;
+        };
         boolean isAlloc = DartStubContracts.isAllocatorRole(role);
         Address vmAllocated = switch (role) {
           case "object_store.allocate_context_stub", "stub.AllocateContext",
@@ -305,10 +335,11 @@ final class DartObjectIndex {
               "stub.AllocateClosure3", "stub.AllocateClosure4" -> index.closureClass;
           default -> null;
         };
-        if (!isAlloc && vmAllocated == null) continue;
+        if (!isLateInit && !isAlloc && vmAllocated == null) continue;
         for (var ref : DartObjectGraph.from(program, address)) {
           Address target = ref.getToAddress();
           if (program.getFunctionManager().getFunctionAt(target) == null) continue;
+          if (isLateInit) index.lateFieldInitStubs.add(target);
           if (isAlloc) index.allocatorStubs.add(target);
           if (vmAllocated == null) continue;
           Address old = index.allocations.putIfAbsent(target, vmAllocated);
@@ -351,12 +382,97 @@ final class DartObjectIndex {
           && info.has("nameRefId") && info.get("nameRefId").getAsInt() > 0) {
         methodDecl = new MethodDecl(owner, relative(identity, info.get("nameRefId").getAsInt(), self));
       }
+      // Extract declared return and fixed-parameter classes from Function.signature.
+      Address declaredReturn = null;
+      Address declaredReturnLayout = null;
+      java.util.List<Address> declaredParams = null;
+      java.util.List<Address> declaredParamLayouts = null;
+      int sigRef = info.has("signatureRefId") ? info.get("signatureRefId").getAsInt() : -1;
+      if (sigRef > 0 && index.facts() != null) {
+        Address sigAddr = relative(identity, sigRef, self);
+        Address retTypeAddr = index.facts().functionTypeResultTypeAddress(sigAddr);
+        Address retCls = retTypeAddr == null ? null : typeClasses.get(retTypeAddr);
+        if (retCls != null && index.allClassParents.containsKey(retCls)) {
+          declaredReturn = retCls;
+          if (hasStateBits.contains(retCls) && !implemented.contains(retCls)) {
+            var retLayout = index.classes.get(retCls);
+            if (retLayout != null && retLayout.size > 8 && retLayout.typePath != null) {
+              declaredReturnLayout = retCls;
+            }
+          }
+        }
+        var sigRaw = facts.getString(sigAddr);
+        var sigObj = sigRaw == null ? null
+            : JsonParser.parseString(sigRaw).getAsJsonObject().getAsJsonObject("signature");
+        if (sigObj != null && sigObj.has("numFixed") && sigObj.has("numOptional")
+            && sigObj.get("numOptional").getAsInt() == 0) {
+          boolean hasImplicit = sigObj.has("hasImplicit") && sigObj.get("hasImplicit").getAsBoolean();
+          int totalFixed = sigObj.get("numFixed").getAsInt() + (hasImplicit ? 1 : 0);
+          var paramTypeAddrs = index.facts().functionTypeParamTypeAddresses(sigAddr);
+          if (totalFixed > 0 && paramTypeAddrs.size() >= totalFixed) {
+            var pBounds = new java.util.ArrayList<Address>(totalFixed);
+            var pLayouts = new java.util.ArrayList<Address>(totalFixed);
+            boolean anyBound = false;
+            boolean anyLayout = false;
+            for (int p = 0; p < totalFixed; p++) {
+              Address ptAddr = paramTypeAddrs.get(p);
+              Address pCls = ptAddr == null ? null : typeClasses.get(ptAddr);
+              if (pCls != null && index.allClassParents.containsKey(pCls)) {
+                pBounds.add(pCls);
+                anyBound = true;
+                if (hasStateBits.contains(pCls) && !implemented.contains(pCls)) {
+                  var pLayout = index.classes.get(pCls);
+                  if (pLayout != null && pLayout.size > 8 && pLayout.typePath != null) {
+                    pLayouts.add(pCls);
+                    anyLayout = true;
+                    continue;
+                  }
+                }
+                pLayouts.add(null);
+              } else {
+                pBounds.add(null);
+                pLayouts.add(null);
+              }
+            }
+            if (anyBound) declaredParams = java.util.Collections.unmodifiableList(pBounds);
+            if (anyLayout) declaredParamLayouts = java.util.Collections.unmodifiableList(pLayouts);
+          }
+        }
+      }
       for (var ref : DartObjectGraph.from(program, identity)) {
         Address target = ref.getToAddress();
         if (program.getFunctionManager().getFunctionAt(target) == null) continue;
         if (methodDecl != null) {
           index.entryMethods.computeIfAbsent(target, ignored -> new java.util.ArrayList<>())
               .add(methodDecl);
+        }
+        if (declaredReturn == null) {
+          index.conflictingReturnClasses.add(target);
+        } else {
+          Address old = index.entryReturnClasses.putIfAbsent(target, declaredReturn);
+          if (old != null && !old.equals(declaredReturn)) index.conflictingReturnClasses.add(target);
+        }
+        if (declaredReturnLayout == null) {
+          index.conflictingReturnLayoutClasses.add(target);
+        } else {
+          Address old = index.entryReturnLayoutClasses.putIfAbsent(target, declaredReturnLayout);
+          if (old != null && !old.equals(declaredReturnLayout)) {
+            index.conflictingReturnLayoutClasses.add(target);
+          }
+        }
+        if (declaredParams == null) {
+          index.conflictingParamClasses.add(target);
+        } else {
+          var old = index.entryParamClasses.putIfAbsent(target, declaredParams);
+          if (old != null && !old.equals(declaredParams)) index.conflictingParamClasses.add(target);
+        }
+        if (declaredParamLayouts == null) {
+          index.conflictingParamLayoutClasses.add(target);
+        } else {
+          var old = index.entryParamLayoutClasses.putIfAbsent(target, declaredParamLayouts);
+          if (old != null && !old.equals(declaredParamLayouts)) {
+            index.conflictingParamLayoutClasses.add(target);
+          }
         }
         if (info.get("hasThis").getAsBoolean() && role.equals("RegularFunction")) {
           index.methods.add(target);
@@ -372,6 +488,10 @@ final class DartObjectIndex {
     index.methods.removeAll(nonMethods);
     index.conflictingAllocations.forEach(index.allocations::remove);
     index.conflictingReceivers.forEach(index.receivers::remove);
+    index.conflictingReturnClasses.forEach(index.entryReturnClasses::remove);
+    index.conflictingReturnLayoutClasses.forEach(index.entryReturnLayoutClasses::remove);
+    index.conflictingParamClasses.forEach(index.entryParamClasses::remove);
+    index.conflictingParamLayoutClasses.forEach(index.entryParamLayoutClasses::remove);
 
     return new Metadata(index, tables);
   }
@@ -476,6 +596,82 @@ final class DartObjectIndex {
     return false;
   }
 
+  /** True iff {@code subClass} extends or implements {@code targetClass}. */
+  boolean isSubtypeOf(Address subClass, Address targetClass) {
+    if (subClass == null || targetClass == null) return false;
+    if (subClass.equals(targetClass)) return true;
+    var visited = new HashSet<Address>();
+    var queue = new java.util.ArrayDeque<Address>();
+    visited.add(subClass);
+    queue.add(subClass);
+    while (!queue.isEmpty() && visited.size() < 256) {
+      Address cur = queue.poll();
+      Address parent = allClassParents.get(cur);
+      if (parent != null) {
+        if (parent.equals(targetClass)) return true;
+        if (visited.add(parent)) queue.add(parent);
+      }
+      var ifaces = allClassInterfaces.get(cur);
+      if (ifaces != null) {
+        for (Address iface : ifaces) {
+          if (iface.equals(targetClass)) return true;
+          if (visited.add(iface)) queue.add(iface);
+        }
+      }
+    }
+    return false;
+  }
+
+  Address declaredReturnClass(Address entry) { return entryReturnClasses.get(entry); }
+  Address declaredReturnLayoutClass(Address entry) { return entryReturnLayoutClasses.get(entry); }
+  java.util.List<Address> declaredParamClasses(Address entry) { return entryParamClasses.get(entry); }
+  java.util.List<Address> declaredParamLayoutClasses(Address entry) { return entryParamLayoutClasses.get(entry); }
+  boolean isLateFieldInitStub(Address entry) { return lateFieldInitStubs.contains(entry); }
+  Address fieldDeclaredClass(Address fieldIdentity) { return fieldDeclaredClasses.get(fieldIdentity); }
+
+  /** Resolve a PP load instruction at {@code site} to a unique persisted Field record. */
+  Address fieldRecordAtSite(Address site) {
+    if (site == null) return null;
+    Address found = null;
+    for (var ref : DartObjectGraph.from(program, site)) {
+      if (ref.getReferenceType() != RefType.READ) continue;
+      for (var edge : DartObjectGraph.from(program, ref.getToAddress())) {
+        Address to = edge.getToAddress();
+        if (!fieldRecords.contains(to)) continue;
+        if (found != null && !found.equals(to)) return null;
+        found = to;
+      }
+    }
+    return found;
+  }
+
+  Address fieldDeclaredClass(Set<Address> candidates, long displacement, int width) {
+    Address common = null;
+    for (Address candidate : candidates) {
+      var cls = classes.get(candidate);
+      if (cls == null || cls.word() != width) return null;
+      Address field = fieldAt(candidate, displacement);
+      if (field == null) return null;
+      Address declared = fieldDeclaredClasses.get(field);
+      if (declared == null) return null;
+      if (common != null && !common.equals(declared)) return null;
+      common = declared;
+    }
+    return common;
+  }
+
+  private Address fieldAt(Address candidate, long displacement) {
+    Address cur = candidate;
+    for (int depth = 0; cur != null && depth < 64; depth++) {
+      var cls = classes.get(cur);
+      if (cls == null) return null;
+      Address field = cls.fields().get(displacement);
+      if (field != null) return field;
+      cur = cls.parent();
+    }
+    return null;
+  }
+
   /** Unique Dart method name for a bounded set of candidate GDT targets. */
   String commonMethodName(Set<Address> entries) {
     var f = facts();
@@ -484,36 +680,50 @@ final class DartObjectIndex {
 
   /**
    * Resolve the unique Dart method name for a GDT selector offset by checking
-   * every class in the active snapshot scope whose GDT slot
-   * {@code selectorSlot + cid} maps to a Function owned by that class or an
-   * ancestor. Rejects ambiguous or offset-colliding selectors conservatively.
+   * every class in the active snapshot scope (optionally narrowed to subtypes
+   * of {@code receiverBounds}) whose GDT slot {@code selectorSlot + cid} maps
+   * to a Function owned by that class or an ancestor.
    */
   String dispatchSelectorMethodName(DartDispatchTable tables, Address site, long selectorSlot) {
+    return dispatchSelectorMethodName(tables, site, selectorSlot, Set.of());
+  }
+
+  String dispatchSelectorMethodName(DartDispatchTable tables, Address site, long selectorSlot,
+      Set<Address> receiverBounds) {
     if (tables == null || site == null) return null;
     Address scope = tables.tableScope(site);
     if (scope == null) return null;
-    var key = new SelectorKey(scope, selectorSlot);
-    String cached = selectorMethodCache.get(key);
-    if (cached != null) return cached.isEmpty() ? null : cached;
+    boolean global = receiverBounds == null || receiverBounds.isEmpty();
+    var key = global ? new SelectorKey(scope, selectorSlot) : null;
+    if (global) {
+      String cached = selectorMethodCache.get(key);
+      if (cached != null) return cached.isEmpty() ? null : cached;
+    }
     var table = tables.tableFor(site);
     var scopeClasses = allClassesByScope.get(scope.getOffset() >>> 32);
     var f = facts();
     if (table == null || scopeClasses == null || f == null) {
-      selectorMethodCache.put(key, "");
+      if (global) selectorMethodCache.put(key, "");
       return null;
     }
-    // Every class `cid` (including VM/built-in classes without instance layouts)
-    // whose GDT[selectorSlot + cid] points to a Function owned by `cid` or a
-    // genuine ancestor must agree on a single method name. Any disagreement is
-    // a real selector-offset collision and must be rejected conservatively.
     String common = null;
     for (var clsEntry : scopeClasses.entrySet()) {
+      Address classId = clsEntry.getValue();
+      if (!global) {
+        boolean matchesBound = false;
+        for (Address bound : receiverBounds) {
+          if (isSubtypeOf(classId, bound)) {
+            matchesBound = true;
+            break;
+          }
+        }
+        if (!matchesBound) continue;
+      }
       int cid = clsEntry.getKey();
       Address target = table.get(selectorSlot + cid);
       if (target == null) continue;
       var decls = entryMethods.get(target);
       if (decls == null || decls.isEmpty()) continue;
-      Address classId = clsEntry.getValue();
       for (var decl : decls) {
         boolean exact = classId.equals(decl.ownerClass);
         if (!exact) {
@@ -531,13 +741,13 @@ final class DartObjectIndex {
             f.readStringAt(decl.nameAddress));
         if (name == null) continue;
         if (common != null && !common.equals(name)) {
-          selectorMethodCache.put(key, "");
+          if (global) selectorMethodCache.put(key, "");
           return null;
         }
         common = name;
       }
     }
-    selectorMethodCache.put(key, common == null ? "" : common);
+    if (global) selectorMethodCache.put(key, common == null ? "" : common);
     return common;
   }
   boolean isAllocator(Address site) { return allocatorStubs.contains(site); }

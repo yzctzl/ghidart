@@ -1088,9 +1088,32 @@ public class VerifyDartTaskFlow extends GhidraScript {
     require(ghidart.analysis.DartExceptionEdges.handlerForCall(p, a(0x4ec8)) == null,
         "Out-of-body try handler must be rejected");
     require(DartProgramFacts.functionIssues(p, retCatch).stream()
-        .noneMatch(s -> s.contains("Exception entry")),
+        .noneMatch(s -> s.contains("can omit this path")),
         "Wired exception entry must not emit stale omission warning: "
             + DartProgramFacts.functionIssues(p, retCatch));
+    require(DartProgramFacts.functionIssues(p, retCatch).stream()
+        .anyMatch(s -> s.contains("CatchEntryMoves")),
+        "Wired exception entry must honestly report un-replayed CatchEntryMoves: "
+            + DartProgramFacts.functionIssues(p, retCatch));
+    // Un-injectable edge (call with no fallthrough inside body) must NOT suppress omission warning!
+    var tailCallNoFall = fn(0x4ef0, "try_tail_no_fall",
+        "bl 0x4e20");
+    var tailCatch = fn(0x4ef4, "try_tail_catch_body", "mov x0,#0", "ret");
+    p.getFunctionManager().removeFunction(tailCatch.getEntryPoint());
+    tailCallNoFall.setBody(new AddressSet(a(0x4ef0), a(0x4ef3)));
+    tailCallNoFall.getBody(); // keep fallthrough 0x4ef4 outside body
+    var noFallBody = new AddressSet(a(0x4ef0), a(0x4ef3));
+    noFallBody.add(a(0x4ef8), a(0x4eff));
+    Assemblers.getAssembler(p).assemble(a(0x4ef8), "mov x0,#0", "ret");
+    tailCallNoFall.setBody(noFallBody);
+    p.getSymbolTable().createLabel(a(0x4ef8), "entry_catch_nofall", SourceType.ANALYSIS);
+    var noFallEdges = new java.util.LinkedHashMap<Address, Address>();
+    noFallEdges.put(a(0x4ef0), a(0x4ef8));
+    ghidart.analysis.DartExceptionEdges.publish(p, noFallBody, noFallEdges, monitor);
+    require(DartProgramFacts.functionIssues(p, tailCallNoFall).stream()
+        .anyMatch(s -> s.contains("can omit this path")),
+        "Un-injectable try edge (fallthrough outside body) must NOT suppress omission warning: "
+            + DartProgramFacts.functionIssues(p, tailCallNoFall));
 
     var abi = new ghidart.analysis.DartAbiAnalyzer();
     var log = new MessageLog();

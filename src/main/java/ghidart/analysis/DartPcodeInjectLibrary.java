@@ -291,19 +291,11 @@ public final class DartPcodeInjectLibrary extends PcodeInjectLibrary {
       var noop = new PcodeOp[] {new PcodeOp(context.baseAddr, 0, PcodeOp.COPY,
           new Varnode[] {new Varnode(constants.getAddress(0), 1)},
           new Varnode(unique.getAddress(temporaryBase), 1))};
-      var handler = DartExceptionEdges.handlerForCall(program, context.baseAddr);
+      var owner = program.getFunctionManager().getFunctionContaining(context.baseAddr);
+      var handler = DartExceptionEdges.injectableHandlerForCall(program, owner, context.baseAddr);
       if (handler == null) return noop;
       var ins = program.getListing().getInstructionAt(context.baseAddr);
-      if (ins == null) return noop;
-      // Respect instruction fallthrough overrides (e.g. x64 SuspendStub calls
-      // that resume past their 5-byte epilogue) so CBRANCH always targets an
-      // address FlowInfo actually visited.
       var fallThru = ins.getFallThrough();
-      var owner = program.getFunctionManager().getFunctionContaining(context.baseAddr);
-      if (fallThru == null || owner == null || !owner.getBody().contains(fallThru)
-          || program.getListing().getInstructionAt(fallThru) == null) {
-        return noop;
-      }
       int thrownOp = userOpIndex(program, "dart_exception_thrown");
       int excOp = userOpIndex(program, "dart_caught_exception");
       int stOp = userOpIndex(program, "dart_caught_stack_trace");

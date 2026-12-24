@@ -64,6 +64,9 @@ public final class DartProgramFacts {
     for (var entry : entries(program, function)) {
       if (!entry.roles().contains("exception") && !entry.roles().contains("catch")) continue;
       if (ghidart.analysis.DartExceptionEdges.hasWiredEdgeTo(program, function, entry.address())) {
+        issues.add("Exception entry " + entry.address()
+            + ": control flow wired (exception/stackTrace exposed); VM CatchEntryMoves local "
+            + "remapping is not yet replayed, so pre-try locals used in catch may need verification.");
         continue;
       }
       issues.add("Exception entry " + entry.address()

@@ -65,7 +65,27 @@ public final class DartExceptionEdges {
     return handler;
   }
 
-  /** True when at least one persisted try edge within {@code function} targets {@code handler}. */
+  /**
+   * Single source of truth for whether {@link DartPcodeInjectLibrary} will
+   * actually inject a conditional exception transfer at {@code callSite}.
+   * Requires both a validated handler and a valid fallthrough instruction
+   * inside {@code owner}'s body.
+   */
+  public static Address injectableHandlerForCall(Program program, Function owner, Address callSite) {
+    if (program == null || owner == null || callSite == null) return null;
+    Address handler = handlerForCall(program, callSite);
+    if (handler == null || !owner.getBody().contains(handler)) return null;
+    var ins = program.getListing().getInstructionAt(callSite);
+    if (ins == null) return null;
+    var fallThru = ins.getFallThrough();
+    if (fallThru == null || !owner.getBody().contains(fallThru)
+        || program.getListing().getInstructionAt(fallThru) == null) {
+      return null;
+    }
+    return handler;
+  }
+
+  /** True iff at least one actually injectable try edge within {@code function} targets {@code handler}. */
   public static boolean hasWiredEdgeTo(Program program, Function function, Address handler) {
     if (program == null || function == null || handler == null) return false;
     var map = program.getUsrPropertyManager().getStringPropertyMap(PROPERTY);
@@ -73,8 +93,8 @@ public final class DartExceptionEdges {
     String expected = handler.toString();
     for (var it = map.getPropertyIterator(function.getBody()); it.hasNext();) {
       Address site = it.next();
-      if (expected.equals(map.getString(site)) && function.getBody().contains(handler)
-          && program.getListing().getInstructionAt(handler) != null) {
+      if (expected.equals(map.getString(site))
+          && handler.equals(injectableHandlerForCall(program, function, site))) {
         return true;
       }
     }

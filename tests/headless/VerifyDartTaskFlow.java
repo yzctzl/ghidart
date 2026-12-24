@@ -1752,6 +1752,96 @@ public class VerifyDartTaskFlow extends GhidraScript {
     require(rc19VoidStorage.isVoidStorage() || rc19VoidStorage.isUnassignedStorage(),
         "ARM64 virtual tail override with void NULL-returning sibling must stay void: "
             + rc19VoidTail.getPrototypeString(false, true));
+
+    // --- Round 1 (0.6.3): Floating-point return recovery, sentinel-checked virtual return,
+    //     and sibling return conflict rejection ---
+    var fpStorage = DartTarget.resultStorage(p, ghidra.program.model.data.DoubleDataType.dataType);
+    // 0x5ba0: cmp x1,x22; b.ne 0x5bb0; eor v0.16B,v0.16B,v0.16B; b 0x5bb8;
+    //         ldur d1,[x1,#7]; mov v0.16B,v1.16B; ret
+    var fpCallee = fn(0x5ba0, "r1_fp_callee",
+        "cmp x1,x22", "b.ne 0x5bb0",
+        "eor v0.16B,v0.16B,v0.16B", "b 0x5bb8",
+        "ldur d1,[x1,#7]", "mov v0.16B,v1.16B", "ret");
+    // Caller consumes d0 via fmul d2, d0, d1
+    var fpCaller = fn(0x5bc8, "r1_fp_caller",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "bl 0x5ba0", "fmul d2,d0,d1", "fmov d0,d2",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // Standalone analysis of fpCallee alone (caller NOT in scope) must recover double in d0.
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p,
+        new AddressSet(fpCallee.getEntryPoint()), monitor, log), log.toString());
+    require(fpCallee.getReturn().getVariableStorage().equals(fpStorage)
+        && fpCallee.getReturnType() instanceof ghidra.program.model.data.DoubleDataType,
+        "ARM64 NEON-zeroed double callee must recover double return standalone: "
+            + fpCallee.getPrototypeString(false, true));
+    // Re-analysis from a stale automatic VOID_STORAGE must also recover double in d0.
+    fpCallee.setReturn(ghidra.program.model.data.VoidDataType.dataType,
+        ghidra.program.model.listing.VariableStorage.VOID_STORAGE, SourceType.ANALYSIS);
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p,
+        new AddressSet(fpCallee.getEntryPoint()), monitor, log), log.toString());
+    require(fpCallee.getReturn().getVariableStorage().equals(fpStorage)
+        && fpCallee.getReturnType() instanceof ghidra.program.model.data.DoubleDataType,
+        "ARM64 double callee must recover double return even from stale automatic void: "
+            + fpCallee.getPrototypeString(false, true));
+
+    // Sentinel-checked virtual return: x0 loaded from [x1,#0x47], compared against THR->sentinel,
+    // branches to no-return error stub on match, else ret. No direct callers; sibling returns x0.
+    var lateErr = fn(0x5c00, "r1_late_err", "brk #0");
+    lateErr.setNoReturn(true);
+    var sentinelReduce = fn(0x5c10, "r1_sentinel_reduce",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldur x0,[x1,#0x47]", "ldr x16,[x26,#0x88]", "cmp x0,x16", "b.eq 0x5c34",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret",
+        "bl 0x5c00");
+    // Conflicting sibling group: one sibling returns x0, another returns double in d0 -> must reject!
+    var conflictFpSib = fn(0x5c40, "r1_conflict_fp_sib",
+        "ldur d0,[x1,#7]", "ret");
+    conflictFpSib.setReturn(ghidra.program.model.data.DoubleDataType.dataType, fpStorage, SourceType.ANALYSIS);
+    var conflictWordSib = fn(0x5c50, "r1_conflict_word_sib",
+        "ldur x0,[x1,#7]", "ret");
+    conflictWordSib.setReturn(ghidra.program.model.data.UnsignedLongLongDataType.dataType, word, SourceType.ANALYSIS);
+    var conflictTarget = fn(0x5c60, "r1_conflict_target",
+        "stp x29,x30,[x15,#-16]!", "mov x29,x15",
+        "ldur x2,[x1,#0xf]", "blr x2",
+        "mov x15,x29", "ldp x29,x30,[x15],#16", "ret");
+    // Wire sentinelReduce into the same RC-19 BaseWidget::build selector (cid=914, slot=1914)
+    facts.add(root.add(160 * 8L), "{\"kind\":\"Class\",\"object\":{\"refId\":160,\"classId\":914,\"superTypeRefId\":133}}");
+    // Wire conflict classes (cid=915,916,917, name=164, selector=3000)
+    facts.add(root.add(161 * 8L), "{\"kind\":\"Class\",\"object\":{\"refId\":161,\"classId\":915,\"superTypeRefId\":133}}");
+    facts.add(root.add(162 * 8L), "{\"kind\":\"Class\",\"object\":{\"refId\":162,\"classId\":916,\"superTypeRefId\":133}}");
+    facts.add(root.add(163 * 8L), "{\"kind\":\"Class\",\"object\":{\"refId\":163,\"classId\":917,\"superTypeRefId\":133}}");
+    facts.add(root.add(164 * 8L), "{\"kind\":\"String\"}"); // "conflictOp"
+    long[][] r1Methods = {
+        {170, 160, 138, 1914, 0x5c10},
+        {171, 161, 164, 3915, 0x5c40},
+        {172, 162, 164, 3916, 0x5c50},
+        {173, 163, 164, 3917, 0x5c60},
+    };
+    for (int i = 0; i < r1Methods.length; i++) {
+      long fnRef = r1Methods[i][0], clsRef = r1Methods[i][1], nameRef = r1Methods[i][2],
+          slot = r1Methods[i][3], codeOff = r1Methods[i][4];
+      long dciRef = 180 + i;
+      facts.add(root.add(fnRef * 8L), "{\"kind\":\"Function\",\"functionInfo\":{\"refId\":" + fnRef
+          + ",\"ownerRefId\":" + clsRef + ",\"nameRefId\":" + nameRef
+          + ",\"signatureRefId\":1,\"isStatic\":false,\"hasThis\":true,\"role\":\"RegularFunction\"}}");
+      DartObjectGraph.link(p, root.add(fnRef * 8L), a(codeOff), RefType.DATA);
+      DartObjectGraph.link(p, root.add(fnRef * 8L), root.add(clsRef * 8L), RefType.DATA);
+      DartObjectGraph.link(p, root.add(fnRef * 8L), root.add(nameRef * 8L), RefType.DATA);
+      facts.add(root.add(dciRef * 8L), "{\"kind\":\"DispatchCodeIndex\",\"index\":" + slot
+          + ",\"name\":\"dispatch[" + slot + "]\",\"target\":\"" + a(codeOff) + "\"}");
+      DartObjectGraph.link(p, root.add(dciRef * 8L), a(codeOff), RefType.DATA);
+    }
+    var r1Entries = new AddressSet();
+    r1Entries.add(sentinelReduce.getEntryPoint());
+    r1Entries.add(conflictTarget.getEntryPoint());
+    require(new ghidart.analysis.DartAbiAnalyzer().added(p, r1Entries, monitor, log), log.toString());
+    require(sentinelReduce.getReturn().getVariableStorage().equals(word),
+        "ARM64 sentinel-checked virtual return must recover x0 word: "
+            + sentinelReduce.getPrototypeString(false, true));
+    var conflictStorage = conflictTarget.getReturn().getVariableStorage();
+    require(conflictStorage.isVoidStorage() || conflictStorage.isUnassignedStorage(),
+        "ARM64 conflicting sibling return contracts (word vs double) must abort propagation: "
+            + conflictTarget.getPrototypeString(false, true));
   }
 
   private ghidra.program.model.listing.FunctionSignature readOverride(Address site) {

@@ -288,10 +288,11 @@ public final class DartAbiAnalyzer {
           } else if (eligible(function)) {
             result = managedResult(program, function, contracts, monitor);
             if (result == null) result = contracts.forwardedResult(function);
-            if (result == null) result = contracts.callerConsumedWord(function);
+            if (result == null) result = contracts.provedRegisterReturn(function);
             if (result == null) result = contracts.suspendableWordResult(function);
           } else if (eligibleVoid(function)) {
-            result = contracts.suspendableWordResult(function);
+            result = contracts.provedRegisterReturn(function);
+            if (result == null) result = contracts.suspendableWordResult(function);
           } else continue;
           if (result != null) {
             function.setReturn(result.getDataType(), result.getVariableStorage(), SourceType.ANALYSIS);
@@ -799,7 +800,7 @@ public final class DartAbiAnalyzer {
       if (signature != null && DartThreadCalls.blocksResult(program, wrapper, call.getAddress(), signature)) {
         return null;
       }
-      if (callerReadsWord(wrapper, 3, new HashSet<>())) {
+      if (callerReadsStorage(wrapper, word, 3, new HashSet<>())) {
         return lockedWordResult();
       }
       if (facts == null || hasDirectCaller(wrapper)) return null;
@@ -832,9 +833,10 @@ public final class DartAbiAnalyzer {
             var superRet = peerDispatchResult(superFn);
             if (superRet == null) continue;
             var storage = superRet.getVariableStorage();
+            if (storage.isVoidStorage()) return null;
             if (word.equals(storage) || floating.equals(storage)) {
+              if (groupStorage != null && !groupStorage.equals(storage)) return null;
               groupStorage = storage;
-              break;
             }
           }
           if (groupStorage == null) return null;
@@ -856,7 +858,7 @@ public final class DartAbiAnalyzer {
       var ret = result(peer);
       if (ret != null) {
         var storage = ret.getVariableStorage();
-        if (word.equals(storage) || floating.equals(storage)) return ret;
+        if (word.equals(storage) || floating.equals(storage) || storage.isVoidStorage()) return ret;
       }
       // A sibling method that allocates an object and initializes fields via x0/RAX
       // loses x0 in a raw single-function decompile because x0 is read locally.
@@ -876,11 +878,13 @@ public final class DartAbiAnalyzer {
       return false;
     }
 
-    private boolean callerReadsWord(Function callee, int depth, HashSet<Address> seen)
-        throws CancelledException {
+    private boolean callerReadsStorage(Function callee, VariableStorage storage, int depth,
+        HashSet<Address> seen) throws CancelledException {
       if (depth <= 0 || !seen.add(callee.getEntryPoint())) return false;
-      var wordReg = word.getRegister();
-      var wordNode = word.getFirstVarnode();
+      var reg = storage.getRegister();
+      var node = storage.getFirstVarnode();
+      if (reg == null || node == null) return false;
+      var regBase = reg.getBaseRegister();
       for (var ref : program.getReferenceManager().getReferencesTo(callee.getEntryPoint())) {
         monitor.checkCancelled();
         if (!ref.getReferenceType().isCall()) continue;
@@ -888,7 +892,7 @@ public final class DartAbiAnalyzer {
         if (site == null || site.getFlowType().isComputed() || site.getFallThrough() == null) continue;
         var owner = program.getFunctionManager().getFunctionContaining(site.getAddress());
         if (owner == null) continue;
-        if (readsWordAfterCall(owner, site.getFallThrough(), wordReg, wordNode, depth, seen)) {
+        if (readsStorageAfterCall(owner, site.getFallThrough(), storage, regBase, node, depth, seen)) {
           return true;
         }
       }
@@ -912,19 +916,50 @@ public final class DartAbiAnalyzer {
       return null;
     }
 
-    // Recover a managed word return when the return register (x0/RAX) is also
-    // read locally (e.g. a loop counter tested before `ret`), which makes
-    // Ghidra's single-function ActionReturnRecovery think x0/RAX is scratch.
-    // Require BOTH callee-side all-paths definition of x0/RAX at every reachable
-    // RETURN and direct caller-side consumption of x0/RAX after calling it.
-    Parameter callerConsumedWord(Function function) throws CancelledException, InvalidInputException {
+    // Recover a managed word (x0/RAX) or unboxed double (d0/XMM0) return when
+    // Ghidra's single-function recovery leaves storage unassigned or void
+    // (e.g. x0 read locally in a late-init sentinel check, or d0 materialized
+    // via vector ops without callers in scope). Require BOTH callee-side
+    // all-paths definition of the return register at every reachable normal
+    // RETURN and independent caller/interface evidence:
+    //  1. Direct caller-side consumption of that return register (word or double), OR
+    //  2. When no direct callers exist: L2 non-void return proof (word) or
+    //     unanimous GDT dispatch peer contract (word or double).
+    Parameter provedRegisterReturn(Function function) throws CancelledException, InvalidInputException {
       if (function.isThunk() || function.isExternal() || function.hasNoReturn()) return null;
       var cc = function.getCallingConventionName();
       if (cc != null && !"__dart".equals(cc)) return null;
-      if (!callerReadsWord(function, 3, new HashSet<>())) return null;
       var wordReg = word.getRegister();
-      if (wordReg == null) return null;
-      var wordBase = wordReg.getBaseRegister();
+      var floatReg = floating.isRegisterStorage() ? floating.getRegister() : null;
+      if (wordReg != null && callerReadsStorage(function, word, 3, new HashSet<>())
+          && mustDefineAtAllReturns(function, wordReg.getBaseRegister())) {
+        return lockedWordResult();
+      }
+      if (floatReg != null && callerReadsStorage(function, floating, 3, new HashSet<>())
+          && mustDefineAtAllReturns(function, floatReg.getBaseRegister())) {
+        return new ParameterImpl(Parameter.RETURN_NAME, DoubleDataType.dataType, floating, program);
+      }
+      if (facts == null || hasDirectCaller(function)) return null;
+      if (wordReg != null && facts.isNonVoidWordCode(function.getEntryPoint())
+          && mustDefineAtAllReturns(function, wordReg.getBaseRegister())) {
+        return lockedWordResult();
+      }
+      var peer = inheritedDispatchResult(function);
+      if (peer == null) return null;
+      var peerStorage = peer.getVariableStorage();
+      if (wordReg != null && word.equals(peerStorage)
+          && mustDefineAtAllReturns(function, wordReg.getBaseRegister())) {
+        return lockedWordResult();
+      }
+      if (floatReg != null && floating.equals(peerStorage)
+          && mustDefineAtAllReturns(function, floatReg.getBaseRegister())) {
+        return new ParameterImpl(Parameter.RETURN_NAME, DoubleDataType.dataType, floating, program);
+      }
+      return null;
+    }
+
+    private boolean mustDefineAtAllReturns(Function function,
+        ghidra.program.model.lang.Register targetBase) throws CancelledException {
       var pending = new ArrayDeque<Address>();
       var visited = new HashSet<Address>();
       var funcBody = body(function);
@@ -934,9 +969,9 @@ public final class DartAbiAnalyzer {
         monitor.checkCancelled();
         Address addr = pending.removeFirst();
         if (!visited.add(addr)) continue;
-        if (!funcBody.contains(addr)) return null;
+        if (!funcBody.contains(addr)) return false;
         var ins = program.getListing().getInstructionAt(addr);
-        if (ins == null) return null;
+        if (ins == null) return false;
         boolean isRet = false;
         for (var op : ins.getPcode()) {
           if (op.getOpcode() == PcodeOp.RETURN) {
@@ -945,28 +980,27 @@ public final class DartAbiAnalyzer {
           }
         }
         if (isRet) {
-          if (DartRegisterLiveness.mustDefine(program, function, ins, wordBase)
-              != DartRegisterLiveness.State.DEFINED) return null;
+          if (DartRegisterLiveness.mustDefine(program, function, ins, targetBase)
+              != DartRegisterLiveness.State.DEFINED) return false;
           returns++;
           continue;
         }
         var flow = ins.getFlowType();
         if (flow.isJump()) {
           var targets = ins.getFlows();
-          if (targets.length == 0) return null;
+          if (targets.length == 0) return false;
           for (var t : targets) pending.add(t);
         } else if (flow.isTerminal()) {
           if (flow.isCall() && noReturn(function, ins)) continue;
-          return null;
+          return false;
         }
         if (ins.getFallThrough() != null) pending.add(ins.getFallThrough());
       }
-      return returns == 0 ? null : new ParameterImpl(Parameter.RETURN_NAME,
-          ghidra.program.model.data.UnsignedLongLongDataType.dataType, word, program);
+      return returns > 0;
     }
 
-    private boolean readsWordAfterCall(Function owner, Address start,
-        ghidra.program.model.lang.Register wordReg, Varnode wordNode, int depth,
+    private boolean readsStorageAfterCall(Function owner, Address start, VariableStorage storage,
+        ghidra.program.model.lang.Register regBase, Varnode node, int depth,
         HashSet<Address> seen) throws CancelledException {
       var visited = new HashSet<Address>();
       Address cursor = start;
@@ -975,7 +1009,7 @@ public final class DartAbiAnalyzer {
         if (!owner.getBody().contains(cursor)) return false;
         var ins = program.getListing().getInstructionAt(cursor);
         if (ins == null) return false;
-        if (DartRegisterLiveness.isZeroingIdiom(ins, wordReg)) return false;
+        if (DartRegisterLiveness.isZeroingIdiom(ins, regBase)) return false;
         boolean returns = false;
         boolean kills = false;
         for (var op : ins.getPcode()) {
@@ -984,18 +1018,20 @@ public final class DartAbiAnalyzer {
             continue;
           }
           for (var input : op.getInputs()) {
-            if (input.isRegister() && input.intersects(wordNode)) return true;
+            if (input.isRegister() && input.intersects(node)) return true;
           }
           var out = op.getOutput();
-          if (out != null && out.isRegister() && out.intersects(wordNode)) {
+          if (out != null && out.isRegister() && out.intersects(node)) {
             kills = true;
             break;
           }
         }
         if (kills) return false;
         if (returns) {
-          if (facts != null && facts.isNonVoidWordCode(owner.getEntryPoint())) return true;
-          return callerReadsWord(owner, depth - 1, seen);
+          if (word.equals(storage) && facts != null && facts.isNonVoidWordCode(owner.getEntryPoint())) {
+            return true;
+          }
+          return callerReadsStorage(owner, storage, depth - 1, seen);
         }
         var flow = ins.getFlowType();
         if (flow.isCall()) return false;

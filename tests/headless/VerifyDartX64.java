@@ -1277,6 +1277,42 @@ public class VerifyDartX64 extends GhidraScript {
     require(rc19VoidStorage.isVoidStorage() || rc19VoidStorage.isUnassignedStorage(),
         "x64 virtual tail override with void NULL-returning sibling must stay void: "
             + rc19VoidTail.getPrototypeString(false, true));
+
+    // --- Round 1 (0.6.3): x64 floating-point return recovery & partial register write rejection ---
+    var fpStorage = DartTarget.resultStorage(p, ghidra.program.model.data.DoubleDataType.dataType);
+    // 0x2e80: cmp rdi, 0 (48 83 ff 00); jne +6 (75 06); xorpd xmm0, xmm0 (66 0f 57 c0); ret (c3);
+    //         movsd xmm0, [rdi+7] (f2 0f 10 47 07); ret (c3)
+    var x64FpCallee = synthetic(0x2e80, "x64_r1_fp_callee",
+        "4883ff007506660f57c0c3f20f104707c3");
+    // 0x2ea0: push rbp (55); mov rbp,rsp (48 89 e5); call 0x2e80 (e8 d7 ff ff ff);
+    //         mulsd xmm1, xmm0 (f2 0f 59 c8); mov rsp,rbp (48 89 ec); pop rbp (5d); ret (c3)
+    var x64FpCaller = synthetic(0x2ea0, "x64_r1_fp_caller",
+        "554889e5e8d7fffffff20f59c84889ec5dc3");
+    require(new DartAbiAnalyzer().added(p, new AddressSet(x64FpCallee.getEntryPoint()), monitor, log),
+        log.toString());
+    require(x64FpCallee.getReturn().getVariableStorage().equals(fpStorage)
+        && x64FpCallee.getReturnType() instanceof ghidra.program.model.data.DoubleDataType,
+        "x64 XORPD-zeroed double callee must recover double return standalone: "
+            + x64FpCallee.getPrototypeString(false, true));
+
+    // Partial register write rejection: `mov sil, 1` (40 b6 01) must NOT make RSI a prepared 64-bit arg,
+    // whereas `mov esi, 1` (be 01 00 00 00) DOES zero-extend to full 64-bit RSI.
+    // 0x2ec0: push rbp; mov rbp,rsp; mov sil,1; mov ecx,[rdi-1]; shr ecx,12; mov rax,[r14+0x60]; call [rax+rcx*8+0x20]; pop rbp; ret
+    var partialArgFn = synthetic(0x2ec0, "x64_r1_partial_arg",
+        "554889e540b6018b4fffc1e90c498b4660ff54c8205dc3");
+    // 0x2ee0: push rbp; mov rbp,rsp; mov esi,1; mov ecx,[rdi-1]; shr ecx,12; mov rax,[r14+0x60]; call [rax+rcx*8+0x20]; pop rbp; ret
+    var full32ArgFn = synthetic(0x2ee0, "x64_r1_full32_arg",
+        "554889e5be010000008b4fffc1e90c498b4660ff54c8205dc3");
+    var r1ArgSet = new AddressSet();
+    r1ArgSet.add(partialArgFn.getEntryPoint());
+    r1ArgSet.add(full32ArgFn.getEntryPoint());
+    require(new DartValueAnalyzer().analyzeFunctions(p, r1ArgSet, monitor, log), log.toString());
+    var partialSig = overrideSignature(0x2ed1);
+    require(partialSig != null && partialSig.getArguments().length == 1,
+        "x64 partial 8-bit `mov sil, 1` must NOT be inferred as a 64-bit GDT argument: " + partialSig);
+    var full32Sig = overrideSignature(0x2ef3);
+    require(full32Sig != null && full32Sig.getArguments().length == 2,
+        "x64 zero-extending 32-bit `mov esi, 1` must be inferred as a 64-bit GDT argument: " + full32Sig);
   }
 
   private void namespaceMigration() throws Exception {

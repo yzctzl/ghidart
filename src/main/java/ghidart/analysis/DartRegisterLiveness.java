@@ -163,11 +163,14 @@ final class DartRegisterLiveness {
             return result;
           }
         } else {
-          boolean writes = false;
+          boolean writesAny = false;
+          boolean writesFull = false;
           for (var out : cur.getResultObjects()) {
             if (out instanceof Register r && r.getBaseRegister().equals(targetBase)) {
-              writes = true;
-              break;
+              writesAny = true;
+              if (definesFull(r, targetBase)) {
+                writesFull = true;
+              }
             }
           }
           boolean reads = false;
@@ -177,14 +180,23 @@ final class DartRegisterLiveness {
               break;
             }
           }
-          if (writes) {
-            // For preparedArg, any write satisfies definition; for mustDefine,
-            // a self-modifying op (e.g. ADD RAX, 1) requires an earlier def
-            // unless it is a zeroing idiom (XOR EAX, EAX).
-            if (rejectAfterRead || !reads || isZeroingIdiom(cur, targetBase)) {
+          if (isZeroingIdiom(cur, targetBase)) {
+            result = State.DEFINED;
+            return result;
+          }
+          if (writesFull) {
+            // For preparedArg, any full-width write satisfies definition; for
+            // mustDefine, a self-modifying op (e.g. ADD RAX, 1) requires an
+            // earlier def unless it is a zeroing idiom (handled above).
+            if (rejectAfterRead || !reads) {
               result = State.DEFINED;
               return result;
             }
+          } else if (writesAny && rejectAfterRead) {
+            // Partial-width writes (e.g. x64 AL/AX) preserve upper bits and
+            // cannot establish a full 64-bit argument.
+            result = State.ABSENT;
+            return result;
           } else if (reads && rejectAfterRead) {
             result = State.ABSENT;
             return result;
@@ -226,21 +238,55 @@ final class DartRegisterLiveness {
     }
   }
 
+  /**
+   * True iff writing {@code written} fully defines the low 64-bit value of
+   * {@code targetBase} without preserving uninitialized upper bits.
+   * On both x64 and ARM64, 32-bit GPR writes (EAX, w0) zero-extend to 64 bits,
+   * whereas 8/16-bit x64 sub-registers (AL, AH, AX) preserve upper bits.
+   * For vector/FP bases (q0, XMM0/YMM0/ZMM0), require at least an 8-byte write
+   * starting at bit 0 (d0, q0, XMM0_Qa, XMM0, etc.).
+   */
+  static boolean definesFull(Register written, Register targetBase) {
+    if (written == null || targetBase == null
+        || !written.getBaseRegister().equals(targetBase)) return false;
+    if (written.getLeastSignificantBit() != 0) return false;
+    int minBytes = targetBase.getMinimumByteSize() > 8 ? 8 : 4;
+    return written.getMinimumByteSize() >= minBytes;
+  }
+
   static boolean isZeroingIdiom(Instruction ins, Register targetBase) {
     if (targetBase == null) return false;
     String m = ins.getMnemonicString();
-    if (("XOR".equals(m) || "SUB".equals(m)) && ins.getNumOperands() == 2) {
-      var r0 = ins.getRegister(0);
-      return r0 != null && r0.equals(ins.getRegister(1))
-          && r0.getBaseRegister().equals(targetBase);
+    if (("XOR".equals(m) || "SUB".equals(m)
+        || "XORPD".equals(m) || "XORPS".equals(m) || "PXOR".equals(m))
+        && ins.getNumOperands() == 2) {
+      var r0 = operandRegister(ins, 0);
+      var r1 = operandRegister(ins, 1);
+      return r0 != null && r0.equals(r1) && definesFull(r0, targetBase);
     }
-    if (("eor".equals(m) || "sub".equals(m)) && ins.getNumOperands() == 3) {
-      var r0 = ins.getRegister(0);
-      var r1 = ins.getRegister(1);
-      return r0 != null && r1 != null && r1.equals(ins.getRegister(2))
-          && r0.getBaseRegister().equals(targetBase) && r1.getBaseRegister().equals(targetBase);
+    if (("eor".equals(m) || "sub".equals(m)
+        || "VXORPD".equals(m) || "VXORPS".equals(m) || "VPXOR".equals(m))
+        && ins.getNumOperands() == 3) {
+      var r0 = operandRegister(ins, 0);
+      var r1 = operandRegister(ins, 1);
+      var r2 = operandRegister(ins, 2);
+      return r0 != null && r1 != null && r1.equals(r2)
+          && definesFull(r0, targetBase) && r1.getBaseRegister().equals(targetBase);
     }
     return false;
+  }
+
+  private static Register operandRegister(Instruction ins, int index) {
+    var reg = ins.getRegister(index);
+    if (reg != null) return reg;
+    Register found = null;
+    for (var obj : ins.getOpObjects(index)) {
+      if (obj instanceof Register r) {
+        if (found != null) return null;
+        found = r;
+      }
+    }
+    return found;
   }
 
   private static boolean callReturnsIn(Program program, Function caller, Instruction call,

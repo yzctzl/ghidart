@@ -162,6 +162,7 @@ public final class DartValueAnalyzer {
   }
 
   private record Facts(List<Use> uses, List<Link> links, Map<Address, Set<Address>> targets,
+      Map<Address, String> dispatchMethods,
       List<ValueFlow> flows, List<CallInput> calls, List<ReturnValue> returns) {}
 
   public String getName() { return "Dart Value Uses"; }
@@ -297,7 +298,7 @@ public final class DartValueAnalyzer {
           monitor.checkCancelled();
           if (result.decompileCompleted() && result.getHighFunction() != null) {
             var values = new DartSsaValues(program, callee, monitor, tables::dispatchTarget);
-            var facts = collect(program, callee, result.getHighFunction(), monitor, values);
+            var facts = collect(program, callee, result.getHighFunction(), monitor, values, null, tables);
             calls = facts.calls();
             returns = facts.returns();
             recovered++;
@@ -385,10 +386,10 @@ public final class DartValueAnalyzer {
         var high = result.getHighFunction();
         var dispatch = interactive
             ? new DartDispatchCalls(function, decompiler, timeoutSeconds, monitor) : null;
-        var pass = analyzeCalls(program, high, objects, tables, dispatch, monitor);
+        var pass = analyzeCalls(program, high, objects, index, tables, dispatch, monitor);
         if (refineCalls && dispatch.recover(high, pass.values(), pass.facts().targets(), index, log)) {
           high = dispatch.reanalyze();
-          if (high != null) pass = analyzeCalls(program, high, objects, tables, dispatch, monitor);
+          if (high != null) pass = analyzeCalls(program, high, objects, index, tables, dispatch, monitor);
           if (high == null || !dispatch.stable(pass.facts().targets())) {
             DartThreadCalls.clearDispatch(program, function);
             log.appendMsg(getName(), "Unstable dispatch inputs at " + function.getEntryPoint());
@@ -414,7 +415,7 @@ public final class DartValueAnalyzer {
                 var postCache = objects.analyze(high, postSsa, dispatch, tables.classIdBits(), monitor);
                 postCache.dispatchResults.putAll(pass.objects().dispatchResults);
                 semantics = objects.collect(function, high, postCache, monitor);
-                facts = collect(program, function, high, monitor, postSsa);
+                facts = collect(program, function, high, monitor, postSsa, index, tables);
                 links += installed;
               } else {
                 writer.revokeOwnedLinks();
@@ -426,6 +427,9 @@ public final class DartValueAnalyzer {
             }
           }
           links += writer.link(collectRegularLinks(program, facts, semantics, monitor));
+          for (var dm : facts.dispatchMethods().entrySet()) {
+            DartOwnedFacts.setPreComment(program, dm.getKey(), "GDT: " + dm.getValue());
+          }
           semantics.publishNames(writer, high);
           if (thrType != null) {
             writer.typeAmbientRegister(high, thrReg, thrType);
@@ -489,18 +493,21 @@ public final class DartValueAnalyzer {
   private record Pass(DartSsaValues values, DartObjectUses.Values objects, Facts facts) {}
 
   private static Pass analyzeCalls(Program program, HighFunction high, DartObjectUses objects,
-      DartDispatchTable tables, DartDispatchCalls dispatch, TaskMonitor monitor) throws CancelledException {
+      DartObjectIndex index, DartDispatchTable tables, DartDispatchCalls dispatch,
+      TaskMonitor monitor) throws CancelledException {
     var function = high.getFunction();
     var values = new DartSsaValues(program, function, monitor, tables::dispatchTarget);
     var cache = objects.analyze(high, values, dispatch, tables.classIdBits(), monitor);
-    return new Pass(values, cache, collect(program, function, high, monitor, values));
+    return new Pass(values, cache, collect(program, function, high, monitor, values, index, tables));
   }
 
   private static Facts collect(Program program, Function function, HighFunction high,
-      TaskMonitor monitor, DartSsaValues values) throws CancelledException {
+      TaskMonitor monitor, DartSsaValues values, DartObjectIndex index,
+      DartDispatchTable tables) throws CancelledException {
     var uses = new LinkedHashSet<Use>();
     var links = new LinkedHashSet<Link>();
     var resolved = new LinkedHashMap<Address, Set<Address>>();
+    var dispatchMethods = new LinkedHashMap<Address, String>();
     var flows = new LinkedHashSet<ValueFlow>();
     var calls = new ArrayList<CallInput>();
     var returns = new ArrayList<ReturnValue>();
@@ -534,23 +541,13 @@ public final class DartValueAnalyzer {
           var signature = DartRuntimeCalls.callSignature(program, function, site);
           var args = signature != null && DartArgumentCalls.inputsOnly(signature.getCallingConventionName())
               ? signature.getArguments() : null;
-          for (int i = 0; i < op.getNumInputs(); i++) {
-            var node = op.getInput(i);
-            var origins = new ArrayList<>(sources(program, values, high, node,
-                java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()), new int[] {512}));
-            if (i == 0 && op.getOpcode() == PcodeOp.CALLIND) {
-              var receiver = values.dispatchReceiver(node);
-              if (receiver != null) origins.add(new ValueSource("dispatch receiver", site.toString(),
-                  expression(program, receiver, 0)));
-            }
-            calls.add(new CallInput(site.toString(), i - 1, node.getSize(),
-                expression(program, node, 0), List.copyOf(origins), tree(loads, node, 0, new int[] {256}), contract,
-                args != null && i > 0 && args.length == op.getNumInputs() - 1 ? args[i - 1].getName() : null));
-          }
+          DartSsaValues.DispatchCall dispatchCall = null;
+          String method = null;
           var instruction = program.getListing().getInstructionAt(site);
           if (instruction != null && instruction.getFlowType().isComputed()
               && instruction.getFlowType().isCall()) {
             var target = op.getInput(0);
+            dispatchCall = op.getOpcode() == PcodeOp.CALLIND ? values.dispatchCall(target) : null;
             Set<Term> targets = target.isAddress()
                 ? Set.of(new Term(null, target.getOffset())) : values.read(target);
             for (var term : targets) {
@@ -558,13 +555,38 @@ public final class DartValueAnalyzer {
                   "call-target", 0, target.getSize(), term.origin(), term.value()));
             }
             var known = values.knownFunctions(targets);
-            boolean devirtualize = known.size() == 1 && targets.size() == 1
-                && values.dispatchLoad(target);
+            boolean dispatchLoad = values.dispatchLoad(target);
+            boolean devirtualize = known.size() == 1 && targets.size() == 1 && dispatchLoad;
+            if (!devirtualize && index != null) {
+              if (known.size() > 1 && dispatchLoad) {
+                method = index.commonMethodName(known);
+              }
+              if (method == null && dispatchCall != null) {
+                method = index.dispatchSelectorMethodName(tables, site, dispatchCall.selectorSlot());
+              }
+              if (method != null) {
+                dispatchMethods.put(site, method);
+              }
+            }
             for (var to : known) {
               links.add(new Link(site.toString(), to.toString(),
                   devirtualize ? "call-override" : "call"));
               resolved.computeIfAbsent(site, key -> new LinkedHashSet<>()).add(to);
             }
+          }
+          for (int i = 0; i < op.getNumInputs(); i++) {
+            var node = op.getInput(i);
+            var origins = new ArrayList<>(sources(program, values, high, node,
+                java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()), new int[] {512}));
+            if (i == 0 && op.getOpcode() == PcodeOp.CALLIND) {
+              if (method != null) origins.add(new ValueSource("dispatch method", site.toString(), method));
+              var receiver = dispatchCall != null ? dispatchCall.receiver() : values.dispatchReceiver(node);
+              if (receiver != null) origins.add(new ValueSource("dispatch receiver", site.toString(),
+                  expression(program, receiver, 0)));
+            }
+            calls.add(new CallInput(site.toString(), i - 1, node.getSize(),
+                expression(program, node, 0), List.copyOf(origins), tree(loads, node, 0, new int[] {256}), contract,
+                args != null && i > 0 && args.length == op.getNumInputs() - 1 ? args[i - 1].getName() : null));
           }
           for (int i = 1; i < op.getNumInputs(); i++) {
             add(uses, values, op, "call-argument", i - 1, op.getInput(i).getSize(), i);
@@ -590,7 +612,8 @@ public final class DartValueAnalyzer {
         }
       }
     }
-    return new Facts(List.copyOf(uses), List.copyOf(links), resolved, List.copyOf(flows), List.copyOf(calls), List.copyOf(returns));
+    return new Facts(List.copyOf(uses), List.copyOf(links), resolved,
+        Map.copyOf(dispatchMethods), List.copyOf(flows), List.copyOf(calls), List.copyOf(returns));
   }
 
   /** Follow definitions, not textual proximity. Unknown branches stay explicit;

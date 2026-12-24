@@ -128,7 +128,38 @@ public class VerifyDartDispatch extends GhidraScript {
         int call = normalized.indexOf("])(");
         if (call < 0 || normalized.charAt(call + 3) == ')')
           throw new AssertionError("Receiver missing from create dispatch call: " + code);
+        if (!code.contains("/* GDT: create */"))
+          throw new AssertionError("Missing GDT: create comment: " + code);
       }
+      if (!code.contains("/* GDT: fetch */"))
+        throw new AssertionError("Missing GDT: fetch comment: " + code);
+      if (facts.calls().stream().noneMatch(c -> c.site().equals(site) && c.input() == -1
+          && c.sources().stream().anyMatch(s -> "dispatch method".equals(s.kind())
+              && "fetch".equals(s.detail()))))
+        throw new AssertionError("Missing dispatch method source for fetch at " + site);
+      // Verify invalidation cleanly revokes owned GDT comments while preserving user comments.
+      var siteAddr = toAddr(site);
+      String preBefore = currentProgram.getListing().getComment(
+          ghidra.program.model.listing.CommentType.PRE, siteAddr);
+      if (!"GDT: fetch".equals(preBefore))
+        throw new AssertionError("Expected PRE comment 'GDT: fetch', got: " + preBefore);
+      DartValueAnalyzer.invalidate(currentProgram, caller);
+      String preAfterInvalidate = currentProgram.getListing().getComment(
+          ghidra.program.model.listing.CommentType.PRE, siteAddr);
+      if (preAfterInvalidate != null)
+        throw new AssertionError("Invalidate did not revoke owned GDT comment: " + preAfterInvalidate);
+      currentProgram.getListing().setComment(siteAddr,
+          ghidra.program.model.listing.CommentType.PRE, "user note");
+      if (!new DartValueAnalyzer().analyzeFunction(currentProgram, caller, monitor, log))
+        throw new AssertionError(log.toString());
+      String preAfterUserEdit = currentProgram.getListing().getComment(
+          ghidra.program.model.listing.CommentType.PRE, siteAddr);
+      if (!"user note".equals(preAfterUserEdit))
+        throw new AssertionError("Re-analysis overwrote user PRE comment: " + preAfterUserEdit);
+      currentProgram.getListing().setComment(siteAddr,
+          ghidra.program.model.listing.CommentType.PRE, null);
+      if (!new DartValueAnalyzer().analyzeFunction(currentProgram, caller, monitor, log))
+        throw new AssertionError(log.toString());
     } finally {
       dc.dispose();
     }

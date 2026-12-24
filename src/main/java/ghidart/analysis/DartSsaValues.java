@@ -91,9 +91,17 @@ final class DartSsaValues {
     return index;
   }
 
+  record DispatchCall(Varnode receiver, long selectorSlot) {}
+
   // A runtime CID still tells us which object selects the method. Keep
   // that evidence separate from the finite targets used to type a call.
   Varnode dispatchReceiver(Varnode target) throws CancelledException {
+    var call = dispatchCall(target);
+    return call == null ? null : call.receiver();
+  }
+
+  /** Extract receiver and serialized GDT selector slot from a GDT CALLIND target. */
+  DispatchCall dispatchCall(Varnode target) throws CancelledException {
     var load = definition(target);
     if (lookup == null || load == null || load.getOpcode() != PcodeOp.LOAD) return null;
     var table = load.getInput(1).getDef();
@@ -108,17 +116,43 @@ final class DartSsaValues {
       var call = function.getProgram().getListing().getInstructionAt(load.getSeqnum().getTarget());
       if (!DartX64Helpers.dispatchBase(call, term.origin())) return null;
     }
-    var cid = classIndex(table.getInput(1)).getDef();
-    var header = cid == null ? null : classIdLoad(cid, cidBits);
+    Varnode idx = table.getInput(1);
+    var idxOp = idx.getDef();
+    if (idxOp != null && idxOp.getOpcode() == PcodeOp.INT_ZEXT) {
+      idx = idxOp.getInput(0);
+      idxOp = idx.getDef();
+    }
+    long selectorDelta = 0;
+    if (idxOp != null && idxOp.getOpcode() == PcodeOp.INT_ADD) {
+      if (idxOp.getInput(1).isConstant()) {
+        selectorDelta = idxOp.getInput(1).getOffset();
+        idx = idxOp.getInput(0);
+      } else if (idxOp.getInput(0).isConstant()) {
+        selectorDelta = idxOp.getInput(0).getOffset();
+        idx = idxOp.getInput(1);
+      }
+    } else if (idxOp != null && idxOp.getOpcode() == PcodeOp.INT_SUB && idxOp.getInput(1).isConstant()) {
+      selectorDelta = -idxOp.getInput(1).getOffset();
+      idx = idxOp.getInput(0);
+    }
+    idxOp = idx.getDef();
+    if (idxOp != null && idxOp.getOpcode() == PcodeOp.INT_ZEXT) {
+      idx = idxOp.getInput(0);
+      idxOp = idx.getDef();
+    }
+    var header = idxOp == null ? null : classIdLoad(idxOp, cidBits);
     if (header == null) return null;
     var address = definition(header.getInput(1));
     if (address == null || address.getNumInputs() != 2 || !address.getInput(1).isConstant()) return null;
     long delta = address.getInput(1).getOffset();
-    return switch (address.getOpcode()) {
+    Varnode receiver = switch (address.getOpcode()) {
       case PcodeOp.INT_ADD, PcodeOp.PTRSUB -> delta == -1 ? address.getInput(0) : null;
       case PcodeOp.INT_SUB -> delta == 1 ? address.getInput(0) : null;
       default -> null;
     };
+    if (receiver == null) return null;
+    long selectorSlot = architecture.dispatchSlot(term.value() + selectorDelta * 8L);
+    return new DispatchCall(receiver, selectorSlot);
   }
 
   private boolean dispatchBase(PcodeOp load, Term term) {

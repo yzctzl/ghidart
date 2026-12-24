@@ -47,6 +47,14 @@ final class DartObjectIndex {
   private final Set<Address> methods = new HashSet<>();
   private final Map<Address, Receiver> receivers = new HashMap<>();
   private final Set<Address> conflictingReceivers = new HashSet<>();
+  private record MethodDecl(Address ownerClass, Address nameAddress) {}
+  private record SelectorKey(Address scope, long selectorSlot) {}
+  private final Map<Long, Map<Integer, Address>> allClassesByScope = new HashMap<>();
+  private final Map<Address, Integer> allClassCids = new HashMap<>();
+  private final Map<Address, Address> allClassParents = new HashMap<>();
+  private final Map<Address, java.util.List<MethodDecl>> entryMethods = new HashMap<>();
+  private final Map<SelectorKey, String> selectorMethodCache = new HashMap<>();
+  private ghidart.snapshot.DartObjectFacts objectFacts;
 
   private DartObjectIndex(Program program) {
     this.program = program;
@@ -97,6 +105,13 @@ final class DartObjectIndex {
       if (!json.get("kind").getAsString().equals("Class")) continue;
       var cls = json.getAsJsonObject("object");
       Address identity = entry.getKey();
+      if (cls.has("classId")) {
+        int allCid = cls.get("classId").getAsInt();
+        index.allClassCids.put(identity, allCid);
+        index.allClassesByScope
+            .computeIfAbsent(identity.getOffset() >>> 32, ignored -> new HashMap<>())
+            .put(allCid, identity);
+      }
       if (cls.has("stateBits")) {
         hasStateBits.add(identity);
         // Dart VM Class::ImplementedBit (bit 1 of state_bits_): true iff any
@@ -114,6 +129,7 @@ final class DartObjectIndex {
       index.classes.put(identity, new ClassInfo(identity, cid, size, word,
           cls.get("unboxedFields").getAsLong(), parent,
           layout.has("typePath") ? layout.get("typePath").getAsString() : null, new HashMap<>()));
+      if (parent != null) index.allClassParents.put(identity, parent);
       if (layout.has("vmLayout")) {
         String vmLayout = layout.get("vmLayout").getAsString();
         if ("Context".equals(vmLayout) && index.contextClass == null) index.contextClass = identity;
@@ -132,7 +148,24 @@ final class DartObjectIndex {
       if (!json.has("type") || !json.has("typeClassRef")) continue;
       int selfRef = json.getAsJsonObject("type").get("refId").getAsInt();
       Address target = relative(entry.getKey(), json.get("typeClassRef").getAsInt(), selfRef);
-      if (index.classes.containsKey(target)) typeClasses.put(entry.getKey(), target);
+      if (index.allClassCids.containsKey(target)) typeClasses.put(entry.getKey(), target);
+    }
+
+    // Complete superclass links for VM/built-in classes without instance layouts
+    // (e.g. _OneByteString -> _StringBase, _Uint8List -> _TypedList).
+    for (var entry : declarations.entrySet()) {
+      monitor.checkCancelled();
+      var json = entry.getValue();
+      if (!json.get("kind").getAsString().equals("Class")) continue;
+      Address identity = entry.getKey();
+      if (index.allClassParents.containsKey(identity)) continue;
+      var cls = json.getAsJsonObject("object");
+      if (!cls.has("superTypeRefId") || !cls.has("refId")) continue;
+      int superRef = cls.get("superTypeRefId").getAsInt();
+      if (superRef <= 1) continue;
+      Address superType = relative(identity, superRef, cls.get("refId").getAsInt());
+      Address superClass = typeClasses.get(superType);
+      if (superClass != null) index.allClassParents.put(identity, superClass);
     }
 
     // Defense-in-depth: also mark every class listed in any Class.interfaces
@@ -312,9 +345,19 @@ final class DartObjectIndex {
           receiver = new Receiver(index.closureClass, signature.get("numFixed").getAsInt() + 1, true, 0);
         }
       }
+      MethodDecl methodDecl = null;
+      if (info.get("hasThis").getAsBoolean() && index.allClassCids.containsKey(owner)
+          && ghidart.snapshot.DartObjectFacts.isDispatchableRole(role)
+          && info.has("nameRefId") && info.get("nameRefId").getAsInt() > 0) {
+        methodDecl = new MethodDecl(owner, relative(identity, info.get("nameRefId").getAsInt(), self));
+      }
       for (var ref : DartObjectGraph.from(program, identity)) {
         Address target = ref.getToAddress();
         if (program.getFunctionManager().getFunctionAt(target) == null) continue;
+        if (methodDecl != null) {
+          index.entryMethods.computeIfAbsent(target, ignored -> new java.util.ArrayList<>())
+              .add(methodDecl);
+        }
         if (info.get("hasThis").getAsBoolean() && role.equals("RegularFunction")) {
           index.methods.add(target);
         } else nonMethods.add(target);
@@ -418,6 +461,85 @@ final class DartObjectIndex {
 
   ClassInfo layout(Address type) { return classes.get(type); }
   Address allocation(Address site) { return allocations.get(site); }
+
+  private ghidart.snapshot.DartObjectFacts facts() {
+    if (objectFacts == null) objectFacts = ghidart.snapshot.DartObjectFacts.open(program);
+    return objectFacts;
+  }
+
+  private boolean isSameOrSubclass(Address subClass, Address ancestorClass) {
+    Address cur = subClass;
+    for (int depth = 0; cur != null && depth < 64; depth++) {
+      if (cur.equals(ancestorClass)) return true;
+      cur = allClassParents.get(cur);
+    }
+    return false;
+  }
+
+  /** Unique Dart method name for a bounded set of candidate GDT targets. */
+  String commonMethodName(Set<Address> entries) {
+    var f = facts();
+    return f == null ? null : f.commonMethodName(entries);
+  }
+
+  /**
+   * Resolve the unique Dart method name for a GDT selector offset by checking
+   * every class in the active snapshot scope whose GDT slot
+   * {@code selectorSlot + cid} maps to a Function owned by that class or an
+   * ancestor. Rejects ambiguous or offset-colliding selectors conservatively.
+   */
+  String dispatchSelectorMethodName(DartDispatchTable tables, Address site, long selectorSlot) {
+    if (tables == null || site == null) return null;
+    Address scope = tables.tableScope(site);
+    if (scope == null) return null;
+    var key = new SelectorKey(scope, selectorSlot);
+    String cached = selectorMethodCache.get(key);
+    if (cached != null) return cached.isEmpty() ? null : cached;
+    var table = tables.tableFor(site);
+    var scopeClasses = allClassesByScope.get(scope.getOffset() >>> 32);
+    var f = facts();
+    if (table == null || scopeClasses == null || f == null) {
+      selectorMethodCache.put(key, "");
+      return null;
+    }
+    // Every class `cid` (including VM/built-in classes without instance layouts)
+    // whose GDT[selectorSlot + cid] points to a Function owned by `cid` or a
+    // genuine ancestor must agree on a single method name. Any disagreement is
+    // a real selector-offset collision and must be rejected conservatively.
+    String common = null;
+    for (var clsEntry : scopeClasses.entrySet()) {
+      int cid = clsEntry.getKey();
+      Address target = table.get(selectorSlot + cid);
+      if (target == null) continue;
+      var decls = entryMethods.get(target);
+      if (decls == null || decls.isEmpty()) continue;
+      Address classId = clsEntry.getValue();
+      for (var decl : decls) {
+        boolean exact = classId.equals(decl.ownerClass);
+        if (!exact) {
+          if (!isSameOrSubclass(classId, decl.ownerClass)) continue;
+          // Exclude stray dart:core::Object methods from adjacent selector holes
+          // unless Object itself maps to `target` at this selectorSlot.
+          if (!allClassParents.containsKey(decl.ownerClass)) {
+            Integer ownerCid = allClassCids.get(decl.ownerClass);
+            if (ownerCid != null && !target.equals(table.get(selectorSlot + ownerCid))) {
+              continue;
+            }
+          }
+        }
+        String name = ghidart.snapshot.DartObjectFacts.sanitizeMethodName(
+            f.readStringAt(decl.nameAddress));
+        if (name == null) continue;
+        if (common != null && !common.equals(name)) {
+          selectorMethodCache.put(key, "");
+          return null;
+        }
+        common = name;
+      }
+    }
+    selectorMethodCache.put(key, common == null ? "" : common);
+    return common;
+  }
   boolean isAllocator(Address site) { return allocatorStubs.contains(site); }
   Address nativeClass(String path) { return nativeClasses.get(path); }
   boolean instanceMethod(Address entry) { return methods.contains(entry); }

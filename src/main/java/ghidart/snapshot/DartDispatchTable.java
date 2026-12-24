@@ -80,6 +80,12 @@ public final class DartDispatchTable {
   }
 
   public Address dispatchTarget(Address site, long index) {
+    var table = tableFor(site);
+    return table == null ? null : table.get(index);
+  }
+
+  /** Scope key for the dispatch table active at {@code site}, or {@code null} if ambiguous/absent. */
+  public Address tableScope(Address site) {
     var function = program.getFunctionManager().getFunctionContaining(site);
     if (function != null) {
       var scopes = new LinkedHashSet<Address>();
@@ -91,12 +97,15 @@ public final class DartDispatchTable {
           }
         }
       }
-      if (scopes.size() == 1) {
-        var table = dispatch.get(scopes.iterator().next());
-        return table == null ? null : table.get(index);
-      }
+      if (scopes.size() == 1) return scopes.iterator().next();
       if (!scopes.isEmpty()) return null;
     }
-    return dispatch.size() == 1 ? dispatch.values().iterator().next().get(index) : null;
+    return dispatch.size() == 1 ? dispatch.keySet().iterator().next() : null;
+  }
+
+  /** Scoped read-only dispatch table (slot -> Code entry) for {@code site}, or {@code null}. */
+  public Map<Long, Address> tableFor(Address site) {
+    Address scope = tableScope(site);
+    return scope == null ? null : dispatch.get(scope);
   }
 }

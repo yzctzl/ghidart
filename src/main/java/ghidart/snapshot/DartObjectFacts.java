@@ -409,6 +409,55 @@ public final class DartObjectFacts {
     return sawFunction;
   }
 
+  /** Decode a persisted Dart String object at {@code identity}, or {@code null}. */
+  public String readStringAt(Address identity) {
+    if (identity == null) return null;
+    var resolved = resolve(identity);
+    if (resolved == null || resolved.json() == null) return null;
+    return DartPoolValues.readObjectString(this, resolved.json());
+  }
+
+  /** True for Dart Function roles that participate in virtual GDT dispatch. */
+  public static boolean isDispatchableRole(String role) {
+    if (role == null) return false;
+    return switch (role) {
+      case "RegularFunction", "GetterFunction", "SetterFunction",
+          "ImplicitGetter", "ImplicitSetter", "MethodExtractor" -> true;
+      default -> false;
+    };
+  }
+
+  /** Validate a Dart method name before publishing into comments or summaries. */
+  public static String sanitizeMethodName(String text) {
+    if (text == null || text.isBlank() || text.length() > 128) return null;
+    if (text.codePoints().anyMatch(Character::isISOControl)) return null;
+    return text;
+  }
+
+  /** Shared code can have multiple Function owners. Return the unique Dart
+   * method name if every candidate entry's Function owners agree on it. */
+  public String commonMethodName(java.util.Set<Address> entries) {
+    if (entries == null || entries.isEmpty()) return null;
+    String common = null;
+    for (var entry : entries) {
+      boolean found = false;
+      for (var edge : DartObjectGraph.to(program, entry)) {
+        Address identity = edge.getFromAddress();
+        var obj = jsonAt(identity);
+        if (obj == null || !obj.has("functionInfo")) continue;
+        var info = obj.getAsJsonObject("functionInfo");
+        if (!isDispatchableRole(str(info, "role")) || !"true".equals(str(info, "hasThis"))
+            || !info.has("nameRefId")) return null;
+        String text = sanitizeMethodName(readStringAt(refAddress(identity, info.get("nameRefId").getAsInt())));
+        if (text == null || (common != null && !common.equals(text))) return null;
+        common = text;
+        found = true;
+      }
+      if (!found) return null;
+    }
+    return common;
+  }
+
   /**
    * For a GDT-dispatched virtual instance method/getter at {@code entry},
    * find a concrete peer implementation (ancestor first, else sibling sharing a

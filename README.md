@@ -89,12 +89,13 @@ still have ARM64-specific rules. On Windows, import the Flutter ELF
 PE `flutter_windows.dll` engines can still be read for stub-table alignment).
 
 ARM64 machine-code analysis targets Dart 2.10 onward. Snapshot decoding covers
-selected layouts. The release baseline is **Dart 3.14.2**, tested with normal and
-obfuscated ARM64 ELF snapshots, SIMD constants and unknown snapshot hashes.
-Historical regression covers **42 ELF fixtures across 21 selected versions**;
-two Mach-O fixtures were validated previously. The selected native decompiler
-checks retain a known string-literal delivery gap. Not every SDK version or
-platform combination has been tested, including 3.14.2 Mach-O. See
+selected layouts. The release baseline is **Dart 3.14.5** (x64 ELF on 3.14.5 and
+ARM64 ELF on Flutter 3.50.4 / Dart 3.14.4; zero VM/snapshot diff across
+3.14.2–3.14.5), tested with normal, obfuscated, and unknown-hash snapshots plus
+corpus/dispatch/arguments/returns semantic suites. Historical regression covers
+**42 ELF fixtures across 21 selected versions**; two Mach-O fixtures were
+validated previously. Not every SDK version or platform combination has been
+tested, including 3.14.5 Mach-O. See
 [what the tests check](doc/GUIDE.md#what-each-verification-layer-proves).
 
 ## Documentation

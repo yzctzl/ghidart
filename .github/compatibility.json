@@ -1,7 +1,7 @@
 {
-  "dart_stable": "3.14.2",
-  "dart_revision": "00891b1a251ec6b56a9819c6e2fedad7a9de5372",
+  "dart_stable": "3.14.5",
+  "dart_revision": "5c0d316d3a95d591473122071ac829c1b04b2d23",
   "ghidra_tag": "Ghidra_12.2_build",
-  "evidence": "Dart 3.14.2 ARM64 ELF: normal/obfuscated baseline and SIMD fixtures; complete parsing and exact debug-symbol payload ranges. Unknown-hash variants passed. Historical plus target regression: 46 fixtures, 153861 oracle payloads, no missing/extra starts or different ends; two further SIMD fixtures passed. Native Ghidra: 18 selected functions per baseline flavor, 12/12 character XREFs, 11/12 literal delivery (unchanged known gap). Earlier Mach-O validation remains historical; 3.14.2 Mach-O is not newly tested. Not complete semantic validation.",
-  "validated_ref": "refs/tags/0.3.0"
+  "evidence": "Dart 3.14.2..3.14.5 has zero runtime/vm or pkg/vm changes and retains snapshot hash 6b959e9909a17b8e29b0663a6d99e646. Validated on x64 ELF (Dart 3.14.5) and ARM64 ELF (Flutter 3.50.4 / Dart 3.14.4): compatibilityTest 6/6 (normal, obfuscated, unknown-hash), corpusTest 2/2 (47/47 functions per arch with simulated DB upgrade, extraout=0), dispatchTest 2/2, argumentsTest 2/2, and returnsTest 2/2. Historical 3.14.2 format-family regression (46 fixtures, 153861 oracle payloads) and earlier Mach-O checks remain historical; 3.14.5 Mach-O is not newly tested.",
+  "validated_ref": "refs/heads/dev/0.7.0"
 }

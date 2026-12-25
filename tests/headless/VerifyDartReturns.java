@@ -77,8 +77,9 @@ public class VerifyDartReturns extends GhidraScript {
         for (var code : new String[] {load, read, box, clobber, pick, overwrite}) {
           if (code.contains("extraout_")) throw new AssertionError("Lost value: " + code);
         }
+        boolean hasAllocDouble = box.contains("allocate_double_stub") || box.contains("Stub_AllocateDouble");
         if (!load.contains("return *(double *)") || !read.contains("loadBox(")
-            || !box.contains("readBox(") || !box.contains("allocate_double_stub")
+            || !box.contains("readBox(") || !hasAllocDouble
             || !box.contains("*(double *)"))
           throw new AssertionError("Floating chain not recovered: " + load + read + box);
         verifyPayload(dc, functions.get("boxLoad"), functions.get("readBox"));
